@@ -13,6 +13,7 @@ status	playable
 tested	v262144 AYN Thor (Snapdragon 8 Gen 2, Adreno 740, Android 13)
 package	org.nx2a.plarceus
 orientation	landscape
+driver	turnip-a830
 
 # The game steps its time by a stored frame period, not by the clock (patches.py "frame_step"): on the Odin 3 (2026-11-10) the 60 fps cut alone ran everything at double
 # speed, and the pause menu's 30 by host pacing (DM_FRAME_CAP_MODE=pace, which this profile had) could not be right at both rates. With game.tsv's fps_target the period
@@ -28,3 +29,32 @@ env	DM_GPU_FLOOR_AUTO=1
 # Definitive controls: visible Sprint setting, same binding on foot and sprinting mounts.
 env	DM_SPRINT_MODE=hold
 env	DM_SPRINT_BUTTON=stick
+
+# Bundled Mesa Turnip A830 (OOT-fix17) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
+env	DM_VK_PCACHE_SAVE_RSS_MB=9000
+env	TU_DEBUG=hiprio,nocb
+env	IR3_X_HALFSPILL=2
+env	IR3_X_NO_TXS_PREAMBLE=1
+env	IR3_X_NOVEC_CS=1
+env	IR3_X_NOVEC_FS=1
+env	IR3_X_SINK_ALL=2
+env	IR3_X_FAST_NAN=1
+env	IR3_X_SSBO_FOLD=1
+env	IR3_X_MUL_OFFSET=1
+env	IR3_X_LOWBIT_ADD=2
+env	IR3_X_CAS_LICM=2
+env	IR3_X_SHFL_LDS=1
+env	IR3_X_MATERIAL_VECTORIZE=1
+env	IR3_X_DIVLOD_DEDUP=2
+env	IR3_X_CUBEMAP_FUSE=1
+env	IR3_X_3D_LOD0=1
+env	IR3_X_UBO_ALIGN=1
+env	IR3_X_SUBWARP_REDUCE=1
+env	IR3_X_UBO_COALESCE=1
+env	IR3_X_SUBWARP_SHFL=1
+env	IR3_X_FTZ_ELIDE=1
+env	IR3_X_WAVE_OPT=2
+env	IR3_X_UBO_CONST_KEEP=1
+env	IR3_X_PRIVATE_LDS=1
+env	IR3_X_SQRT_FROM_RSQ=1
+env	IR3_X_BYTE_REPACK=1

@@ -10,6 +10,7 @@ status	playable
 tested	v262144 Lenovo Legion Y700 TB322FC (Snapdragon 8 Elite, Adreno 830, Android 16)
 package	org.nx2a.tomodachilifelivingthedream
 orientation	landscape
+driver	turnip-a830
 # Its saved clock snapshot is compared with a new one at each start (main+0x871400): the "system time has changed" notice came at every start because the host's
 # CalculateSpanBetween returned Result 0 where the SDK returns a bool (fixed in the core, hle_time.c; checked 2026-11-06: two restarts after a save, no notice).
 # The steady clock follows the host's real time, as a Switch's runs on its battery-backed clock, so spans hold across device reboots
@@ -30,3 +31,32 @@ env	DM_VK_LRZ_TOUCH=18
 # Not set: DM_VK_MT_REPLAY=1 (two-stage replay). On the device's own driver it cut the island's late frames while zooming from 291 to 101 of 1,800 (host at 8d4edede7),
 # but with 7af0a70b9 its drain waited over 1 s eight times in 60 s (game time 0.786 of real time; 30c6514fa addresses that, not measured here yet).
 # DM_NVN_ASYNC=1 was worse (368 frames at 30 fps, 75 dropped)
+
+# Bundled Mesa Turnip A830 (OOT-fix17) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
+env	DM_VK_PCACHE_SAVE_RSS_MB=9000
+env	TU_DEBUG=hiprio,nocb
+env	IR3_X_HALFSPILL=2
+env	IR3_X_NO_TXS_PREAMBLE=1
+env	IR3_X_NOVEC_CS=1
+env	IR3_X_NOVEC_FS=1
+env	IR3_X_SINK_ALL=2
+env	IR3_X_FAST_NAN=1
+env	IR3_X_SSBO_FOLD=1
+env	IR3_X_MUL_OFFSET=1
+env	IR3_X_LOWBIT_ADD=2
+env	IR3_X_CAS_LICM=2
+env	IR3_X_SHFL_LDS=1
+env	IR3_X_MATERIAL_VECTORIZE=1
+env	IR3_X_DIVLOD_DEDUP=2
+env	IR3_X_CUBEMAP_FUSE=1
+env	IR3_X_3D_LOD0=1
+env	IR3_X_UBO_ALIGN=1
+env	IR3_X_SUBWARP_REDUCE=1
+env	IR3_X_UBO_COALESCE=1
+env	IR3_X_SUBWARP_SHFL=1
+env	IR3_X_FTZ_ELIDE=1
+env	IR3_X_WAVE_OPT=2
+env	IR3_X_UBO_CONST_KEEP=1
+env	IR3_X_PRIVATE_LDS=1
+env	IR3_X_SQRT_FROM_RSQ=1
+env	IR3_X_BYTE_REPACK=1

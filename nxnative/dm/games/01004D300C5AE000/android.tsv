@@ -10,6 +10,7 @@ status	playable
 tested	v65536 AYN Thor (Snapdragon 8 Gen 2, Adreno 740, Android 13)
 package	org.nx2a.kirbyandtheforgottenland
 orientation	landscape
+driver	turnip-a830
 requires	bcn
 
 # AYN Odin 3 (Snapdragon 8 Elite, Adreno 830), base v0 with --fps60 (the FPSLocker rows, DM_FPS_LOCKS), 2026-11-11: 60 fps, GPU p50 14.9 ms docked with the GPU clock
@@ -18,3 +19,32 @@ requires	bcn
 # pause menu's 30 cap the whole game ran at half speed, and at 2/3 whenever the host's adaptive rate stepped to 40 (the talking showed it). porter/fpslocker.py AMEND now keeps
 # the game's own drop-frame mode (2) and lifts its setting to 60 fps / 1 vsync (30 / 2 under the cap): it steps by the vsyncs that really passed. Text types 15 characters a
 # second at 60, as on the Switch (one every 66.7 ms, from a Switch recording of the game)
+
+# Bundled Mesa Turnip A830 (OOT-fix17) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
+env	DM_VK_PCACHE_SAVE_RSS_MB=9000
+env	TU_DEBUG=hiprio,nocb
+env	IR3_X_HALFSPILL=2
+env	IR3_X_NO_TXS_PREAMBLE=1
+env	IR3_X_NOVEC_CS=1
+env	IR3_X_NOVEC_FS=1
+env	IR3_X_SINK_ALL=2
+env	IR3_X_FAST_NAN=1
+env	IR3_X_SSBO_FOLD=1
+env	IR3_X_MUL_OFFSET=1
+env	IR3_X_LOWBIT_ADD=2
+env	IR3_X_CAS_LICM=2
+env	IR3_X_SHFL_LDS=1
+env	IR3_X_MATERIAL_VECTORIZE=1
+env	IR3_X_DIVLOD_DEDUP=2
+env	IR3_X_CUBEMAP_FUSE=1
+env	IR3_X_3D_LOD0=1
+env	IR3_X_UBO_ALIGN=1
+env	IR3_X_SUBWARP_REDUCE=1
+env	IR3_X_UBO_COALESCE=1
+env	IR3_X_SUBWARP_SHFL=1
+env	IR3_X_FTZ_ELIDE=1
+env	IR3_X_WAVE_OPT=2
+env	IR3_X_UBO_CONST_KEEP=1
+env	IR3_X_PRIVATE_LDS=1
+env	IR3_X_SQRT_FROM_RSQ=1
+env	IR3_X_BYTE_REPACK=1

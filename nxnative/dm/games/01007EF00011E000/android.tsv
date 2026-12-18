@@ -44,6 +44,7 @@ status	experimental
 tested	v1114112 Samsung Galaxy S25 Ultra (Snapdragon 8 Elite for Galaxy, Adreno 830); Turnip 26.2.3
 package	org.nx2a.zeldabreathofthewild
 orientation	landscape
+driver	turnip-a830
 requires	bcn
 env	DM_VK_FDZ=0
 env	DM_NVN_ASYNC=1
@@ -55,3 +56,35 @@ env	DM_VK_CB_DRAWS=128
 # sets 5.7 -> 3.2 ms, GPU busy 13.3 -> 11.3 ms. The two-stage replay (gfx_vk_dq.c, as Ocarina of Time): at 4,150-4,970 draws the replay thread 8.3-9.0 ms with the recorder
 # 6.3-6.8 ms beside it (no command buffer refused, one drain a frame), and the recorder leaves out ~200 repeated full barriers a frame (DM_VK_BAR_DEDUP)
 env	DM_VK_MT_REPLAY=2
+
+env	DM_GPU_FLOOR_AUTO=1
+env	DM_GPU_FLOOR_HOLD=1
+
+# Bundled Mesa Turnip A830 (OOT-fix17) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
+env	DM_VK_PCACHE_SAVE_RSS_MB=9000
+env	TU_DEBUG=hiprio,nocb
+env	IR3_X_HALFSPILL=2
+env	IR3_X_NO_TXS_PREAMBLE=1
+env	IR3_X_NOVEC_CS=1
+env	IR3_X_NOVEC_FS=1
+env	IR3_X_SINK_ALL=2
+env	IR3_X_FAST_NAN=1
+env	IR3_X_SSBO_FOLD=1
+env	IR3_X_MUL_OFFSET=1
+env	IR3_X_LOWBIT_ADD=2
+env	IR3_X_CAS_LICM=2
+env	IR3_X_SHFL_LDS=1
+env	IR3_X_MATERIAL_VECTORIZE=1
+env	IR3_X_DIVLOD_DEDUP=2
+env	IR3_X_CUBEMAP_FUSE=1
+env	IR3_X_3D_LOD0=1
+env	IR3_X_UBO_ALIGN=1
+env	IR3_X_SUBWARP_REDUCE=1
+env	IR3_X_UBO_COALESCE=1
+env	IR3_X_SUBWARP_SHFL=1
+env	IR3_X_FTZ_ELIDE=1
+env	IR3_X_WAVE_OPT=2
+env	IR3_X_UBO_CONST_KEEP=1
+env	IR3_X_PRIVATE_LDS=1
+env	IR3_X_SQRT_FROM_RSQ=1
+env	IR3_X_BYTE_REPACK=1

@@ -6,6 +6,7 @@ status	wip
 tested	v262144 AYN Odin 3 (Snapdragon 8 Elite, Adreno 830, Android 15)
 package	org.nx2a.t040057c02159a000
 orientation	landscape
+driver	turnip-a830
 # Handheld mode: the game then targets 1080p (Bananza: a 1920x1080 window with a 1048x590 render target) instead of its docked 2880x1620 / 2304x1296 on this 1080p screen.
 # Odin 3, Bananza tunnel: frame time p50 33 → 17 ms, p95 36 → 35 ms (with the GPU floor below)
 setting	docked=0
@@ -31,3 +32,37 @@ env	DM_MOUSE=1
 # CoreSystem main+0x723a44 counts the steps, (elapsed - remainder) / step; main+0x7243a4 runs stage 0x10 that many times), so a frame held 33.3 ms on screen runs two
 # updates and the game keeps real time
 env	DM_FRAME_CAP_MODE=pace
+
+env	DM_VK_MT_REPLAY=2
+env	DM_VK_XUBO=1
+env	TU_X_UBO_STATE=0
+env	DM_VK_NATIVE_REC=0
+
+# Bundled Mesa Turnip A830 (OOT-fix17) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
+env	DM_VK_PCACHE_SAVE_RSS_MB=9000
+env	TU_DEBUG=hiprio,nocb
+env	IR3_X_HALFSPILL=2
+env	IR3_X_NO_TXS_PREAMBLE=1
+env	IR3_X_NOVEC_CS=1
+env	IR3_X_NOVEC_FS=1
+env	IR3_X_SINK_ALL=2
+env	IR3_X_FAST_NAN=1
+env	IR3_X_SSBO_FOLD=1
+env	IR3_X_MUL_OFFSET=1
+env	IR3_X_LOWBIT_ADD=2
+env	IR3_X_CAS_LICM=2
+env	IR3_X_SHFL_LDS=1
+env	IR3_X_MATERIAL_VECTORIZE=1
+env	IR3_X_DIVLOD_DEDUP=2
+env	IR3_X_CUBEMAP_FUSE=1
+env	IR3_X_3D_LOD0=1
+env	IR3_X_UBO_ALIGN=1
+env	IR3_X_SUBWARP_REDUCE=1
+env	IR3_X_UBO_COALESCE=1
+env	IR3_X_SUBWARP_SHFL=1
+env	IR3_X_FTZ_ELIDE=1
+env	IR3_X_WAVE_OPT=2
+env	IR3_X_UBO_CONST_KEEP=1
+env	IR3_X_PRIVATE_LDS=1
+env	IR3_X_SQRT_FROM_RSQ=1
+env	IR3_X_BYTE_REPACK=1
