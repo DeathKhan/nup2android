@@ -142,6 +142,7 @@ static void wait_fence(uint64_t fence){(void)fence;gpu_waits++;}
 static void recycle_wait(vksub_t *s){
 WAIT
 }
+void vk_tsg_draw(void) {}
 static void open_pass(void){assert(!in_pass);in_pass=1;}
 static void close_pass(void){vk_occ_end();in_pass=0;}
 static void draw(uint64_t samples){

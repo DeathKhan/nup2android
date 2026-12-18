@@ -17,7 +17,7 @@ sealed class ControlFlowGraph { public object Blocks=>null;public static Control
 static class TensorPass { public const int HmmaInArguments=17; }
 static class HmmaState { public static int N;public static Operand[] Args;public static uint[] Shared;public static Operand Result;public static List<uint[]> Shuffles=new(); }
 static class IrConsts''')
-mock=mock.replace('public Operand Shuffle(Operand a,Operand index)=>Map(i=>a.V[index.V[i]]);', 'public Operand Shuffle(Operand a,Operand index) { var value=Map(i=>a.V[index.V[i]]);HmmaState.Shuffles.Add((uint[])value.V.Clone());return value; }')
+mock=mock.replace('public Operand Shuffle(Operand a,Operand index) { Shuffles++; return Map(i=>a.V[index.V[i]]); }', 'public Operand Shuffle(Operand a,Operand index) { Shuffles++; var value=Map(i=>a.V[index.V[i]]);HmmaState.Shuffles.Add((uint[])value.V.Clone());return value; }')
 mock=mock.replace('    public EmitterContext(int n) {','''    public EmitterContext():this(HmmaState.N) { Shared=HmmaState.Shared; }
     public void Store(StorageKind k,int id,Operand addr,Operand value) { for(int i=0;i<N;i++)Shared[addr.V[i]]=value.V[i]; }
     public void SubgroupBarrier() {}

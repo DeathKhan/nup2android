@@ -55,6 +55,7 @@ for f in files:
     m = re.match(r'nxnative/dm/games/(0100[0-9A-F]{12})/(.+)', f)
     if not m: continue
     if m.group(2) == 'duo_anchor.c': continue   # upstream's iPhone Duo layout hooks for two games (Mac/iOS build only; the Android build does not compile profile folders)
+    if m.group(1) == '01001F5010DFA000': continue   # upstream Arceus Definitive Edition split rewriter helpers loaded by patches.py (host port-time only)
     if f.endswith(('.c', '.h', '.m', '.cs', '.sh')) or (f.endswith('.py') and m.group(2) != 'patches.py'): bad.append(f)
 check('profiles hold data only (code only as patches.py)', not bad, ', '.join(bad))
 atsv = [f for f in files if f.endswith('/android.tsv') and f.startswith('nxnative/dm/games/')]

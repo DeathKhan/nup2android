@@ -3,8 +3,11 @@ import os
 import shutil
 import subprocess
 import tempfile
+import sys
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import host_cc
 
 from porter.upstream import android_profile
 
@@ -134,6 +137,7 @@ int main(int argc, char **argv) {
 """
 
 
+@unittest.skipUnless(host_cc.posix(), 'a POSIX host C compiler is required (MinGW has no setenv)')
 class SprintPreference(unittest.TestCase):
     def test_profile_gate_choices_and_state_isolation(self):
         cc = shutil.which("cc") or shutil.which("clang")

@@ -20,6 +20,9 @@ class PipelineCache(unittest.TestCase):
 #define _GNU_SOURCE
 #include <assert.h>
 #include <pthread.h>
+#ifdef __APPLE__
+#define pthread_setname_np(t, n) ((void)(t), pthread_setname_np(n))
+#endif
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>

@@ -19,7 +19,10 @@ class TexturePins(unittest.TestCase):
     @unittest.skipUnless(host_cc.sanitizers(), 'a host C compiler with ASan and UBSan is required (MinGW has neither)')
     def test_native_images_survive_parked_snapshots_and_key_reuse(self):
         s=(ROOT/"nxnative/dm/android/gfx_vk_tex.c").read_text(encoding='utf-8')
-        declarations=s[s.index("typedef struct { uint64_t pool;"):s.index("// The sRGB / UNORM twin")]
+        declarations=s[s.index("typedef struct { uint64_t pool;"):s.index("// The sRGB / UNORM twin")].replace(
+            "#include <sys/prctl.h>",
+            "#ifdef __linux__\n#include <sys/prctl.h>\n#else\n#define PR_GET_NAME 16\nstatic inline int prctl(int o, void *p){(void)o;(void)p;return 0;}\n#endif",
+        )
         start=s.index("typedef struct tex_pin_image")
         pins=s[start:s.index("static vkimg_t *vk_tex_(const tex_t *t);",start)]
         reclaimed=next(x for x in s.splitlines() if x.startswith("static nvn_hmap g_reclaimed"))   # evict_overlaps' memory of taken-over targets (vk_tex_pool_ok reads it)

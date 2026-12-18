@@ -104,7 +104,10 @@ typedef struct { uint32_t width, height, layers, format; uint64_t usage; uint32_
 #define POOL_USAGE VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
 struct slab_t;   // SLABS below defines it
 typedef struct { VkBuffer buf; VkDeviceMemory mem; AHardwareBuffer *ahb; int zero_copy; uint64_t boff, gpu; struct slab_t *slab; uint32_t slot; } vkpool_t;
-static struct { VkDevice dev; int has_bda; } V;
+static struct { VkDevice dev; int has_bda, has_svm, has_hostptr; } V;
+static int pagemap_fd(void) { return -1; }
+static int pool_svm(vkpool_t *p, void *m, size_t s) { (void)p; (void)m; (void)s; return -1; }
+static int pool_hostptr(vkpool_t *p, void *m, size_t s) { (void)p; (void)m; (void)s; return -1; }
 static PFN_vkGetBufferDeviceAddress vkGetBufferDeviceAddress;   // (V.has_bda 0: no device addresses)
 static const char *vk_mem_tag;
 static uint64_t vk_fence_done(void) { return 0; }

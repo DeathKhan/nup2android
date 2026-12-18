@@ -46,7 +46,7 @@ class AstBlock:IAstNode {
  public void Remove(IAstNode n)=>Nodes.Remove(n);
 }
 class Fn{public AstBlock MainBlock=new();public HashSet<AstOperand> Locals=new();}
-class StructuredProgramContext{public Fn CurrentFunction=new();public bool DebugMode;}
+class StructuredProgramContext{public Fn CurrentFunction=new();public bool DebugMode;public bool Propagate=true;}
 class AstBlockVisitor {
  public AstBlock Block;public AstBlockVisitor(AstBlock b){Block=b;}
  public IEnumerable<IAstNode> Visit()=>Block.Nodes.ToArray();

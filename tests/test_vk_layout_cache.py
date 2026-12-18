@@ -47,31 +47,31 @@ int main(void) {
         {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL},
         {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4, VK_SHADER_STAGE_VERTEX_BIT, NULL}
     }, b[2];
-    VkDescriptorSetLayout original = shader_layout(a, 2);
-    assert(shader_layout(a, 2) == original && created == 1 && registered == 1);
+    VkDescriptorSetLayout original = shader_layout(a, 2, NULL);
+    assert(shader_layout(a, 2, NULL) == original && created == 1 && registered == 1);
     memset(b, 0xa5, sizeof b);
     for (unsigned i = 0; i < 2; i++) {
         b[i].binding = a[1-i].binding; b[i].descriptorType = a[1-i].descriptorType;
         b[i].descriptorCount = a[1-i].descriptorCount; b[i].stageFlags = a[1-i].stageFlags;
         b[i].pImmutableSamplers = NULL;
     }
-    assert(shader_layout(b, 2) == original && created == 1 && registered == 1);
+    assert(shader_layout(b, 2, NULL) == original && created == 1 && registered == 1);
     for (unsigned field = 0; field < 4; field++) {
         memcpy(b, a, sizeof a);
         if (field == 0) b[0].binding++;
         if (field == 1) b[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         if (field == 2) b[0].descriptorCount++;
         if (field == 3) b[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-        assert(shader_layout(b, 2) != original && created == field + 2 && registered == created);
-        assert(shader_layout(b, 2) != original && created == field + 2 && registered == created);
+        assert(shader_layout(b, 2, NULL) != original && created == field + 2 && registered == created);
+        assert(shader_layout(b, 2, NULL) != original && created == field + 2 && registered == created);
     }
-    assert(shader_layout(a, 1) != original);
-    VkDescriptorSetLayout empty = shader_layout(NULL, 0);
-    assert(empty != original && shader_layout(a, 0) == empty);
+    assert(shader_layout(a, 1, NULL) != original);
+    VkDescriptorSetLayout empty = shader_layout(NULL, 0, NULL);
+    assert(empty != original && shader_layout(a, 0, NULL) == empty);
     VkDescriptorSetLayoutBinding full[96], reversed[96];
     for (unsigned i = 0; i < 96; i++) { full[i] = a[0]; full[i].binding = i; }
     for (unsigned i = 0; i < 96; i++) reversed[i] = full[95-i];
-    assert(shader_layout(full, 96) == shader_layout(reversed, 96));
+    assert(shader_layout(full, 96, NULL) == shader_layout(reversed, 96, NULL));
     assert(created == 8 && registered == created);
     return 0;
 }

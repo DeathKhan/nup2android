@@ -8,7 +8,10 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import sys
 import unittest
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import host_cc
 
 ROOT = Path(__file__).resolve().parents[1]
 

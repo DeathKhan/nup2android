@@ -22,6 +22,10 @@ class CubeViews(unittest.TestCase):
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan_core.h>
 #include <stdint.h>
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wunused-but-set-global"
+#endif
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -198,7 +202,7 @@ int main(int argc, char **argv) {
         target.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='cube-views-', dir=target) as folder:
             src=Path(folder)/'cube.c';src.write_text(code, encoding='utf-8');binary=Path(folder)/'cube'
-            subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-Wno-misleading-indentation','-I',str(ROOT),'-I',str(ROOT/'nxnative/dm/gfx/nvn/include'),'-I',str(ROOT/'nxnative/dm/third_party/vulkan-headers/include'),str(src),'-o',str(binary),'-pthread'],check=True)
+            subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-Wno-misleading-indentation','-Wno-unused-function','-I',str(ROOT),'-I',str(ROOT/'nxnative/dm/gfx/nvn/include'),'-I',str(ROOT/'nxnative/dm/third_party/vulkan-headers/include'),str(src),'-o',str(binary),'-pthread'],check=True)
             for mode in ([], ['non-multiple-layers']):
                 with self.subTest(mode=mode):
                     result=subprocess.run([str(binary), *mode],capture_output=True,text=True)
