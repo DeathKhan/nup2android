@@ -5,6 +5,8 @@ from pathlib import Path
 REPO = Path(sys.executable).parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent.parent   # the bundle: nxnative/ beside nup2android.exe
 NXNATIVE = REPO / 'nxnative'
 DM = NXNATIVE / 'dm'
+DRIVERS = REPO / 'drivers'   # bundled Vulkan drivers shipped beside the executable (packaging/build_bundle.py)
+DEFAULT_BUNDLED_DRIVER = 'turnip-a830'
 LOCAL_TOOLS = REPO / 'tools'   # a developer's toolchains next to the repository (not committed); the player installs their own
 
 
@@ -31,3 +33,15 @@ def player_tools():   # the toolchains `porter tools --download` fetched for the
 
 def signing_key():   # one key per player: every app they port keeps its signer, so a new port installs over the last one
     return user_dir() / 'signing-key.json'
+
+
+def bundled_driver(name=DEFAULT_BUNDLED_DRIVER):
+    """Path to a bundled Vulkan driver .so inside drivers/<name>/, or None when absent."""
+    d = DRIVERS / (name or DEFAULT_BUNDLED_DRIVER)
+    if not d.is_dir():
+        return None
+    so = d / "libvulkan_freedreno.so"
+    if so.is_file():
+        return so
+    sos = sorted(d.glob("*.so"))
+    return sos[0] if sos else None

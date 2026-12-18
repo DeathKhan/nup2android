@@ -12,12 +12,13 @@ class Entry:
     status: str          # playable / wip / boots / experimental; 'ios only' without android.tsv
     tested: str
     package: str
+    driver: str = ''
 
     def as_dict(self): return asdict(self)
 
 
 def entry(g, p):
-    if p: return Entry(g.id, g.get('name', g.id), True, p.status, p.tested, p.package)
+    if p: return Entry(g.id, g.get('name', g.id), True, p.status, p.tested, p.package, p.driver)
     return Entry(g.id, g.get('name', g.id), False, 'ios only', '', f'org.nx2a.t{g.id.lower()}')
 
 

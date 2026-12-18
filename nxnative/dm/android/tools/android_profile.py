@@ -28,7 +28,7 @@ SETTINGS = {'overlay': ('0', '1'), 'rumble': ('0', '1'), 'docked': ('0', '1'), '
             'opacity': tuple(str(v) for v in range(20, 81, 5))}                                    # the gamepad's, percent (overlay_layout.h OV_OPACITY_MIN..MAX)
 REQUIRES = ('bcn',)
 KINDS = {'stick_l': 'OV_STICK_L', 'stick_r': 'OV_STICK_R', 'button': 'OV_BUTTON', 'dpad': 'OV_DPAD', 'menu': 'OV_MENU'}
-SINGLE = ('status', 'tested', 'package', 'orientation', 'requires', 'sysdata')
+SINGLE = ('status', 'tested', 'package', 'orientation', 'requires', 'sysdata', 'driver')
 REPEAT = ('setting', 'env', 'overlay')
 
 
@@ -94,6 +94,8 @@ class AndroidProfile:
     def requires(self): return self.get('requires').split()
     @property
     def sysdata(self): return [int(t, 16) for t in self.get('sysdata').split()]   # title IDs
+    @property
+    def driver(self): return self.get('driver')   # optional bundled Vulkan driver folder name (e.g. turnip-a830)
 
     @property
     def settings(self):   # {'overlay': '1', ...}: the defaults the data pack's settings.txt starts with

@@ -142,7 +142,8 @@ class PortTab(QWidget):
         if d: self.folder.setText(d); self.inspect()
 
     def pick_driver(self):
-        p = QFileDialog.getOpenFileName(self, 'Vulkan driver', self.driver.text() or str(Path.home()), 'Vulkan driver (*.so)')[0]
+        start = self.driver.text() or (str(paths.DRIVERS) if paths.DRIVERS.is_dir() else str(Path.home()))
+        p = QFileDialog.getOpenFileName(self, 'Vulkan driver', start, 'Vulkan driver (*.so)')[0]
         if p: self.driver.setText(p)
 
     def pick_shared_font(self):
@@ -180,6 +181,7 @@ class PortTab(QWidget):
         self.card.setText('<br>'.join(rows))
         self.app_name.setPlaceholderText(info.get('name') or 'the game\'s name')
         self.package.setPlaceholderText(a.get('package') or 'the profile\'s package')
+        self.driver.setPlaceholderText(f"bundled {a['driver']} (default; type 'system' for device's own)" if a.get('driver') else 'the device\'s own')
         self.update_port_button()
 
     def update_port_button(self):   # a supported game, or any game with Experimental ticked

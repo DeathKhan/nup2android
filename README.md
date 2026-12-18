@@ -15,7 +15,7 @@ This is the Android port of [nxnative](https://github.com/seedds/nxnative), whic
 
 ## This fork: Nintendo Switch 2 games
 
-nup2android is a hard fork of [nx2android](https://github.com/shirai91/nx2android) that reads games only as NUP containers ([Game files](#game-files)) and has had every decryption and de-obfuscation path removed. It adds Nintendo Switch 2 games to the porter, tuned on an AYN Odin 3 (Snapdragon 8 Elite, Adreno 830, stock driver). It also keeps the vendored nxnative trued up with upstream: nx2android's and nxnative's commits are taken one by one onto the fork's own work, with nxnative's Metal fixes ported to the Vulkan backend where they apply.
+nup2android is a hard fork of [nx2android](https://github.com/shirai91/nx2android) that reads games only as NUP containers ([Game files](#game-files)) and has had every decryption and de-obfuscation path removed. It adds Nintendo Switch 2 games to the porter, tuned on an AYN Odin 3 (Snapdragon 8 Elite, Adreno 830, with a bundled custom [Mesa Turnip A830](https://github.com/DeathKhan/mesa-turnip-a830) driver for supported Adreno 830 profiles). It also keeps the vendored nxnative trued up with upstream: nx2android's and nxnative's commits are taken one by one onto the fork's own work, with nxnative's Metal fixes ported to the Vulkan backend where they apply.
 
 **Download:** builds of the porter for Windows, macOS and Linux are published on this repository's [Releases](https://github.com/DeathKhan/nup2android/releases) page.
 
@@ -24,13 +24,13 @@ Screenshots from the Odin 3 (the game's own picture, overlay off); frame rates a
 | | |
 |:---:|:---:|
 | ![Donkey Kong Bananza](docs/images/donkey-kong-bananza.jpg)<br>Donkey Kong Bananza<br><sub>this fork · update v458752 with DLC · 60 fps (its movies at 30)</sub> | ![Nintendo Switch 2 Welcome Tour](docs/images/nintendo-switch-2-welcome-tour.jpg)<br>Nintendo Switch 2 Welcome Tour<br><sub>this fork · update 1.0.4 · 60 fps in the intro and expo hall (with the app's frame cap at 30 here: GPU 4-22 ms a frame)</sub> |
-| ![The Legend of Zelda: Ocarina of Time](docs/images/the-legend-of-zelda-ocarina-of-time.jpg)<br>The Legend of Zelda: Ocarina of Time<br><sub>this fork · update v131072 · 30 fps in Kokiri Forest (a heavy moment dips to 20 for a moment) · **work in progress**: plays from a save; the title movie's enhancement network is skipped</sub> | |
+| ![The Legend of Zelda: Ocarina of Time](docs/images/the-legend-of-zelda-ocarina-of-time.jpg)<br>The Legend of Zelda: Ocarina of Time<br><sub>this fork · update v131072 · 40–60 fps on AYN Odin 3 (locked 40 fps in Kokiri Village, 60 fps in interiors like the Deku Tree) with bundled Turnip A830 driver (`OOT-fix17`), zero visual cuts, and live pause-menu resolution/upscaler/40 fps controls · **work in progress**: title movie enhancement network is skipped</sub> | |
 
 | Game | State on the Odin 3 |
 |---|---|
 | Donkey Kong Bananza (with its DLC) | Plays. A smooth 60 fps in play, the movies at their own 30; handheld mode by default |
 | Nintendo Switch 2 Welcome Tour | Plays. Intro video and expo hall at 60 fps; mouse exhibits open (the right stick or the touchscreen is the Joy-Con 2 mouse, R / ZR its buttons) |
-| The Legend of Zelda: Ocarina of Time | Work in progress. Loads a save and plays in Kokiri Forest at 30 fps (GPU about 20 ms a frame, mesh shaders run as compute); the lighting matches the Mac (the bloom is fixed) |
+| The Legend of Zelda: Ocarina of Time | Plays at **40–60 fps** on the Odin 3 (locked 40 fps in Kokiri Village, 60 fps in interiors like the Deku Tree) using the bundled custom [Mesa Turnip A830](https://github.com/DeathKhan/mesa-turnip-a830) driver (`OOT-fix17`), zero visual cuts, mailbox presentation, low-latency stick input, and live pause-menu resolution/SGSR/40 fps cap controls |
 | Pokémon Legends: Arceus (Switch) | Plays at 60 fps: the game's time follows the host's frame step, so 60 runs at the right speed; the pause menu's Frame cap picks 60 or 30 |
 
 What the Switch 2 support adds, in short:
@@ -40,7 +40,7 @@ What the Switch 2 support adds, in short:
 - **Host:** the Switch 2 additions to vi, hid, oe and time; 614.4 MHz NVN timestamps; acceleration-structure size queries; zero-copy H.264 video (MediaCodec into Vulkan); memory pools backed on first GPU use and an image budget, so games with large pools fit in 16 GB; texture handle tables in one shared descriptor set.
 - **Bananza fixes:** the NDSR neural upscaler replaced by a cubic blit for its linear-output variants, real occlusion queries (the pink skin), geometry-shader side effects run once per primitive on Adreno (terrain gaps), the game's present-interval controller kept on its own pacing.
 
-- **Ocarina of Time fixes:** texture handles read from material tables bound as texture and sampler pools in the shared descriptor set (a ring of persistent sets patched from the registrations), task and mesh kernels with initialised locals and no fused multiply-adds (the white flashes and grass specks), the driver segment hashed through the mesh-stage tables, AV1 movies through MediaCodec, an SDK cut for the 8 Elite's pointer authentication, and the mesh scratch and stale render targets no longer growing until the system kills the game.
+- **Ocarina of Time fixes & Turnip A830 optimizations:** texture handles read from material tables bound as texture and sampler pools in the shared descriptor set, wave-parallel mesh batching + dirty-domain barriers, reciprocal zero-divisor guard (eliminating fog/light blowout), late-pool dirty-state preservation (fixing Deku Tree boss floor & foliage), unbuffered touch/gamepad input + mailbox presentation, live in-game pause menu (internal resolution levels, Bilinear / SGSR 1 upscaler toggle, 60/40/30 fps cap, GPU clock floor/ceiling, visuals sliders), and a bundled custom [Mesa Turnip A830](https://github.com/DeathKhan/mesa-turnip-a830) driver (`OOT-fix17`: zero-cut early-preamble FS, zero-spill wave occupancy optimization, thread-private LDS promotion, `rsq+sqrt` SFU elimination, native FTZ elision, byte-repack collapse).
 
 Only your own dumps can be ported: this repository holds no game files, keys or built apps.
 

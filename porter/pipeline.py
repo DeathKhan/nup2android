@@ -9,7 +9,7 @@ from pathlib import Path
 
 from porter import config, datapack, fpslocker, install, paths, profiles, product_cache, toolchain
 from porter.adb import NO_ADB, Adb, AdbError
-from porter.paths import DM, NXNATIVE
+from porter.paths import DM, NXNATIVE, bundled_driver
 from porter.upstream import BuildError, PROG, android_profile, game, nacp, nsp, profile_guess, say, trinity, uepak
 
 PY = sys.executable
@@ -267,9 +267,19 @@ class Port:
         if not (o.folder.is_dir() or (o.folder.is_file() and o.folder.suffix.lower() == '.nup')): raise BuildError(f'not a folder or a NUP file: {o.folder}')
         self.nup = nsp.nup_file(o.folder)   # the game as a NUP container (scripts/pack_nup.py): read in place
         version_code('v0', o.vercode_offset); alias_headroom_gb(o.alias_headroom)   # an offset or headroom out of range fails now, not after the shaders
+        self.force_system_driver = False
         if o.vulkan_driver:
-            o.vulkan_driver = Path(o.vulkan_driver).expanduser().resolve()
-            if not o.vulkan_driver.is_file() or o.vulkan_driver.suffix != '.so': raise BuildError(f'--vulkan-driver: not a .so library: {o.vulkan_driver}')
+            raw_drv = str(o.vulkan_driver).strip()
+            if raw_drv.lower() in ('system', 'none'):
+                self.force_system_driver = True
+                o.vulkan_driver = None
+            elif raw_drv.lower() == 'bundled' or (not Path(raw_drv).expanduser().exists() and bundled_driver(raw_drv)):
+                bd = bundled_driver() if raw_drv.lower() == 'bundled' else bundled_driver(raw_drv)
+                if not bd: raise BuildError(f'--vulkan-driver: bundled driver {raw_drv!r} not found in drivers/')
+                o.vulkan_driver = bd.resolve()
+            else:
+                o.vulkan_driver = Path(raw_drv).expanduser().resolve()
+                if not o.vulkan_driver.is_file() or o.vulkan_driver.suffix != '.so': raise BuildError(f'--vulkan-driver: not a .so library: {o.vulkan_driver}')
         if o.shared_font:
             o.shared_font = Path(o.shared_font).expanduser().resolve()
             if not o.shared_font.is_file() or o.shared_font.suffix.lower() != '.ttf': raise BuildError(f'--shared-font: not a .ttf font: {o.shared_font}')
@@ -328,6 +338,11 @@ class Port:
         self.package = o.package or ap.package
         if not re.fullmatch(r'[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+', self.package): raise BuildError(f'not a package name: {self.package}')
         say(f'game profile: {g.id} {g.get("name", "")} (Android: {ap.status}' + (f', tested on {ap.tested}' if ap.tested else '') + ')')
+        if not self.o.vulkan_driver and not self.force_system_driver and ap.driver:
+            bd = bundled_driver(ap.driver)
+            if bd:
+                self.o.vulkan_driver = bd.resolve()
+                say(f'Vulkan driver: bundled {ap.driver} ({bd.name}; pass --vulkan-driver system for the device\'s own)')
         builds, need = g.builds(), g.words('shader_versions')
         have = nsp.nsp_versions(self.fam)
         self.derived, self.derived_mem, self.derived_shaders, self.lost = '', '', '', []
@@ -901,8 +916,10 @@ class Port:
         except ImportError: say('[RED] no Pillow (pip install pillow): the app gets the system\'s default icon'); return []
         art = Image.open(src).convert('RGB'); plain, fg, bg = self.aw / 'icon.png', self.aw / 'icon_fg.png', self.aw / 'icon_bg.png'
         art.resize((256, 256), Image.LANCZOS).save(plain)
-        layer, shown = 432, 288   # 108 dp and 72 dp at 4 px per dp
-        art.resize((layer, layer), Image.LANCZOS).filter(ImageFilter.GaussianBlur(24)).save(bg)
+        # 108 dp layer, the art at 72 dp (what a round launcher mask shows) or the profile's android_icon_dp (64 for art whose title runs to its edges, so a
+        # round mask keeps it whole), over a lightly blurred copy (24 px of blur read as a smeared halo in square masks)
+        layer, shown = 432, round(4 * float(self.g.get('android_icon_dp', 72)))
+        art.resize((layer, layer), Image.LANCZOS).filter(ImageFilter.GaussianBlur(10)).save(bg)
         top = Image.new('RGBA', (layer, layer)); top.paste(art.resize((shown, shown), Image.LANCZOS), ((layer - shown) // 2,) * 2); top.save(fg)
         return ['--icon', plain, '--icon-fg', fg, '--icon-bg', bg]
 
@@ -922,6 +939,10 @@ class Port:
         # device its entries the player's own list lacks are added to it, so a new install (or an emptied list) prewarms the effects earlier play met
         seed = self.ap.path.parent / 'vk_pipelines.seed.bin'
         if seed.is_file(): files['vk_pipelines.seed.bin'] = seed
+        # The profile's shader pair lists (gfx_vk_exec.c warm_setup): the warm-up makes the parts of the shaders they name (with the programs met in play) first, behind
+        # the loading screen, and the rest of the bundle last, in the background (the idea is Peanuts Native ef89eed's)
+        for n in ("shader_pairs.tsv", "pso_pairs.tsv", "pso_manifest.tsv"):   # (pso_manifest.tsv: its C rows feed the compute fill, gfx_vk_exec.c compute_fill_main)
+            if (self.ap.path.parent / n).is_file(): files[n] = self.ap.path.parent / n
         # Reuse: the pack is 186,000 hard links for a Switch 2 game (Ocarina of Time: 2:45 on an idle disk, 11 min beside another reader), made again on every run though an
         # app-only rebuild changes none of it. Its inputs are the stages' own keys (the rewrite's and the shader bundle's key files, the RomFS image's stamp), the profile, the
         # DLC / system data trees and the rows written into it; with the same key and the pack's manifest in place, the pack stands

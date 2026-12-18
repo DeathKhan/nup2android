@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "name": "Turnip A830 OOT-fix17 (Mesa 27.0-devel)",
+  "description": "Custom Adreno 830 (Snapdragon 8 Elite) Mesa Turnip Vulkan driver with zero-cut compiler and driver optimizations for nup2android / Ocarina of Time (40-60 fps on AYN Odin 3)",
+  "author": "DeathKhan",
+  "packageVersion": "1",
+  "vendor": "Mesa",
+  "driverVersion": "27.0.0-devel-oot-fix17",
+  "minApi": 30,
+  "libraryName": "libvulkan_freedreno.so"
+}
