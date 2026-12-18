@@ -571,6 +571,8 @@ void vk_init(void) {
                 V.nat_on = V.tu_x_draw && V.tu_x_enc && V.tu_x_words && us && us() && !(ne && *ne == '0');
                 if (V.nat_on) VKLOG("draws are written as the GPU's own packets when the game records them (tu_x_enc_draw, tu_x_words; the driver has TU_X_UBO_STATE; DM_VK_NATIVE_REC=0: at replay)"); }
               if (V.tu_x_draw) VKLOG("the driver takes a draw whole (tu_x_draw): its uniform buffers, vertex and index buffers and range in one call"); }
+            V.tu_x_set_pwr_constraint = (int (*)(VkQueue, uint32_t))dm_loaded_symbol(drv, "tu_x_set_pwr_constraint");
+            if (V.tu_x_set_pwr_constraint) VKLOG("the driver supports non-root KGSL power constraints (tu_x_set_pwr_constraint)");
             { unsigned (*once)(void) = (unsigned (*)(void))dm_loaded_symbol(drv, "tu_x_gs_once"); V.tu_gs_once = once && once();
               if (V.tu_gs_once) VKLOG("the driver runs a geometry shader's memory writes once per primitive (tu_x_gs_once): no primitive claims"); }
             if (V.tu_dyn_slot) VKLOG("the driver keeps dynamic descriptors in fixed slots of %u bytes per set (tu_x_dyn_slots): dynamic uniform buffers stay on with pipeline libraries", V.tu_dyn_slot); }
@@ -3397,3 +3399,9 @@ void mtl_drain(void) { mtl_finish(); vk_pipeline_cache_save(); }
 // The pipeline archive at going to the background and at quit (hle_nvn.c dm_gfx_suspend / dm_gfx_quit; upstream nxnative 4a815619e): here the driver's pipeline cache, written
 // now (it is small and written whole; wait_ms bounds nothing here, the write is synchronous)
 void mtl_arch_save(int wait_ms, int ending) { (void)wait_ms; (void)ending; vk_pipeline_cache_save(); }
+// Non-root KGSL GPU clock constraint through Turnip's KGSL context (tu_x_set_pwr_constraint; OOT-fix18+).
+// Returns 0 on success, -1 with errno set on failure or when unsupported.
+int dm_vk_gpu_pwr_constraint(uint32_t level) {
+    if (!V.tu_x_set_pwr_constraint || !V.q) { errno = ENOSYS; return -1; }
+    return V.tu_x_set_pwr_constraint(V.q, level);
+}

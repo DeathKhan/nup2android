@@ -83,9 +83,12 @@ static int turbo_auto(int on) {
 }
 // The KGSL property is device-wide and outlives the app, so the power control goes back to the governor when the app pauses or ends (front_android.c
 // on_pause, on_destroy, host_thread when the game ends itself); the next presents set it again. A device without KGSL (Mali, Xclipse) or one that refuses the ioctl is tried once and then left alone.
+// Fallback to Turnip's per-context KGSL_PROP_PWR_CONSTRAINT (OOT-fix18+): works without root on Android 14-16 where SELinux blocks KGSL_PROP_PWRCTRL.
+// DM_GPU_TURBO=1 / =auto tries KGSL_PROP_PWRCTRL first and falls back to KGSL_CONSTRAINT_PWR_MAX (1); DM_GPU_TURBO=2..100 requests a percentage clock floor via KGSL_PROP_PWR_CONSTRAINT.
+int dm_vk_gpu_pwr_constraint(uint32_t level);   // gfx_vk_core.c
 static pthread_mutex_t g_turbo_mu = PTHREAD_MUTEX_INITIALIZER;
-static int g_turbo_on, g_turbo_dead;   // what was last set; the property could not be set
-static int turbo_set(int want) {
+static int g_turbo_on, g_turbo_via, g_turbo_dead;   // level last set (0=off, 1=max, 2..100=% floor); via: 1 PWRCTRL, 2 PWR_CONSTRAINT
+static int turbo_set_pwrctrl(int want) {
     struct { unsigned type; void *value; size_t size; } prop; uint32_t enable = !want;   // (kgsl.h kgsl_device_getproperty; KGSL_PROP_PWRCTRL 0xE: 0 = power control off)
     prop.type = 0xE; prop.value = &enable; prop.size = sizeof enable;
     int fd = open("/dev/kgsl-3d0", O_RDWR); int r = fd < 0 ? -1 : ioctl(fd, _IOW(0x09, 0x32, prop), &prop);   // IOCTL_KGSL_SETPROPERTY
@@ -93,16 +96,41 @@ static int turbo_set(int want) {
     if (fd >= 0) close(fd);
     errno = err; return r;
 }
+static int turbo_want(const char *e) {
+    if (!e || !*e) return 0;
+    if (!strcmp(e, "auto")) return turbo_auto(g_turbo_on != 0);
+    int v = atoi(e);
+    if (v <= 0) return 0;
+    return v > 100 ? 100 : v;
+}
+static int turbo_set(int want) {
+    if (want == 0) {
+        if (g_turbo_via == 2) return dm_vk_gpu_pwr_constraint(0);
+        if (g_turbo_via == 1) return turbo_set_pwrctrl(0);
+        return 0;
+    }
+    if (want >= 2 || g_turbo_via == 2) {
+        if (!dm_vk_gpu_pwr_constraint((uint32_t)want)) { g_turbo_via = 2; return 0; }
+        if (want >= 2 || g_turbo_via == 2) return -1;
+    }
+    if (!turbo_set_pwrctrl(1)) { g_turbo_via = 1; return 0; }
+    int err = errno;
+    if (!g_turbo_via && !dm_vk_gpu_pwr_constraint(1)) { g_turbo_via = 2; return 0; }
+    errno = err; return -1;
+}
 static void gpu_turbo(void) {
     pthread_mutex_lock(&g_turbo_mu);
     if (g_turbo_dead) { pthread_mutex_unlock(&g_turbo_mu); return; }
-    const char *e = getenv("DM_GPU_TURBO"); int want = e && !strcmp(e, "auto") ? turbo_auto(g_turbo_on) : e && atoi(e) > 0;
+    const char *e = getenv("DM_GPU_TURBO"); int want = turbo_want(e);
     if (want != g_turbo_on) {
         if (turbo_set(want)) {
             g_turbo_dead = 1;
             LOG("[RED] [perf] DM_GPU_TURBO=%s: the GPU's power control could not be set (%s); not tried again", e ? e : "0", strerror(errno));
         } else {
-            g_turbo_on = want; LOG("[perf] DM_GPU_TURBO=%d: %s", want, want ? "the GPU at its highest clock (power control off)" : "the GPU's own clock control again");
+            g_turbo_on = want;
+            if (!want) LOG("[perf] DM_GPU_TURBO=0: the GPU's own clock control again");
+            else if (want >= 2) LOG("[perf] DM_GPU_TURBO=%d: GPU clock floor %d%% via KGSL_PROP_PWR_CONSTRAINT", want, want);
+            else LOG("[perf] DM_GPU_TURBO=1: the GPU at its highest clock (%s)", g_turbo_via == 2 ? "KGSL_PROP_PWR_CONSTRAINT" : "power control off");
         }
     }
     pthread_mutex_unlock(&g_turbo_mu);

@@ -20,7 +20,7 @@ requires	bcn
 # the game's own drop-frame mode (2) and lifts its setting to 60 fps / 1 vsync (30 / 2 under the cap): it steps by the vsyncs that really passed. Text types 15 characters a
 # second at 60, as on the Switch (one every 66.7 ms, from a Switch recording of the game)
 
-# Bundled Mesa Turnip A830 (OOT-fix17) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
+# Bundled Mesa Turnip A830 (OOT-fix18) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
 env	DM_VK_PCACHE_SAVE_RSS_MB=9000
 env	TU_DEBUG=hiprio,nocb
 env	IR3_X_HALFSPILL=2

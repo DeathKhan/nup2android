@@ -64,6 +64,7 @@ typedef struct {
     // by-address CBUF updates must follow, just as after vkCmdBindDescriptorSets.
     uint32_t (*tu_x_bind_offsets)(VkCommandBuffer, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet *, uint32_t, const uint32_t *);
     int tu_gs_once;   // nx2android's Turnip (tu_x_gs_once): a geometry shader's memory writes run once per primitive in the driver, so no primitive claim is added (gfx_vk_gs_claim.c)
+    int (*tu_x_set_pwr_constraint)(VkQueue, uint32_t);   // Turnip OOT-fix18+: non-root KGSL_PROP_PWR_CONSTRAINT (0 = off, 1 = max clock, 2..100 = % floor)
     uint32_t tu_dyn_slot;   // nx2android's Turnip: bytes of dynamic descriptors each set owns at a fixed place (tu_x_dyn_slots), 0 elsewhere; with it dynamic uniform buffers are right under independent sets
     void (*tu_fwmesh)(VkCommandBuffer, const void *);   // nx2android's Turnip: tu_x_fwmesh_draw (gfx_vk_exec.c fwmesh_draw), NULL elsewhere
     int has_svm;   // DM_VK_POOL_SVM=1 on Turnip: memory pools at the game's own GPU addresses (gfx_vk_core.c pool_svm)
