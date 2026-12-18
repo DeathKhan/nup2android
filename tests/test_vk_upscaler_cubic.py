@@ -57,12 +57,13 @@ static upscaler_image input,output;
 static int square_enabled,square_ok=1,square_view_ok=1,square_calls;
 static int vk_upscale_square_key(uint64_t key){(void)key;return square_enabled;}
 static VkImageView vk_tex_view(const int *tex,const view_t *v,int dim,int arrayed,int kind,vkimg_t **im){
- (void)tex;assert(dim==1&&!arrayed&&!kind&&v->set_levels&&v->nlevels==1&&v->set_layers&&v->nlayers==1);
- assert(v->base_level==input.level&&v->min_layer==input.layer&&v->set_target&&v->target==NVN_TEXTURE_TARGET_2D);
+ (void)tex;assert(dim==1&&!arrayed&&(kind==0||kind==1)&&v->set_levels&&v->nlevels==1&&v->set_layers&&v->nlayers==1&&v->set_target&&v->target==NVN_TEXTURE_TARGET_2D);
+ if(kind==1){assert(v->base_level==output.level&&v->min_layer==output.layer);*im=output.im;return (VkImageView)(uintptr_t)43;}
+ assert(v->base_level==input.level&&v->min_layer==input.layer);
  *im=input.im;return square_view_ok?(VkImageView)(uintptr_t)42:VK_NULL_HANDLE;
 }
-static int vk_upscale_square(vkimg_t *src,VkImageView view,vkimg_t *dst,const VkImageBlit *r){
- assert(src==input.im&&dst==output.im&&view&&(r->srcSubresource.mipLevel==input.level));square_calls++;return square_ok;
+static int vk_upscale_square(vkimg_t *src,VkImageView view,vkimg_t *dst,VkImageView dst_view,const VkImageBlit *r){
+ (void)dst_view;assert(src==input.im&&dst==output.im&&view&&(r->srcSubresource.mipLevel==input.level));square_calls++;return square_ok;
 }
 static int upscaler_contract(const vkshader_t *cs){(void)cs;return contract_ok;}
 static uint64_t vk_tex_slot_handle(const uint64_t *t,const uint64_t *i,int slot){(void)t;(void)i;assert(slot==0);return 1;}

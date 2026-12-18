@@ -30,7 +30,7 @@ void vk_device_lost(VkResult r, const char *where);   // once: what the first un
     X(vkGetDeviceQueue) X(vkCreateBuffer) X(vkDestroyBuffer) X(vkAllocateMemory) X(vkFreeMemory) X(vkBindBufferMemory) X(vkBindImageMemory) X(vkGetBufferMemoryRequirements) \
     X(vkGetImageMemoryRequirements) X(vkCreateImage) X(vkDestroyImage) X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateSampler) X(vkDestroySampler) X(vkMapMemory) X(vkUnmapMemory) X(vkFreeCommandBuffers) X(vkFlushMappedMemoryRanges) X(vkInvalidateMappedMemoryRanges) \
     X(vkCreateCommandPool) X(vkResetCommandPool) X(vkResetCommandBuffer) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkDeviceWaitIdle) \
-    X(vkCreateSemaphore) X(vkWaitSemaphores) X(vkGetSemaphoreCounterValue) X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) X(vkDestroyFence) \
+    X(vkCreateSemaphore) X(vkWaitSemaphores) X(vkGetSemaphoreCounterValue) X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) X(vkGetFenceStatus) X(vkDestroyFence) \
     X(vkCmdPipelineBarrier) X(vkCmdCopyBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkCmdCopyImage) X(vkCmdBlitImage) X(vkCmdFillBuffer) X(vkCmdUpdateBuffer) \
     X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdClearAttachments) X(vkCmdResolveImage) \
     X(vkCreateRenderPass) X(vkCreateRenderPass2) X(vkDestroyRenderPass) X(vkCreateFramebuffer) X(vkDestroyFramebuffer) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) \
@@ -55,6 +55,17 @@ typedef struct {
     VkInstance inst; VkPhysicalDevice pd; VkDevice dev; VkQueue q; uint32_t qf;
     VkPhysicalDeviceProperties props; VkPhysicalDeviceMemoryProperties mem;
     VkPipelineCache pcache;
+    // nx2android's Turnip with TU_X_UBO_STATE=1 (nat_on): a draw's own packets written by tu_x_enc_draw outside any command buffer and called by tu_x_run (gfx_vk_exec.c mtl_nat_draw, lane_draw)
+    uint32_t (*tu_x_enc)(VkDevice, uint32_t *, uint32_t, uint64_t, const void *); int (*tu_x_words)(VkCommandBuffer, const uint32_t *, uint32_t, uint32_t, uint32_t); int nat_on;
+    void (*tu_x_draw)(VkCommandBuffer, const void *);   // nx2android's Turnip (tu_x_draw): a draw's uniform buffers, vertex and index buffers and range in one call (gfx_vk_exec.c lane_draw); NULL elsewhere and without tu_x_ubos
+    void (*tu_x_ubos)(VkCommandBuffer, uint32_t, uint32_t, const void *);   // nx2android's Turnip (tu_x_dyn_ubos) with DM_VK_XUBO=1: dynamic uniform buffers by GPU address (gfx_vk_exec.c xubo_send), NULL elsewhere
+    // Immutable stage sets only: 1 updates offsets in place, 0 performs the canonical bind internally.
+    // Either result completes the bind; never retry. Call on the recorder through vk_dq_call;
+    // by-address CBUF updates must follow, just as after vkCmdBindDescriptorSets.
+    uint32_t (*tu_x_bind_offsets)(VkCommandBuffer, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet *, uint32_t, const uint32_t *);
+    int tu_gs_once;   // nx2android's Turnip (tu_x_gs_once): a geometry shader's memory writes run once per primitive in the driver, so no primitive claim is added (gfx_vk_gs_claim.c)
+    uint32_t tu_dyn_slot;   // nx2android's Turnip: bytes of dynamic descriptors each set owns at a fixed place (tu_x_dyn_slots), 0 elsewhere; with it dynamic uniform buffers are right under independent sets
+    void (*tu_fwmesh)(VkCommandBuffer, const void *);   // nx2android's Turnip: tu_x_fwmesh_draw (gfx_vk_exec.c fwmesh_draw), NULL elsewhere
     int has_svm;   // DM_VK_POOL_SVM=1 on Turnip: memory pools at the game's own GPU addresses (gfx_vk_core.c pool_svm)
     int has_hostptr;   // DM_VK_POOL_HOSTPTR=1 on Turnip: memory pools are the game's own pages imported (VK_EXT_external_memory_host; gfx_vk_core.c pool_hostptr)
     int turnip;   // the driver is Mesa's Turnip: the work-arounds for Qualcomm's driver are off by default (gfx_vk_exec.c: LRZ touches, fragment-depth variants, self-MRT scratch, the per-pass bind cache reset)
@@ -78,10 +89,16 @@ const void *vk_sg_pin(VkShaderStageFlagBits stage, const uint32_t *local);   // 
 // NULL when there is nothing the stage lacks (why empty) or it uses something not covered (why names it); the module then stays as it is
 uint32_t *spv_one_lane(const uint32_t *w, uint32_t nw, uint32_t ops, uint32_t *onw, char *why, size_t nwhy);
 uint32_t vk_mem_type(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid);
+typedef struct { uint64_t lo, hi, end; VkBuffer buf; VkDeviceSize boff; } vkpool_look;
+int vk_pool_look(uint64_t addr, vkpool_look *out);   // the backed pool chunk at addr, copied under the pools' lock (for threads other than the replay's, which pools are not held still for); 0: none
+uint32_t vk_pool_rm_gen(void);   // pools removed so far (a buffer address found before it moved still holds)
+int vk_ubd_pending(void);   // deferred uniform updates wait in this submission: a uniform buffer under one is read from its shadow (vk_ubd_shadow), not from where the game bound it
+int vk_nat_ring(uint32_t **map, uint64_t *iova, uint32_t words);   // a mapped buffer of that many words the GPU reads commands from, and its GPU address; 0 when there is none
+int vk_dq_active(void);   // the two-stage replay is on: driver calls are made later, on the recorder thread
 void vk_init(void);   // once, from mtl_init or the first use
 
 // ---- memory pools (gfx_vk_core.c): the guest's pool memory is GPU memory (AHardwareBuffer mapped over it) ----
-typedef struct { uint64_t lo, hi; VkBuffer buf; VkDeviceMemory mem; void *ahb; int zero_copy, noncoherent, svm; uint8_t *shadow, *baseline; uint64_t serial, base, end; int flags, synced, baseline_complete; uint64_t stamp, stamp0; const void *span; uint64_t gpu; int backed, addressed; uint64_t boff; void *slab; uint32_t slot; } vkpool_t;   // boff: [lo, hi) is at this offset of buf (a slab slot, upstream nx2android 98bee61d2; 0 otherwise), so a binding's offset is addr - lo + boff and gpu includes it; backed: has its VkBuffer (lazy pools get one at their first GPU reference, vk_pool_of); addressed: the game took a GPU address in it (mtl_pool_addressed); serial: unique per pool made (caches of views over a pool's buffer key on it); [base, end): the game's pool, of which [lo, hi) is one chunk (ZC_CHUNK); flags: the NVN pool's (vk_pool_set_flags); baseline: last synchronized GPU-copy contents; baseline_complete: refreshed by a full completion merge, consumed by the next sync; synced, stamp, stamp0, span: a copied pool's incremental sync
+typedef struct { uint64_t lo, hi; VkBuffer buf; VkDeviceMemory mem; void *ahb; int zero_copy, noncoherent, svm; uint8_t *shadow, *baseline; uint64_t serial, base, end; int flags, synced, baseline_complete; uint64_t stamp, stamp0; const void *span; uint64_t gpu; int backed, addressed; uint64_t boff; void *slab; uint32_t slot; int has_inner; } vkpool_t;   // boff: [lo, hi) is at this offset of buf (a slab slot, upstream nx2android 98bee61d2; 0 otherwise), so a binding's offset is addr - lo + boff and gpu includes it; backed: has its VkBuffer (lazy pools get one at their first GPU reference, vk_pool_of); addressed: the game took a GPU address in it (mtl_pool_addressed); serial: unique per pool made (caches of views over a pool's buffer key on it); [base, end): the game's pool, of which [lo, hi) is one chunk (ZC_CHUNK); flags: the NVN pool's (vk_pool_set_flags); baseline: last synchronized GPU-copy contents; baseline_complete: refreshed by a full completion merge, consumed by the next sync; synced, stamp, stamp0, span: a copied pool's incremental sync
 vkpool_t *vk_pool_of(uint64_t addr, uint64_t len);   // the pool containing [addr, addr+len), NULL if none; backed (its buffer made) if it was not yet
 vkpool_t *vk_pool_peek(uint64_t addr, uint64_t len);   // the same without backing it: for CPU-side range checks (p->buf may be VK_NULL_HANDLE)
 vkpool_t *vk_pool_holding(uint64_t addr, uint64_t len);   // the chunk addr lies in when [addr, addr+len) lies in its pool (across chunks too): for CPU reads of the pool's memory, no buffer
@@ -95,6 +112,18 @@ void vk_pools_sync(VkCommandBuffer cb);
 
 // ---- submissions (gfx_vk_core.c) ----
 typedef struct vksub vksub_t;
+// A cold-lowered artifact's scratch and descriptor pools. Begin once on the lowering thread,
+// end before use, record every submission fence, then destroy after removing it from the cache.
+// Destroy never waits: backing is freed after its last-use fence completes. Bytes includes
+// exact scratch backing and a conservative descriptor-pool estimate; it excludes driver chunks.
+typedef struct vk_native_arena vk_native_arena;
+vk_native_arena *vk_native_arena_create(void);
+int vk_native_arena_begin(vk_native_arena *arena);
+void vk_native_arena_end(vk_native_arena *arena);
+int vk_native_arena_active(void);
+uint64_t vk_native_arena_bytes(const vk_native_arena *arena);
+void vk_native_arena_use(vk_native_arena *arena, uint64_t fence);
+void vk_native_arena_destroy(vk_native_arena *arena);
 VkCommandBuffer vk_cmd(void);          // the current submission's main command buffer (recording)
 int vk_cmd_split(void);               //1 only if a new command-buffer part began
 int vk_cmd_parts_left(void);
@@ -102,6 +131,19 @@ void vk_cmd_split_refused(int capacity);
 int vk_readback_ranges(void);
 void vk_readback_unknown(void);   // force full cached-pool merge for this submission
 int vk_sub_open(void);                 // a submission is being recorded
+uint32_t vk_first_prefix_draws(void);   // experimental, startup-only; default 0
+int vk_gpu_feed_drained(void);       // DM_VK_IDLE_FEED: drained, and the last part sent while feeding is done
+extern int vk_feed_fence_want;       // (vk_cmd_split_: the part being sent carries a feeding fence)
+int vk_gpu_drained(void);            // DM_VK_IDLE_CUT: nothing committed is still running and no part of this submission was sent
+int vk_first_prefix_eligible(void);     // first graphics submission of the captured replay frame
+void vk_first_prefix_report(void);     // successful early-submit diagnostic, bounded unless cut stats active
+// Mesh outputs belong to the physical submission slot. The slot is recycled only
+// after its final GPU fence, including every command-buffer part sent early.
+typedef struct {
+    VkBuffer b; VkDeviceMemory m; VkDeviceSize size, used;
+    int bad, noted, pp_half;
+} vk_mesh_arena_t;
+vk_mesh_arena_t *vk_sub_mesh_arena(void);
 VkCommandBuffer vk_upload_cmd(void);   // the current submission's upload command buffer (runs before the main one)
 void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize *off);   // host-visible memory that lives until this submission completes
 // Bounded staging for a texture's first upload once this submission's scratch is over DM_VK_SCRATCH_MAX_MB (gfx_vk_tex.c pkg_upload): one 128 MB buffer and a command
@@ -130,6 +172,9 @@ void vk_table_report(void); // per-600-present table build/reuse costs
 
 // Samples-passed is cumulative across passes/submissions until ResetCounter. Only guest draws are counted.
 int vk_occ_counting(void); // a skipped rasterizing draw may change a later samples-passed report
+void vk_occ_native_prepare(void); // Begin the current samples segment outside a retained chunk; count no draws.
+void vk_occ_native_draws(uint32_t count); // Account successful retained draws in the already-open segment.
+int vk_ubd_overlaps(uint64_t address, uint64_t bytes);
 void vk_occ_draw(void);   // immediately before an actual guest draw, inside its render pass
 void vk_occ_end(void);    // before ending a render pass (also used by reports/resets inside a pass)
 void vk_occ_reset(void);  // NVN samples-passed ResetCounter, preserving command order
@@ -175,6 +220,8 @@ struct vkimg {
     VkFormat fmt_cls[2];   // with fixed_fmt, an image flag and an uncompressed colour format: the uint and the sint format of its texel size, in its list (storage views: vk_tex_view_as)
     VkImageView full;              // a view of the whole image as created
     VkBufferView tbuf;              // buffer textures: a texel buffer view of the pool
+    uint64_t native_pin_bytes; uint32_t native_pins; // Native cache charges each image once, through its last retire fence.
+    uint64_t native_view_generation; // Unique allocation/view identity; 0 once orphaned.
     uint32_t pins; int orphan;      // queued texture snapshots; a detached image survives until its final pin
     uint64_t last_use;              // submission fence of the last use
     uint64_t pool; int64_t off, size; int flags;   // its storage (pool, offset, layout size) and NVN texture flags: images over the same memory find each other
@@ -184,6 +231,7 @@ struct vkimg {
     uint64_t zc_gen;                  // a texture over a movie picture slot (movie_zc_vk.c zc_tex_refresh): the slot's change count last converted into it
 };
 int vk_rt_predict(const tex_t *t, const view_t *vw, VkFormat *fmt, uint32_t *samples, VkImageAspectFlags *aspect, vkimg_t **img_out);   // a render target's attachment format, samples and aspect, its image if made (nothing made; gfx_vk_exec.c predict_rest)
+void *dm_loaded_symbol(const char *lib, const char *sym);         // a symbol of a library loaded in any linker namespace (kgsl_capture.c)
 vkimg_t *vk_tex(const tex_t *t);                                 // the image of a texture object (created, uploaded or refreshed as needed)
 int vk_tex_storage_prepare(const tex_t *t, const view_t *view);                    // before descriptor collection/render pass: preserve contents when adding storage usage
 void vk_lrz_forget(vkimg_t *im);                                 // an image is being dropped: the pass code forgets it (gfx_vk_exec.c)
@@ -192,6 +240,13 @@ VkImageView vk_tex_view(const tex_t *t, const view_t *v, int dim, int arrayed, i
 VkImageView vk_tex_view_as(const tex_t *t, const view_t *v, int dim, int arrayed, int view_kind, vkimg_t **img_out, VkFormat want);   // the same, in the format want (a storage view of the shader's integer class; 0: the texture's own)
 VkFormat vk_int_fmt(uint32_t bytes, int sint);   // the uint (or sint) format of a texel size (1, 2, 4, 8, 16 bytes) that can be stored into; VK_FORMAT_UNDEFINED when none (gfx_vk_tex.c)
 void vk_watch(const vkimg_t *im, const char *what);   // DM_VK_WATCH (gfx_vk_exec.c)
+// Native cache ownership. Pin while holding the submission lock; 0 refuses an
+// orphan. Keep the pin until the chunk's last-use fence has completed. Identity
+// changes on every view/allocation replacement, even if Vulkan reuses handles.
+uint64_t vk_native_image_pin(vkimg_t *im);
+void vk_native_image_unpin(vkimg_t *im);
+uint64_t vk_native_image_pinned_bytes(void);
+uint64_t vk_native_image_identity(const vkimg_t *im);
 vkimg_t *vk_tex_by_id(int tid, const view_t **view_out, const tex_t **tex_out);   // registered texture ID → image (NULL if none)
 VkSampler vk_samp_by_id(int sid);
 extern __thread VkFormat vk_view_fmt; extern __thread uint32_t vk_view_layers;   // the format and layer count of the view vk_tex_view last returned on this thread
@@ -220,19 +275,25 @@ enum { RK_SUPPORT, RK_CBUF, RK_C1, RK_DRV, RK_SBUF, RK_UBO_PTR, RK_SBUF_UBO, RK_
        RK_UNKNOWN = 255 };
 enum { RD_UBO, RD_SSBO, RD_SAMPLED, RD_STORAGE, RD_TBUF, RD_STORAGE_TBUF, RD_IMAGE, RD_SAMPLER };
 enum { RS_NONE, RS_TEX, RS_SLOT, RS_ID, RS_UBO };
+// DMSV_REC (flags): an RK_TEX_UBO array read by record (shader_vk.py classify, BindlessToArray.RecordWindows): samp_arg = shift | handles << 16; element k is the handle at
+// off + (k / handles << shift) + 8 (k % handles). dmsv_rec_off: that byte offset past off
+enum { DMSV_REC = 16 };
 typedef struct __attribute__((packed)) { uint8_t kind, desc, dim, flags; uint16_t binding, count; int16_t reg; uint8_t samp, fmt; int32_t off, samp_arg; } dmsv_bind;
+static inline uint32_t dmsv_rec_off(int rec, uint32_t k) { uint32_t w = (uint32_t)rec >> 16; return rec && w ? (k / w << (rec & 15)) + 8 * (k % w) : 8 * k; }
 _Static_assert(sizeof(dmsv_bind) == 20, "dmsv_bind");
 typedef struct {
     uint64_t key; int stage;          // NVN stage: 0 vertex 1 fragment 2 geometry 3 tess control 4 tess eval 5 compute
     VkShaderModule mod;
     VkDescriptorSetLayout dsl; int set;   // the set this stage's bindings were moved to (vertex 1, fragment 2, geometry 3; compute 0: set 0 of a graphics layout is the texture table, vk_tbl_dsl)
     int nbind; const dmsv_bind *b;
+    int tbl_rec;   // the table arrays' record form (dmsv_bind flags DMSV_REC: samp_arg), 0: one handle every 8 bytes
     uint8_t tbl[96]; int ntbl, tbl_reg, tbl_off;   // bindings moved to the texture table set (1 + slot: 2D, 2D array, cube; gfx_vk_exec.c tbl_set), their count, and the uniform buffer (register, byte offset) the handles come from
     int npool;                        // of those, the pool arrays (RK_TEXP / RK_SAMPP; tbl[i] = 1 + TBL_SLOTS + pool slot: 2D, 2D array, cube, 3D, samplers), bound by texture / sampler ID (tbl_set)
     const uint8_t *c1; uint32_t c1_len; VkBuffer c1_buf; VkDeviceSize c1_off;
     uint32_t local[3];
     uint32_t ubo_extent[16];           // proven base-module read extents by guest uniform slot; zero means unknown (graphics shadow copies only)
-    uint8_t dyn[96]; int ndyn;          // 0 static, 1 dynamic uniform, 2 dynamic storage; ndyn includes both, sorted by binding at each bind
+    uint8_t dyn[96]; int ndyn;
+    uint64_t ro_ubo_mask;               // DM_SPV_RO_SSBO_UBO=1: bit i => RK_SBUF binding i promoted to Uniform Block          // 0 static, 1 dynamic uniform, 2 dynamic storage; ndyn includes both, sorted by binding at each bind
     int xfb; uint32_t xfb_stride[4];    // a vertex shader that captures transform feedback (its SPIR-V has the Xfb execution mode), and each buffer's stride
     uint32_t *spv, nspv;                // its SPIR-V as the module was made from it, for the variants below
     struct { uint64_t um, im; uint32_t xo; int fd; VkShaderModule mod; } var[8]; int nvar;   // variants whose sampled bindings (bit = index in b) of an integer view read uint (um) / int (im) texels,
@@ -243,10 +304,12 @@ typedef struct {
     uint32_t gs_claim_invocations;     // transformed geometry shader: claim slots per input primitive, zero when unchanged
     int storage_images;                 // replay preflight: 0 unknown, 1 has reflected storage images, 2 none
     int setmemo;                        // gfx_vk_exec.c stage_set: 1 its set may be memoized per stage, 2 not (it reads handles or addresses from uniform buffer memory), 0 not known yet
+    int fwmesh;   // the firmware form of a mesh kernel (shader_meshwrap fw_key; entry point dm_fwmesh): drawn by nx2android's Turnip through the Adreno 830's firmware mesh path
     int pv_gs;   // a geometry shader shader_vk.py generated for a fragment shader that reads inputs per vertex (shader_pvgs.py): bound in place of a program's missing geometry stage
     // an NVN2 task (1) or mesh (2) kernel (bundle stage 6 / 7; shader_meshwrap.facts in its header words): its workgroup's threads, its payload's words, whether the mesh shader has a task,
     // a primitive's vertices, the most vertices and primitives a workgroup, and the words a vertex has in the emulation's vertex buffer (gfx_vk_exec.c mesh_draw)
-    int mesh_kind; uint32_t mesh_threads, mesh_pay, mesh_task, mesh_verts, mesh_max_v, mesh_max_p, mesh_ncomp;
+    uint8_t cdim;   // a compute shader that may read its dispatch's group counts from c0 (spv_cdim.h); 0: an indirect dispatch needs no copy of them
+    int mesh_kind; uint32_t mesh_packed, mesh_threads, mesh_pay, mesh_task, mesh_verts, mesh_max_v, mesh_max_p, mesh_ncomp;
     int wmem;                           // gfx_vk_exec.c shader_wmem: 1 it writes memory (stores to storage buffers or images, atomics), 2 not, 0 not known yet
     int used;                           // returned to the replay (not only to the warm pass, gfx_vk_exec.c gpl_warm): kept for good
     uint32_t mark_var;                  // DM_VK_POOL_MARK: the pool read marks' buffer variable (gfx_vk_shader.c spv_pool_mark), 0 none; its stores are not the game's memory writes (shader_wmem)

@@ -277,6 +277,14 @@ Most service calls can be found before they crash, before the first boot or the 
 
 ## Input
 
+### Opt-in sprint preference in the Android pause menu
+
+- **Symptom:** a game uses different sprint buttons or hold/toggle behavior across movement contexts, with no persistent player preference.
+- **Cause:** sprint is a game-defined action; a global host button remap would also change unrelated menus and other games.
+- **Fix:** a profile with matching native hooks opts in with `DM_SPRINT_MODE=original|hold|toggle` and optional `DM_SPRINT_BUTTON=stick|button` (default stick). The Android pause menu's Game tab then offers Original, Hold stick, Toggle stick, Hold B and Toggle B. Missing or invalid configuration hides the row and prevents writes to the sprint state words. Enabling these variables without compatible game hooks is unsupported.
+- **State and persistence:** `sprint_mode.h` maps the five menu choices to mode 0/1/2 and binding 0/1. `hle_fcount.c` publishes them at `dm_fps_state+0x250` and `+0x254` each present; game hooks own the adjacent latch/context state and actual input semantics. Menu preferences use atomics. Android reads the profile environment before `settings.txt`, before starting input/game threads. A player choice persists per app as `sprint=0..4`; explicit Original (0) overrides the profile default. An untouched preference follows the profile and is not written when another setting changes. Other profiles remain disabled even if their settings file contains a sprint value.
+- **Found on:** [Pokémon Legends: Arceus](../../dm/games/01001F5010DFA000/README.md), whose game-specific hooks implement sprint contexts. Executable host tests cover default selection, all choices, missing/invalid opt-in, state-word isolation, Original persistence and Android menu indexing; device validation is recorded in the game note.
+
 ### Controller disconnect between style and player lookup
 
 - **Symptom:** clang reports a negative shift in `fill` or `vib_targets` (`hle_hid.c`).

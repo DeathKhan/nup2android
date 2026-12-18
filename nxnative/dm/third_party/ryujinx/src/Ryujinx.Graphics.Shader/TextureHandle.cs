@@ -10,6 +10,7 @@ namespace Ryujinx.Graphics.Shader
         SeparateSamplerId = 2,
         SeparateConstantSamplerHandle = 3,
         Direct = 4,
+        CombinedSamplerRecords = 5, // nxnative: a table of combined handles read by record (BindlessToArray RecordWindows): offset 0 = the window's first handle word, offset 1 = the record shift | the window's handles << 4
     }
 
     public static class TextureHandle

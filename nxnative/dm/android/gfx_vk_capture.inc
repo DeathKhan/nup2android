@@ -372,7 +372,7 @@ static void cap_registries(uint32_t submit) {
     if (g_cap_ntreg0 < g_ntreg) { g_cap_treg0 = realloc(g_cap_treg0, g_ntreg * sizeof *g_cap_treg0); memset(g_cap_treg0 + g_cap_ntreg0, 0, (g_ntreg - g_cap_ntreg0) * sizeof *g_cap_treg0); g_cap_ntreg0 = g_ntreg; }
     reads = malloc((size_t)MAX(g_ntreg, 1) * sizeof *reads);
     for (int i = 0; i < g_ntreg; i++) {
-        const treg_ver *r = &g_treg[i].cur; cap_treg0 *o = &g_cap_treg0[i];
+        const treg_ver *r = &treg_at(i)->cur; cap_treg0 *o = &g_cap_treg0[i];
         if (r->ok == o->ok && (!r->ok || (r->has_v == o->has_v && !memcmp(&r->t, &o->t, sizeof r->t) && (!r->has_v || !memcmp(&r->v, &o->v, sizeof r->v))))) continue;
         cap_treg e = {i, r->ok, r->has_v, 0, 0, r->t, r->v}; o->ok = r->ok; o->has_v = r->has_v; o->t = r->t; o->v = r->v;
         if (r->ok) reads[nreads++] = r->t;

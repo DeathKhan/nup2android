@@ -33,24 +33,39 @@ class BufferMemo(unittest.TestCase):
             decl.append(header[begin:header.index('};', begin) + 2])
         decl.append(next(x for x in header.splitlines() if x.startswith('typedef struct ') and x.endswith(' dmsv_bind;')))
         memo_type = next(x for x in source.splitlines() if x.startswith('typedef struct ') and x.endswith(' set_memo_t;'))
-        ssbo_case = source[source.index('        case OP_BIND_SSBO:'):source.index('        case OP_BIND_TEX:', source.index('        case OP_BIND_SSBO:'))]
+        ssbo_case = source[source.index('        case OP_BIND_SSBO: {'):source.index('        case OP_BIND_TEX:', source.index('        case OP_BIND_SSBO: {'))]
         code = r"""
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wunused-but-set-global"
+#pragma clang diagnostic ignored "-Wself-assign"
+#endif
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan_core.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <assert.h>
 DECL
-enum { MEMO_CB = 48, OP_BIND_SSBO = 123, SB_ALIGN = 256 };
+enum { MEMO_CB = 48, MEMO_N = 1024, OP_BIND_SSBO = 123, SB_ALIGN = 256 };
+typedef struct { uint64_t pool; int64_t off, size; } stimg_t;
 typedef struct { int stage,index;uint64_t addr,size; } p_bind_buf;
-typedef struct { int nbind,ndyn,setmemo;const dmsv_bind *b;uint8_t dyn[96],tbl[96]; } vkshader_t;
+typedef struct { int stage,nbind,ndyn,setmemo;uint64_t ro_ubo_mask;const dmsv_bind *b;uint8_t dyn[96],tbl[96]; } vkshader_t;
 typedef struct { uint64_t lo,hi,end;VkBuffer buf;VkDeviceSize boff; } vkpool_t;   // boff: where the pool starts in its buffer
-static struct { p_bind_buf ssbo[6][16],ubo[6][16]; } S;
-static struct { struct { VkPhysicalDeviceLimits limits; } props; } V;
+static struct { p_bind_buf ssbo[6][16],ubo[6][16]; uint64_t bind_sig[6]; } S;
+static struct { struct { VkPhysicalDeviceLimits limits; } props; int turnip; } V;
 MEMO_TYPE
-static set_memo_t g_smemo[3];
+static set_memo_t g_smt[3][MEMO_N], *g_smcur[3];
+static uint64_t g_memo_push=1,g_memo_why[10];
+int g_memo_log=0;
 static uint64_t g_set_epoch=1,g_bind_gen[6],g_ssbo_gen[6],g_ubo_gen[6],g_ubd_gen,g_tex_gen,g_samp_gen,g_num_um,g_num_im;
 static uint32_t g_draw_binst,pool_gen;
+static inline set_memo_t *set_memo_slot(int st, const vkshader_t *s) {
+ uint64_t x = (uint64_t)(uintptr_t)s * 0x9E3779B97F4A7C15ull ^ S.bind_sig[st] ^ (uint64_t)g_draw_binst * 0xC2B2AE3D27D4EB4Full;
+ x ^= x >> 29; return &g_smt[st][(x * 0xD6E8FEB86659FD93ull >> 40) % MEMO_N]; }
+static inline int xubo_dyn(const vkshader_t *s, int i) { (void)s; (void)i; return 0; }
+static inline void ro_ubo_clamp_range(VkDescriptorBufferInfo *d) { (void)d; }
+#define VKLOG(...) ((void)0)
 static int g_buffer_memo=1,cb_reads,driver_reads;
 static VkDescriptorBufferInfo g_draw_claim,cb_value,driver_value;
 static vkpool_t pool={0x100000,0x200000,0x200000,(VkBuffer)(uintptr_t)3,0};
@@ -89,7 +104,7 @@ static const dmsv_bind bindings[]={
 };
 static vkshader_t shader={.nbind=6,.ndyn=5,.b=bindings,.dyn={0,1,1,2,2,2}};
 static void baseline(void) {
- memset(g_smemo,0,sizeof g_smemo);memset(g_bind_gen,0,sizeof g_bind_gen);
+ memset(g_smt,0,sizeof g_smt);memset(g_bind_gen,0,sizeof g_bind_gen);
  memset(g_ssbo_gen,0,sizeof g_ssbo_gen);memset(g_ubo_gen,0,sizeof g_ubo_gen);
  g_tex_gen=g_samp_gen=g_ubd_gen=0;pool_gen=g_draw_binst=0;g_set_epoch=1;g_buffer_memo=1;
  memset(&S,0,sizeof S);pool.buf=(VkBuffer)(uintptr_t)3;
@@ -99,7 +114,7 @@ static void baseline(void) {
  driver_value=(VkDescriptorBufferInfo){(VkBuffer)(uintptr_t)1,256,4096};
  g_draw_claim=(VkDescriptorBufferInfo){(VkBuffer)(uintptr_t)4,4096,2048};
  shader.setmemo=0;assert(set_memo_ok(&shader)&&shader.setmemo==3);
- set_memo_t *m=&g_smemo[2];m->s=&shader;m->epoch=1;m->ncb=5;m->set=(VkDescriptorSet)(uintptr_t)8;
+ set_memo_t *m=set_memo_slot(2,&shader);m->s=&shader;m->epoch=1;m->ncb=5;m->set=(VkDescriptorSet)(uintptr_t)8;
  uint8_t ci[]={1,2,3,4,5},pos[]={0,3,1,2,4};memcpy(m->ci,ci,5);memcpy(m->cpos,pos,5);
  m->cd[0]=(VkDescriptorBufferInfo){driver_value.buffer,0,4096};
  m->cd[1]=(VkDescriptorBufferInfo){cb_value.buffer,0,2432};
@@ -110,7 +125,7 @@ static void baseline(void) {
  cb_reads=driver_reads=0;
 }
 int main(void) {
- uint32_t dofs[96];baseline();set_memo_t *m=&g_smemo[2];
+ uint32_t dofs[96];baseline();set_memo_t *m=set_memo_slot(2,&shader);
  // Every draw refreshes the disjoint claim range even without a guest generation change.
  g_draw_claim.offset=8192;assert(set_memo_get(2,&shader,dofs)&&dofs[4]==8192&&!cb_reads&&!driver_reads);
  // Actual SSBO record handler changes only the storage generation; equal rebinds do nothing.
@@ -138,7 +153,7 @@ int main(void) {
  update=S.ssbo[2][0];update.addr+=256;bind_storage(update);assert(!set_memo_get(2,&shader,dofs));shader.dyn[3]=2;
  // Every original guard remains conservative.
  for(int which=0;which<8;which++){baseline();switch(which){case0:break;default:break;}}
- baseline();g_bind_gen[2]++;assert(!set_memo_get(2,&shader,dofs));
+ baseline();S.bind_sig[2]^=1;assert(!set_memo_get(2,&shader,dofs));
  baseline();g_tex_gen++;assert(!set_memo_get(2,&shader,dofs));
  baseline();g_samp_gen++;assert(!set_memo_get(2,&shader,dofs));
  baseline();pool_gen++;assert(!set_memo_get(2,&shader,dofs));

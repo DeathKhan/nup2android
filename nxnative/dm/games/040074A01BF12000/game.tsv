@@ -44,3 +44,10 @@ render_cond	on
 # Dynamic resolution and the present interval read the GPU time between the frame's timestamp reports (about 26 a frame): with one time for the whole submission they read about 0,
 # the game kept 2304x1296 at 46 ms of GPU a frame and fell to interval 3 (15 fps before the odd-interval fix of the display link, 20 after). Each report takes its segment's GPU start / end: in the slow areas it steps down to 1152x648 with its upscaler and holds 30 fps
 gpu_timestamps	segment
+
+# ---- Frame rate ----
+# The game's own rates are 60, 30 and 20 fps (its controller's present intervals), and it steps its world by the one it picked: a view whose frames take 18 ms fell to 30.
+# The host's frame step decides how long each frame is shown instead, in ticks of 1/120 s (60, 40, 30, 24, 20 fps), and the game is handed that rate where its controller
+# divides 60 by its interval (patches.py OBS_SEAD_RATE), so it keeps its speed at each of them
+fps_target	60
+fps_step	steady

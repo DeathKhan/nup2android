@@ -30,6 +30,11 @@ def fixture(source):
     end = draw.index("    if (g_order_check)", start) if "    if (g_order_check)" in draw else draw.index("    uint64_t tdesc =", start)
     selection = draw[start:end]
     return r"""
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wunused-but-set-global"
+#pragma clang diagnostic ignored "-Wself-assign"
+#endif
 #include <vulkan/vulkan_core.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -49,12 +54,33 @@ typedef struct { uint64_t end; } vkpool_t;
 typedef struct { int set_target,target; } view_t;
 typedef struct { struct { int target,width,height,depth,format; } d; struct {uint64_t size;} L; } tex_t;
 typedef struct {uint64_t last_use;} vkimg_t;
-typedef struct {uint64_t key;int ntbl,npool,tbl_reg,tbl_off,nbind,set;uint8_t tbl[96];const dmsv_bind*b;} vkshader_t;
+typedef struct {uint64_t key;int ntbl,npool,tbl_reg,tbl_off,tbl_rec,nbind,set;uint8_t tbl[96];const dmsv_bind*b;} vkshader_t;
+typedef struct { uint64_t pool; int64_t off, size; } stimg_t;
+typedef struct { int nimg; stimg_t img[32]; } set_memo_t;
+typedef struct { struct { uint64_t job; } ring; } tbl_overflow_identity;
+enum { TFR_OK = 0, TFR_NO = 1 };
+static int g_native_compiling, g_ring_on, g_ring_one, g_x_nosetmemo, storage_check, g_fstorage_collecting, g_prof_on;
+static VkDescriptorSet g_native_table;
+static struct { struct { int valid; VkDescriptorSet set; } slot; } g_tbl_overflow;
+static uint64_t g_fstorage_verify_hash[3], g_prof2_ns[16], g_table_canonical;
+static set_memo_t *g_smcur[3], *g_smown[3], *g_smsaved[3];
+static stimg_t g_stimg[3][32];
+static int tbl_overflow_identity_get(tbl_overflow_identity *id) { (void)id; return 0; }
+static int tbl_overflow_reuse_reason(VkDescriptorSet set, unsigned kinds, const tbl_overflow_identity *now) { (void)set; (void)kinds; (void)now; return TFR_NO; }
+static void tbl_overflow_save(VkDescriptorSet set, unsigned kinds, const tbl_overflow_identity *before, uint64_t logpos) { (void)set; (void)kinds; (void)before; (void)logpos; }
+static uint64_t vk_reglog_visible_end(uint64_t before) { (void)before; return 0; }
+static void vk_tex_pool_read(int read) { (void)read; }
+void vk_reg_fast_report(void) {}
+static int pool_mark_real(void) { return 0; }
+static void idlog_note(int k, int id, int ps, const tex_t *t, const view_t *v, int fits, int ok, int warm, int dummy, const char *where) { (void)k; (void)id; (void)ps; (void)t; (void)v; (void)fits; (void)ok; (void)warm; (void)dummy; (void)where; }
 static struct { p_bind_buf ubo[6][16]; vkshader_t *sh[6]; } S;
 static struct {VkDevice dev;} V;
 static uint64_t g_set_epoch=1,g_tex_gen=1,g_samp_gen=1,clock_,allocs;
 static int g_tracing,g_x_nosetc,g_x_nosetc_bits,g_pool_tex_base,g_pool_samp_base,g_var_now,g_fs_buffer_collect;
 static uint64_t g_ring_full,g_ring_patch,g_ring_ids,g_ring_hits,g_ring_none,g_ring_ns;
+static uint64_t g_ring_why[6],g_ring_full_ns,g_ring_patch_ns,g_ring_chunks,g_ring_chunk_ns;
+static int g_ring_chunk=1;
+static uint64_t g_tbl_overflow_saved,g_tbl_overflow_hits,g_tbl_overflow_changed;
 static int g_pool_strict,g_pdum_lo=-1,g_pdum_hi,g_pdum_nf;
 static unsigned g_pdum_kinds,g_pdum_f[16];
 uint64_t g_tex_gen_why[4];
@@ -300,6 +326,11 @@ def ring_fixture(source):
     ring = source[start:source.index("static VkDescriptorSet tbl_set", start)]
     ring = ring.replace(function(source, "static void pool_prefetch(void) {"), "")   # (the prefetch walks the texture registry, not the ring)
     return r"""
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wunused-but-set-global"
+#pragma clang diagnostic ignored "-Wself-assign"
+#endif
 #include <vulkan/vulkan_core.h>
 #include <assert.h>
 #include <pthread.h>
@@ -314,11 +345,27 @@ enum {TBL_SLOTS=3,POOL_TEX_SLOTS=4,POOL_B0=3,POOL_SAMP_B=7};
 typedef struct {int set_target,target;} view_t;
 typedef struct {struct {int target,width,height,depth,format;} d;struct {uint64_t size;} L;} tex_t;
 typedef struct {uint64_t last_use;} vkimg_t;
-static struct {VkDevice dev;} V;
+static struct {VkDevice dev;int turnip;} V;
 static int g_pool_tex_base,g_pool_samp_base,g_pool_strict,g_pdum_lo=-1,g_pdum_hi,g_pdum_nf;
+#define die(...) do { fprintf(stderr, __VA_ARGS__); abort(); } while(0)
+static int g_idlog[2]={-1,-1},g_ring_cold=-1,g_ring_copy=-1,g_ring_wait=-1,g_fill_soft=-1,g_fill_soft_now,g_prof_on;
+static uint64_t g_cold_hits,g_cold_turns,g_cold_dups,g_cold_spill,g_cold_max,g_ring_copies,g_ring_copy_ns,g_ring_waits,g_ring_wait_ok,g_ring_wait_ns,g_soft_waits,g_tex_frame,g_set_epoch=1,g_prof2_ns[16];
+static void vk_tex_pool_read(int read){(void)read;}
+static int pool_mark_real(void){return 0;}
+static void vk_image_memory_soft(int on){(void)on;}
+static int vk_image_memory_soft_failed(void){return 0;}
+static int vk_rt_predict(const tex_t *t,const view_t *vw,VkFormat *fmt,uint32_t *samples,VkImageAspectFlags *aspect,vkimg_t **img_out){(void)t;(void)vw;(void)fmt;(void)samples;(void)aspect;if(img_out)*img_out=NULL;return 0;}
+static uint32_t vk_tex_storage_h32(const tex_t *t){(void)t;return 0;}
+uint64_t vk_fulog_seq(void){return 0;}
+int vk_fulog_take(uint64_t from,uint64_t to,uint32_t *out,int max){(void)from;(void)to;(void)out;(void)max;return 0;}
+int mtl_wait(uint64_t fence,uint64_t timeout_ns){(void)fence;(void)timeout_ns;return 0;}
+
 static unsigned g_pdum_kinds,g_pdum_f[16];
 uint64_t g_tex_gen_why[4],g_samp_gen=2;
 static uint64_t g_ring_full,g_ring_patch,g_ring_ids,g_ring_hits,g_ring_none,g_ring_ns;
+static uint64_t g_ring_why[6],g_ring_full_ns,g_ring_patch_ns,g_ring_chunks,g_ring_chunk_ns;
+static int g_ring_chunk=1;
+static uint64_t g_tbl_overflow_saved,g_tbl_overflow_hits,g_tbl_overflow_changed;
 static uint64_t job=1,last_fence=10,done=10,clock_,set_fence[7];
 uint64_t nvn_replaying_job(void){return job;}
 static uint64_t tick(void){return ++clock_;}
@@ -398,12 +445,13 @@ static void mock_update(VkDevice dev,uint32_t n,const VkWriteDescriptorSet*w,uin
  }
 }
 #define vkUpdateDescriptorSets mock_update
+void vk_dq_update_unbound(VkDevice d,uint32_t nw,const VkWriteDescriptorSet *w,uint32_t nc,const VkCopyDescriptorSet *c){vkUpdateDescriptorSets(d,nw,w,nc,c);}
 RING
 static VkDescriptorSet take(void){VkDescriptorSet s=tbl_ring(0,17);if(s)set_fence[(uintptr_t)s]=last_fence+1;return s;}
 static uintptr_t sampler(VkDescriptorSet s){return(uintptr_t)captured[(uintptr_t)s][7][1].sampler;}
 static uintptr_t img(VkDescriptorSet s){return(uintptr_t)captured[(uintptr_t)s][3][1].imageView;}
 static void next(uint64_t nextjob){done=++last_fence;job=nextjob;}
-int main(int argc,char **argv){
+int main(int argc,char **argv){ setenv("DM_VK_RING_MAX","6",1);
  assert(argc==2);int mode=atoi(argv[1]);
  if(mode==0){
   // Both registrations already exist globally before the older job replays.
@@ -454,11 +502,12 @@ int main(int argc,char **argv){
   // an unread ID's image stays bound, but the fill does not count it as drawn
   mark_cold=2;VkDescriptorSet a=take();assert(img(a)==10101&&cold_lookups==1);
  }else if(mode==12){
-  // DM_VK_POOL_MARK: no set free (mode 5's exhaustion) and the recording submission's set is drawn with again, never NULL (tbl_set's 70 MB sets)
+  // DM_VK_POOL_MARK: when all ring sets are still referenced, never reuse a stale marked set; fall back to NULL for a fresh canonical table.
   mark_on=1;VkDescriptorSet a=NULL;for(int i=0;i<6;i++){last_fence++;assert((a=take()));}
-  g_samp_gen++;assert(take()==a&&g_ring_stale==1&&g_ring_none==1);
-  job=0;assert(take()==a);   // (the latest job: not an earlier one)
-  job=1;g_samp_gen++;g_pool_tex_base=1;assert(!take());   // bases moved: its entries are not this draw's
+  (void)a;
+  g_samp_gen++;assert(!take()&&g_ring_stale==0&&g_ring_none==1);
+  job=0;assert(!take()&&g_ring_stale==0&&g_ring_none==2);
+  job=1;g_samp_gen++;g_pool_tex_base=1;assert(!take()&&g_ring_stale==0&&g_ring_none==3);
  }
  for(int i=0;i<RING_N;i++){free(g_ring[i].img);free(g_ring[i].pend);}
  return 0;
@@ -483,7 +532,7 @@ class PoolTables(unittest.TestCase):
                 c, exe = folder / (name + ".c"), folder / name
                 c.write_text(fixture(text), encoding='utf-8')
                 subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
-                                "-Wno-misleading-indentation", "-fsanitize=address,undefined",
+                                "-Wno-misleading-indentation", "-Wno-unused-variable", "-Wno-unused-function", "-fsanitize=address,undefined",
                                 "-I" + str(ROOT / "nxnative/dm/third_party/vulkan-headers/include"),
                                 "-I" + str(ROOT / "nxnative/dm/gfx/nvn"),
                                 str(c), "-o", str(exe)], check=True)
@@ -513,7 +562,7 @@ class PoolTables(unittest.TestCase):
                 c, exe = folder / (name + ".c"), folder / name
                 c.write_text(ring_fixture(text), encoding='utf-8')
                 subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
-                                "-Wno-misleading-indentation", "-pthread",
+                                "-Wno-misleading-indentation", "-Wno-unused-variable", "-Wno-unused-function", "-Wno-unused-parameter", "-pthread",
                                 "-fsanitize=address,undefined",
                                 "-I" + str(ROOT / "nxnative/dm/third_party/vulkan-headers/include"),
                                 str(c), "-o", str(exe)], check=True)

@@ -1,0 +1,8 @@
+<Project>
+  <PropertyGroup>
+    <FixtureArtifacts>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../../dist/arceus-fixtures-tool/'))</FixtureArtifacts>
+    <BaseIntermediateOutputPath>$(FixtureArtifacts)obj/</BaseIntermediateOutputPath>
+    <MSBuildProjectExtensionsPath>$(FixtureArtifacts)obj/</MSBuildProjectExtensionsPath>
+    <BaseOutputPath>$(FixtureArtifacts)bin/</BaseOutputPath>
+  </PropertyGroup>
+</Project>

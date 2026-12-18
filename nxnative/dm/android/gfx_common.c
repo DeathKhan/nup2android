@@ -114,6 +114,11 @@ void mtl_prog_unpin(prog_t *p) { (void)p; }
 
 // Null backend fallbacks; Vulkan retains registry versions/native images.
 __attribute__((weak)) void vk_registry_job_pin(uint64_t id) { (void)id; }
+__attribute__((weak)) uint64_t vk_registry_job_enqueue(uint64_t *counter) {
+    uint64_t old = __atomic_load_n(counter, __ATOMIC_RELAXED);
+    if (old >= (UINT64_C(1) << 63) - 1) die("asynchronous job ID exhausted");
+    __atomic_store_n(counter, old + 1, __ATOMIC_RELEASE); return old + 1;
+}
 __attribute__((weak)) void vk_registry_job_unpin(uint64_t id) { (void)id; }
 __attribute__((weak)) void mtl_tex_pin(uint64_t serial) { (void)serial; }
 __attribute__((weak)) void mtl_tex_unpin(uint64_t serial) { (void)serial; }

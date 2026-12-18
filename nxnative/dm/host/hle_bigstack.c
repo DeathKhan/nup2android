@@ -106,8 +106,64 @@ void *dm_bigstack_caller(void *ra) {
 
 // A log line (dm.h LOG). The variable arguments stay where the caller put them (on its stack, which stays mapped); only the formatting moves: log_emit is entered through
 // dm_bigstack_enter as a take-over is, with the argument list by address, so on a guest stack it runs on the host stack and anywhere else it is jumped to directly
+// Lines are handed to a writer thread (DM_LOG_ASYNC, start-up; on by default on Android, =0: written by the caller as before). On Android stderr is files/log.txt on
+// shared storage, line-buffered: every line was a write() by the thread that logged it, under the stderr lock, and one could take many milliseconds. Breath of the Wild
+// on the Odin 3 ran a 27 ms frame every 70 frames, the cadence of a statistics line of the replay thread. The caller formats the line into a ring (a short mutex);
+// a line too long for the ring's slot, a full ring or no writer yet goes the old way after the queued lines (order kept). dm_log_flush writes what is queued (the crash
+// handler, before _exit), taking the lock only by trylock so a signal cannot wait on a writer it interrupted
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+enum { LOGQ = 1 << 18, LOGLINE = 4096 };
+static char *g_lq; static size_t g_lq_r, g_lq_w; static int g_lq_mode = -1; static pthread_mutex_t g_lq_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_lq_cv = PTHREAD_COND_INITIALIZER, g_lq_room = PTHREAD_COND_INITIALIZER;
+static void lq_out(size_t r, size_t w) {   // (the ring's bytes [r, w), wrapped)
+    flockfile(stderr);
+    while (r < w) { size_t a = r % LOGQ, n = w - r; if (n > LOGQ - a) n = LOGQ - a; fwrite(g_lq + a, 1, n, stderr); r += n; }
+    fflush(stderr); funlockfile(stderr);
+}
+static void *lq_thread(void *arg) {
+#ifdef __APPLE__
+    (void)arg; pthread_setname_np("dm log");
+#else
+    (void)arg; pthread_setname_np(pthread_self(), "dm log");
+#endif
+    for (;;) { pthread_mutex_lock(&g_lq_mu); while (g_lq_r == g_lq_w) pthread_cond_wait(&g_lq_cv, &g_lq_mu);
+        size_t r = g_lq_r, w = g_lq_w; pthread_mutex_unlock(&g_lq_mu);
+        lq_out(r, w);
+        pthread_mutex_lock(&g_lq_mu); g_lq_r = w; pthread_cond_broadcast(&g_lq_room); pthread_mutex_unlock(&g_lq_mu); }
+    return NULL;
+}
+void dm_log_flush(void) {
+    if (g_lq_mode != 1) return;
+    for (int i = 0; i < 50; i++) {   // up to ~100 ms: the writer may be in the middle of a write (it holds no lock then)
+        if (pthread_mutex_trylock(&g_lq_mu)) { struct timespec t = {0, 2000000}; nanosleep(&t, NULL); continue; }
+        size_t r = g_lq_r, w = g_lq_w; g_lq_r = w; pthread_mutex_unlock(&g_lq_mu);
+        if (r == w) return;
+        lq_out(r, w); return; }
+}
 static void log_emit(const char *fmt, va_list *ap) __attribute__((used));
 static void log_emit(const char *fmt, va_list *ap) {
+    if (g_lq_mode < 0) { pthread_mutex_lock(&g_lq_mu);
+        if (g_lq_mode < 0) { const char *e = getenv("DM_LOG_ASYNC");
+#ifdef __ANDROID__
+            int on = !(e && *e == '0');
+#else
+            int on = e && *e == '1';
+#endif
+            pthread_t t; g_lq = on ? malloc(LOGQ) : NULL; g_lq_mode = on && g_lq && !pthread_create(&t, NULL, lq_thread, NULL) ? 1 : 0; if (g_lq_mode == 1) pthread_detach(t); }
+        pthread_mutex_unlock(&g_lq_mu); }
+    if (g_lq_mode == 1) {
+        char line[LOGLINE]; va_list c; va_copy(c, *ap); int n = vsnprintf(line, sizeof line - 1, fmt, c); va_end(c);
+        if (n >= 0 && n < (int)sizeof line - 1) { line[n++] = '\n';
+            pthread_mutex_lock(&g_lq_mu);
+            while (g_lq_w - g_lq_r + (size_t)n > LOGQ) pthread_cond_wait(&g_lq_room, &g_lq_mu);   // (a full ring: the writer is behind; wait for room rather than reorder)
+            for (int i = 0; i < n; i++) g_lq[(g_lq_w + (size_t)i) % LOGQ] = line[i];
+            g_lq_w += (size_t)n; pthread_cond_signal(&g_lq_cv); pthread_mutex_unlock(&g_lq_mu); return; }
+        // a longer line: after the queued ones, by the caller
+        pthread_mutex_lock(&g_lq_mu); while (g_lq_r != g_lq_w) pthread_cond_wait(&g_lq_room, &g_lq_mu);
+        flockfile(stderr); vfprintf(stderr, fmt, *ap); fputc('\n', stderr); funlockfile(stderr); pthread_mutex_unlock(&g_lq_mu); return;
+    }
     flockfile(stderr); vfprintf(stderr, fmt, *ap); fputc('\n', stderr); funlockfile(stderr);
 }
 void log_emit_bs(const char *fmt, va_list *ap);

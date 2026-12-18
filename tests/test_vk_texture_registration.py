@@ -32,6 +32,7 @@ class TextureRegistration(unittest.TestCase):
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -41,6 +42,7 @@ class TextureRegistration(unittest.TestCase):
 typedef struct {tex_t t;view_t v;uint8_t ok,has_v;uint64_t seq;} treg_ver;
 typedef struct {treg_ver cur;} treg_t;
 static treg_t *g_treg;static int g_ntreg;
+static inline treg_t *treg_at(int tid){return &g_treg[tid];}
 static pthread_mutex_t g_rmu=PTHREAD_MUTEX_INITIALIZER;
 static char logs[300000];static size_t used;static int mutate;
 static void logger(const char *format,...){
@@ -90,12 +92,16 @@ int main(void){
         start = source.index("enum { TREG_OLD")
         declarations = source[start:source.index("int vk_tex_id_max", start)]
         history = source[source.index("static struct { uint64_t id, refs, sampler_seq, texture_seq; } *g_registry_jobs;"):source.index("void mtl_reg_tex(")]
-        helper = history + "\n" + function(source, "void mtl_reg_tex(") + "\n" + function(source, "vkimg_t *vk_tex_by_id(")
+        reg_fast = source[source.index("static int g_reg_fast = -1;"):source.index("void vk_reg_fast_report(")]
+        helper = history + "\n" + function(source, "void mtl_reg_tex(") + "\n" + reg_fast + "\n" + function(source, "vkimg_t *vk_tex_by_id(")
         code = r"""
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
+#define VKLOG(...) ((void)0)
+#define VKRED_ONCE(...) ((void)0)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -103,6 +109,12 @@ int main(void){
 typedef struct {int unused;} vkimg_t;
 DECLARATIONS
 static uint64_t g_tex_gen=1,queued,job,g_sregs;
+// This texture-only fixture has no registered samplers. Retained-job activation
+// still links the real sampler-history initializer, so provide its empty state.
+enum { SREG_OLD = 3 };
+typedef struct { samp_par p; uint64_t seq; } sreg_ver;
+typedef struct { sreg_ver *v; size_t n, cap; } sreg_history;
+static int g_nsreg; static sreg_ver *g_sold; static sreg_history *g_shistory;
 uint64_t g_tex_gen_why[4];
 static pthread_mutex_t g_rmu=PTHREAD_MUTEX_INITIALIZER;
 static __thread treg_ver t_treg;
@@ -127,19 +139,19 @@ int main(void){
  (void)g_sid_max;
  tex_t a=texture(10),b=texture(20);view_t v={0};v.set_levels=1;v.base_level=1;v.nlevels=2;
  uint64_t tx0=0,sx0=0;assert(vk_registry_snapshot(&tx0,&sx0)&&!tx0&&!sx0);
- uint64_t gen=g_tex_gen;mtl_reg_tex(-1,&a,NULL);assert(g_tex_gen==gen&&!g_treg);
+ uint64_t gen=g_tex_gen;mtl_reg_tex(-1,&a,NULL);assert(g_tex_gen==gen&&!g_ntreg);
  queued=1;mtl_reg_tex(7,&a,&v);assert(g_tex_gen==++gen&&g_tid_max==7);
- assert(g_treg[7].cur.seq==1&&!g_treg[7].old);
+ assert(treg_at(7)->cur.seq==1&&!treg_at(7)->old);
  uint64_t tx1=0,sx1=0;assert(vk_registry_snapshot(&tx1,&sx1)&&tx1==tx0+1);
  for(queued=2;queued<100;queued++)mtl_reg_tex(7,&a,&v);
- assert(g_tex_gen==gen&&g_treg[7].cur.seq==1&&!g_treg[7].old);
+ assert(g_tex_gen==gen&&treg_at(7)->cur.seq==1&&!treg_at(7)->old);
  assert(vk_registry_snapshot(&tx0,&sx0)&&tx0==tx1);
  job=99;assert(!vk_registry_snapshot(&tx0,&sx0));job=0;
  // A meaningful old version must survive arbitrarily many identical registrations.
  queued=100;mtl_reg_tex(7,&b,&v);assert(g_tex_gen==++gen);
- assert(g_treg[7].old&&g_treg[7].old[0].t.serial==10);
+ assert(treg_at(7)->old&&treg_at(7)->old[0].t.serial==10);
  for(queued=101;queued<200;queued++)mtl_reg_tex(7,&b,&v);
- assert(g_tex_gen==gen&&g_treg[7].cur.seq==100&&g_treg[7].old[0].t.serial==10);
+ assert(g_tex_gen==gen&&treg_at(7)->cur.seq==100&&treg_at(7)->old[0].t.serial==10);
  assert(serial_at(7,100)==10&&serial_at(7,101)==20&&serial_at(7,0)==20);
  // Every byte difference is conservatively a change, including creation/view flags,
  // serial, dimensions, pool/address/layout, swizzle and otherwise unused padding.
@@ -154,10 +166,10 @@ int main(void){
   mtl_reg_tex(8,&a,&changed);assert(g_tex_gen==gen+1);
   mtl_reg_tex(8,&a,&v);assert(g_tex_gen==gen+2);
  }
- gen=g_tex_gen;mtl_reg_tex(8,&a,NULL);assert(g_tex_gen==gen+1&&!g_treg[8].cur.has_v);
+ gen=g_tex_gen;mtl_reg_tex(8,&a,NULL);assert(g_tex_gen==gen+1&&!treg_at(8)->cur.has_v);
  mtl_reg_tex(8,&a,NULL);assert(g_tex_gen==gen+1);
  // Unregister/change behavior and queued historical lookup are unchanged.
- queued=201;mtl_reg_tex(7,NULL,NULL);assert(!g_treg[7].cur.ok);
+ queued=201;mtl_reg_tex(7,NULL,NULL);assert(!treg_at(7)->cur.ok);
  assert(serial_at(7,101)==20&&!serial_at(7,202));
  queued=202;mtl_reg_tex(7,&b,&v);assert(serial_at(7,203)==20);
  // Separate IDs and a registry growth cannot conflate equal snapshots.
@@ -185,7 +197,7 @@ int main(void){
  vk_registry_job_unpin(317);assert(pin_refs==21&&serial_at(4000,301)==10&&serial_at(4000,302)==20);
  vk_registry_job_unpin(301);assert(pin_refs==20);
  for(uint64_t j=302;j<323;j++)if(j!=317)vk_registry_job_unpin(j);
- assert(!pin_refs&&!g_registry_history&&!g_registry_njobs&&!g_treg[4000].history);
+ assert(!pin_refs&&!g_registry_history&&!g_registry_njobs&&!treg_at(4000)->history);
  // IDs absent at enqueue, and unregister intervals, stay absent rather than seeing future data.
  g_sregs=0;vk_registry_job_pin(400);job=400;assert(registry_job_sampler_seq(&samp)&&samp==0);queued=400;mtl_reg_tex(5000,&a,NULL);
  assert(!serial_at(5000,400));
@@ -196,7 +208,7 @@ int main(void){
  vk_registry_job_unpin(401);assert(!serial_at(5000,400)&&!serial_at(5000,402));
  vk_registry_job_unpin(402);vk_registry_job_unpin(400);
  assert(!pin_refs&&!g_registry_history&&!g_registry_njobs);
- for(int i=0;i<g_ntreg;i++)free(g_treg[i].old);free(g_treg);free(g_registry_jobs);
+ for(int i=0;i<g_ntreg;i++){treg_t *e=treg_at(i);if(e)free(e->old);} for(int c=0;c<TREG_CHUNKS;c++)free(atomic_load(&g_tregc[c]));free(g_registry_jobs);
  puts("texture registrations: identical snapshots and out-of-order retained versions passed");
 }
 """

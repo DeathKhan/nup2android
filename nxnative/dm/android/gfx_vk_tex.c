@@ -155,6 +155,48 @@ typedef struct { uint64_t pool; int64_t off; nvn_texdesc d; } akey;
 static nvn_hmap g_by_key = {.klen = sizeof(akey)};     // akey → vkimg_t*
 static nvn_hmap g_by_serial = {.klen = sizeof(uint64_t)};  // serial → vkimg_t* (images with no storage key: no pool memory)
 static pthread_mutex_t g_img_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_rmu;   // (defined with the registry below; declared here for the lock profile)
+// DM_VK_LOCK_PROF=1 (start-up; off by default): holds and waits of g_img_mu and g_rmu of 1 ms or more, by the line that took the lock, with the threads'
+// names: the first 60 as lines, a table every 600 presents (vk_lock_prof_report). Off: one predictable branch a lock
+#include <sys/prctl.h>
+typedef struct { int line, tid; uint64_t t0; } lp_hold;
+static lp_hold g_lp_h[2]; static int g_lp_on = -1;
+static struct { int line; uint32_t n_hold, n_wait; uint64_t hold_ns, wait_ns, max_hold; } g_lp_t[2][64];
+static uint64_t lp_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+static int lp_which(pthread_mutex_t *m) { return m == &g_img_mu ? 0 : m == &g_rmu ? 1 : -1; }
+static void lp_add(int w, int line, int hold, uint64_t ns) {
+    for (int i = 0; i < 64; i++) if (g_lp_t[w][i].line == line || !g_lp_t[w][i].line) { g_lp_t[w][i].line = line;
+        if (hold) { g_lp_t[w][i].n_hold++; g_lp_t[w][i].hold_ns += ns; if (ns > g_lp_t[w][i].max_hold) g_lp_t[w][i].max_hold = ns; } else { g_lp_t[w][i].n_wait++; g_lp_t[w][i].wait_ns += ns; } return; } }
+static void lp_lock(pthread_mutex_t *m, int line) {
+    int w = g_lp_on ? lp_which(m) : -1;
+    if (w < 0) { pthread_mutex_lock(m); return; }
+    if (g_lp_on < 0) { const char *e = getenv("DM_VK_LOCK_PROF"); g_lp_on = e && atoi(e) > 0; if (!g_lp_on) { pthread_mutex_lock(m); return; } }
+    if (!pthread_mutex_trylock(m)) { g_lp_h[w] = (lp_hold){line, gettid(), lp_now()}; return; }
+    uint64_t t0 = lp_now(); int hl = __atomic_load_n(&g_lp_h[w].line, __ATOMIC_RELAXED), ht = __atomic_load_n(&g_lp_h[w].tid, __ATOMIC_RELAXED);
+    pthread_mutex_lock(m); uint64_t t1 = lp_now(); g_lp_h[w] = (lp_hold){line, gettid(), t1};
+    if (t1 - t0 >= 1000000) { lp_add(w, line, 0, t1 - t0); static int n; if (n++ < 60) { char nm[17] = {0}; prctl(PR_GET_NAME, nm);
+        VKLOG("lock profile: %s at line %d waited %.2f ms (%s; held at line %d by tid %d when the wait began)", w ? "g_rmu" : "g_img_mu", line, (t1 - t0) / 1e6, nm, hl, ht); } }
+}
+static void lp_unlock(pthread_mutex_t *m, int line) {
+    int w = g_lp_on > 0 ? lp_which(m) : -1;
+    if (w >= 0) { uint64_t d = lp_now() - g_lp_h[w].t0; int hl = g_lp_h[w].line;
+        if (d >= 1000000) { lp_add(w, hl, 1, d); static int n; if (n++ < 60) { char nm[17] = {0}; prctl(PR_GET_NAME, nm);
+            VKLOG("lock profile: %s held %.2f ms, taken at line %d, released at line %d (%s)", w ? "g_rmu" : "g_img_mu", d / 1e6, hl, line, nm); } } }
+    pthread_mutex_unlock(m);
+}
+void vk_lock_prof_report(void) {
+    if (g_lp_on <= 0) return;
+    for (int w = 0; w < 2; w++) for (int i = 0; i < 64 && g_lp_t[w][i].line; i++) if (g_lp_t[w][i].n_hold || g_lp_t[w][i].n_wait)
+        VKLOG("lock profile (cumulative): %s line %d: %u holds of 1 ms or more (%.1f ms, longest %.2f), %u waits of 1 ms or more (%.1f ms)", w ? "g_rmu" : "g_img_mu", g_lp_t[w][i].line,
+              g_lp_t[w][i].n_hold, g_lp_t[w][i].hold_ns / 1e6, g_lp_t[w][i].max_hold / 1e6, g_lp_t[w][i].n_wait, g_lp_t[w][i].wait_ns / 1e6);
+}
+static pthread_mutex_t g_img_new_mu = PTHREAD_MUTEX_INITIALIZER;   // the makers of images, one at a time (vk_tex_, DM_VK_IMG_UNLOCKED); taken before g_img_mu
+static int img_unlocked_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_IMG_UNLOCKED"); v = !(e && *e == '0'); } return v; }
+#define pthread_mutex_lock(m) lp_lock((m), __LINE__)
+#define pthread_mutex_unlock(m) lp_unlock((m), __LINE__)
+static uint64_t g_native_image_generation, g_native_image_pinned_bytes;
+static void native_image_changed(vkimg_t *im);
+static void native_image_resize(vkimg_t *im, uint64_t bytes);
 // The sRGB / UNORM twin of a format (the one reinterpretation games make of uncompressed colour targets), VK_FORMAT_UNDEFINED when it has none
 static VkFormat srgb_twin(VkFormat f) {
     switch (f) {
@@ -205,6 +247,8 @@ static int storage_view_compatible(const vkfmt_t *base, const vkfmt_t *view) {
 }
 static vkimg_t *img_new(const tex_t *t, const vkfmt_t *f, VkImageUsageFlags extra_usage, VkFormat storage_format) {
     vkimg_t *im = calloc(1, sizeof *im);
+    if (!im) return NULL;
+    native_image_changed(im);
     const nvn_texdesc *d = &t->d;
     int storage_reinterpret = (extra_usage & VK_IMAGE_USAGE_STORAGE_BIT) && storage_format != VK_FORMAT_UNDEFINED && storage_format != f->vk;
     vkfmt_t pf; VkFormat pv = (extra_usage & VK_IMAGE_USAGE_STORAGE_BIT) && !storage_reinterpret ? storage_promote(f) : VK_FORMAT_UNDEFINED;
@@ -389,8 +433,55 @@ static void img_drop(vkimg_t *im) { if (im->pins) {
     if (im->lin_mem) nvn_dirty_release(im->lin_mem, im->lin_len);
     if (im->packaged && !im->pkg_released && im->pkg_mem) nvn_dirty_release(im->pkg_mem, im->pkg_len);
     im->lin_mem = NULL; im->lin_len = 0; im->pkg_mem = NULL; im->pkg_len = 0; im->pkg_released = 1;
-    im->orphan = 1; alias_unlink(im); g_tex_gen++; { extern uint64_t g_tex_gen_why[4]; g_tex_gen_why[0]++; } vk_tex_diag_native(TEX_DIAG_ORPHAN, NULL, im); return;
+    im->orphan = 1; native_image_changed(im); alias_unlink(im); g_tex_gen++; { extern uint64_t g_tex_gen_why[4]; g_tex_gen_why[0]++; } vk_tex_diag_native(TEX_DIAG_ORPHAN, NULL, im); return;
 } vk_lrz_forget(im); if (im->lin_mem) nvn_dirty_release(im->lin_mem, im->lin_len); if (im->packaged && !im->pkg_released && im->pkg_mem) nvn_dirty_release(im->pkg_mem, im->pkg_len); g_img_n--; g_img_bytes -= im->size > 0 ? (uint64_t)im->size : 0; g_img_vkbytes -= im->vkbytes; alias_unlink(im); vk_tex_view_drop_all(im); if (im->sub) vk_defer_free_image_sub(im->img, im->sub); else vk_defer_free_image(im->img, im->mem); free(im); }
+// BEGIN native image lifetime API (exercised by offline lifetime regression).
+static void native_image_changed(vkimg_t *im) {
+    __atomic_store_n(&im->native_view_generation,
+        im->orphan ? 0 : __atomic_add_fetch(&g_native_image_generation, 1, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
+}
+// Retain the largest allocation charged during a pin interval. Promotion can
+// defer the former allocation; shrinking must not immediately release its charge.
+static void native_image_resize(vkimg_t *im, uint64_t bytes) {
+    pthread_mutex_lock(&g_img_mu);
+    if (im->native_pins && bytes > im->native_pin_bytes) {
+        __atomic_add_fetch(&g_native_image_pinned_bytes, bytes - im->native_pin_bytes, __ATOMIC_RELAXED);
+        im->native_pin_bytes = bytes;
+    }
+    pthread_mutex_unlock(&g_img_mu);
+}
+uint64_t vk_native_image_pinned_bytes(void) {
+    return __atomic_load_n(&g_native_image_pinned_bytes, __ATOMIC_RELAXED);
+}
+uint64_t vk_native_image_identity(const vkimg_t *im) {
+    return im ? __atomic_load_n(&im->native_view_generation, __ATOMIC_ACQUIRE) : 0;
+}
+uint64_t vk_native_image_pin(vkimg_t *im) {
+    if (!im) return 0;
+    pthread_mutex_lock(&g_img_mu);
+    uint64_t identity = !im->orphan ? vk_native_image_identity(im) : 0;
+    if (identity) {
+        im->pins++;
+        if (!im->native_pins++) {
+            im->native_pin_bytes = im->vkbytes;
+            __atomic_add_fetch(&g_native_image_pinned_bytes, im->native_pin_bytes, __ATOMIC_RELAXED);
+        }
+    }
+    pthread_mutex_unlock(&g_img_mu);
+    return identity;
+}
+void vk_native_image_unpin(vkimg_t *im) {
+    if (!im) return;
+    pthread_mutex_lock(&g_img_mu);
+    if (!im->pins || !im->native_pins) die("[vk] unbalanced native image pin");
+    if (!--im->native_pins) {
+        __atomic_sub_fetch(&g_native_image_pinned_bytes, im->native_pin_bytes, __ATOMIC_RELAXED);
+        im->native_pin_bytes = 0;
+    }
+    if (!--im->pins && im->orphan) img_drop(im);
+    pthread_mutex_unlock(&g_img_mu);
+}
+// END native image lifetime API.
 // A render target is also taken over when only the pool tables looked it up in that time. The tables' fill looks up every registered texture ID, so a target whose
 // texture the game leaves registered never aged: Ocarina of Time places each frame's targets at changing offsets of one pool and leaves the old textures registered,
 // and their images stayed (some 40 more a second while the camera turned, 2.1 GB within 15 seconds, and Android's low-memory killer ended the game). Such a target
@@ -428,6 +519,24 @@ static void tex_storage_key(akey *k, const tex_t *t, const vkfmt_t *f) {
     // the shared native image in vk_tex_storage_prepare while preserving its rendered contents.
     k->d.flags &= NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT;
 }
+// The first-use log (DM_VK_RING_COLD, gfx_vk_exec.c tbl_ring): a 32-bit hash of each image's storage key at its first use (vk_tex_ sets its looked), tagged with its place in the
+// log so a reader that was overtaken sees it (vk_fulog_take -1). The ring's waiting IDs that no shader reads are tried again only when their storage is named here
+enum { FU_LOG = 16384 };
+static _Atomic uint64_t g_fu_log[FU_LOG], g_fu_seq;
+static uint32_t akey_h32(const akey *k) {   // (8 bytes at a time)
+    const uint8_t *p = (const uint8_t *)k; uint64_t h = 0x9E3779B97F4A7C15ull; size_t i = 0;
+    for (; i + 8 <= sizeof *k; i += 8) { uint64_t w; memcpy(&w, p + i, 8); h = (h ^ w) * 0xff51afd7ed558ccdull; h ^= h >> 29; }
+    for (; i < sizeof *k; i++) h = (h ^ p[i]) * 0x100000001b3ull;
+    uint32_t r = (uint32_t)(h ^ h >> 32); return r ? r : 1;
+}
+static void fu_note(const akey *k) { uint64_t s = atomic_fetch_add(&g_fu_seq, 1); atomic_store_explicit(&g_fu_log[s % FU_LOG], (s & 0xffffffffull) << 32 | akey_h32(k), memory_order_release); }
+uint64_t vk_fulog_seq(void) { return atomic_load_explicit(&g_fu_seq, memory_order_acquire); }
+int vk_fulog_take(uint64_t from, uint64_t to, uint32_t *out, int max) {   // the hashes logged from from to to (n), -1 when they are more than max or the log went past from
+    if (to - from > (uint64_t)max || to - from > FU_LOG / 2) return -1;
+    int n = 0; for (uint64_t s = from; s < to; s++) { uint64_t e = atomic_load_explicit(&g_fu_log[s % FU_LOG], memory_order_acquire); if ((uint32_t)(e >> 32) != (uint32_t)s) return -1; out[n++] = (uint32_t)e; }
+    return n;
+}
+uint32_t vk_tex_storage_h32(const tex_t *t) { akey k; tex_storage_key(&k, t, vk_fmt(t->d.format)); return akey_h32(&k); }
 static tex_pin *tex_pin_get(uint64_t serial) {
     tex_pin *p = nvn_hm_get(&g_tex_pins, &serial);
     if (!p) { p = calloc(1, sizeof *p); if (!p) die("[vk] texture pin allocation failed"); nvn_hm_put(&g_tex_pins, &serial, p); }
@@ -474,6 +583,54 @@ void mtl_tex_unpin(uint64_t serial) {
     pthread_mutex_unlock(&g_img_mu);
 }
 static vkimg_t *vk_tex_(const tex_t *t);
+// The first-bind list (DM_VK_FIRSTBIND=1, start-up; off by default: not proven, below): the CPU-filled textures a session gave their first use at a real bind, by a content key (their
+// description, size and first and last 256 bytes of storage: the same texture in the next session, wherever it is placed), in the order they came, at most FB_MAX,
+// kept in DM_ROOT/vk_firstbind.txt (merged with the last one's, newest first). The next session's pool prefetch (gfx_vk_exec.c) makes those textures' first use ahead
+// once they are registered, within DM_VK_FIRSTBIND_MB (default 384) bytes in all: Ocarina of Time's world entry made 250-510 ms of first uses in one frame, 170-195 ms
+// of it kernel allocations (Odin 3, 2026-11-28). An early first use uploads what the storage holds then, as the bind would; a later CPU write takes the packaged
+// re-upload path as before
+enum { FB_MAX = 6000 };
+static int g_fb_on = -1; static uint64_t *g_fb_rec; static uint32_t *g_fb_at; static int g_fb_nrec; static nvn_hmap g_fb_want = {.klen = 8}; static int g_fb_nwant; static uint64_t g_fb_saved_at;
+static pthread_mutex_t g_fb_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t content_key(const tex_t *t) {
+    uint64_t h = 0x84222325cbf29ce4ull; const uint32_t d[8] = {(uint32_t)t->d.target, (uint32_t)t->d.format, (uint32_t)t->d.flags, t->d.width, t->d.height, t->d.depth, t->d.levels, (uint32_t)t->d.samples};
+    for (int i = 0; i < 8; i++) h = (h ^ d[i]) * 0x100000001b3ull;
+    h = (h ^ t->L.size) * 0x100000001b3ull;
+    size_t n = t->L.size < 256 ? t->L.size : 256; const uint8_t *p = t->mem;
+    for (size_t i = 0; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, p + i, 8); h = (h ^ w) * 0xff51afd7ed558ccdull; h ^= h >> 29; }
+    if (t->L.size > 512) { p = t->mem + t->L.size - 256; for (size_t i = 0; i < 256; i += 8) { uint64_t w; memcpy(&w, p + i, 8); h = (h ^ w) * 0xff51afd7ed558ccdull; h ^= h >> 29; } }
+    return h ? h : 1;
+}
+static void fb_path(char *p, size_t n) { const char *r = getenv("DM_ROOT"); snprintf(p, n, "%s/vk_firstbind2.txt", r ? r : "."); }   // (2: the world-entry burst only)
+static int fb_on(void) {
+    if (g_fb_on >= 0) return g_fb_on;
+    pthread_mutex_lock(&g_fb_mu);
+    if (g_fb_on < 0) { const char *e = getenv("DM_VK_FIRSTBIND"); int on = e && atoi(e) && getenv("DM_ROOT");   // (off by default: at 192-384 MB the world entry's worst frame stayed 0.65-0.88 s, 2026-11-29)
+        if (on) { g_fb_rec = calloc(FB_MAX, sizeof *g_fb_rec); g_fb_at = calloc(FB_MAX, sizeof *g_fb_at); char p[1100]; fb_path(p, sizeof p); FILE *f = fopen(p, "r"); char l[64];
+            while (f && fgets(l, sizeof l, f) && g_fb_nwant < FB_MAX) { uint64_t k = strtoull(l, NULL, 16); if (k && !nvn_hm_get(&g_fb_want, &k)) { nvn_hm_put(&g_fb_want, &k, (void *)1); g_fb_nwant++; } }
+            if (f) fclose(f); VKLOG("first-bind list: %d textures to make ahead (DM_VK_FIRSTBIND)", g_fb_nwant); }
+        __atomic_store_n(&g_fb_on, on, __ATOMIC_RELEASE); }
+    pthread_mutex_unlock(&g_fb_mu); return g_fb_on;
+}
+static void fb_note(const tex_t *t) {   // a real bind's first use of a CPU-filled texture (its storage is mapped: it was just read)
+    if (!fb_on() || !t->mem || !t->L.size) return;
+    uint64_t k = content_key(t); pthread_mutex_lock(&g_fb_mu); if (g_fb_nrec < FB_MAX) { g_fb_at[g_fb_nrec] = (uint32_t)g_tex_frame; g_fb_rec[g_fb_nrec++] = k; } pthread_mutex_unlock(&g_fb_mu);
+}
+int vk_fb_active(void) { return fb_on() && g_fb_nwant > 0; }
+int vk_fb_wanted(const tex_t *t) { if (!vk_fb_active() || !t->mem || !t->L.size) return 0; uint64_t k = content_key(t); return nvn_hm_get(&g_fb_want, &k) != NULL; }
+void vk_fb_poll(void) {   // once a present: the list is written at presents 3,600 and 10,800 (this session's first binds first, then the last list's)
+    if (!fb_on() || !(g_tex_frame == 3600 || g_tex_frame == 10800) || g_fb_saved_at == g_tex_frame) return;
+    g_fb_saved_at = g_tex_frame;
+    pthread_mutex_lock(&g_fb_mu); char p[1100], tmp[1110]; fb_path(p, sizeof p); snprintf(tmp, sizeof tmp, "%s.tmp", p);
+    FILE *o = fopen(tmp, "w"); int n = 0; nvn_hmap seen = {.klen = 8};
+    // only the burst: the 30-present window with the most first binds (the world's first frames), from 30 presents before it to 90 after; the title's and later ones stay out
+    uint32_t best = 0; { enum { NB = 400 }; static int hb[NB]; memset(hb, 0, sizeof hb); for (int i = 0; i < g_fb_nrec; i++) { uint32_t b = g_fb_at[i] / 30; if (b < NB) hb[b]++; }
+        int bc = 0; for (int b = 0; b < NB; b++) if (hb[b] > bc) { bc = hb[b]; best = (uint32_t)b * 30; } }
+    if (o) { for (int i = 0; i < g_fb_nrec && n < FB_MAX; i++) if (g_fb_at[i] + 30 >= best && g_fb_at[i] <= best + 90 && !nvn_hm_get(&seen, &g_fb_rec[i])) { nvn_hm_put(&seen, &g_fb_rec[i], (void *)1); fprintf(o, "%016llx\n", (unsigned long long)g_fb_rec[i]); n++; }
+        FILE *f = fopen(p, "r"); char l[64]; while (f && fgets(l, sizeof l, f) && n < FB_MAX) { uint64_t k = strtoull(l, NULL, 16); if (k && !nvn_hm_get(&seen, &k)) { nvn_hm_put(&seen, &k, (void *)1); fprintf(o, "%016llx\n", (unsigned long long)k); n++; } }
+        if (f) fclose(f); fclose(o); rename(tmp, p); }
+    pthread_mutex_unlock(&g_fb_mu); VKLOG("first-bind list: %d recorded this session, %d written (DM_VK_FIRSTBIND)", g_fb_nrec, n);
+}
 // The pool tables (gfx_vk_exec.c tbl_set) bind every registered texture ID, so they must not make a texture's first use out of its being registered: Ocarina of Time registers
 // 1,475 packaged textures at a scene load (one 12288x12288 of 290 MB) and frees or remaps the storage of some before their IDs are rewritten; a table fill that looked one up
 // uploaded it from pages that were gone (pkg_hash, SIGSEGV on the replay thread). 2: its image has its contents (a real bind looked it up inside a submission; vk_tex bumps
@@ -486,12 +643,34 @@ void vk_tex_pool_fill(int on) { t_pool_fill = on; }
 // budget can drop the images of IDs the tables hold but nothing reads; the images of the IDs read are counted as drawn from the marks instead (vk_tex_touch_ids)
 static __thread int t_pool_cold;
 void vk_tex_pool_cold(int on) { t_pool_cold = on; }
+// DM_VK_MAPPED_MEMO (start-up, default on; 0 = as before): a range found mapped is not asked again while the pools stay as they are (vk_pool_gen): mincore over a large
+// texture at every fill's look-up was a visible part of the pool tables' time in Ocarina of Time's hitch frames (simpleperf, 2026-11-28). Mapping changes come with pool changes
+uint32_t vk_pool_gen(void);
+static int range_mapped_(const uint8_t *mem, size_t len);
 static int range_mapped(const uint8_t *mem, size_t len) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_MAPPED_MEMO"); on = !(e && *e == '0'); }
+    if (!on || len < (256u << 10)) return range_mapped_(mem, len);
+    enum { MM = 1024 }; static __thread struct { const uint8_t *m; size_t len; uint32_t gen; } memo[MM];
+    uint32_t g = vk_pool_gen(); unsigned i = (unsigned)(((uintptr_t)mem >> 12) * 2654435761u) % MM;
+    if (memo[i].m == mem && memo[i].len == len && memo[i].gen == g) return 1;
+    int ok = range_mapped_(mem, len); if (ok) { memo[i].m = mem; memo[i].len = len; memo[i].gen = g; }
+    return ok;
+}
+static int range_mapped_(const uint8_t *mem, size_t len) {
     uintptr_t a = (uintptr_t)mem & ~(uintptr_t)4095, e = ((uintptr_t)mem + len + 4095) & ~(uintptr_t)4095; size_t np = (e - a) / 4096;
     static __thread unsigned char *vec; static __thread size_t cap;
     if (np > cap) { free(vec); vec = malloc(np); cap = vec ? np : 0; if (!vec) return 0; }
     return mincore((void *)a, e - a, vec) == 0;
 }
+// A texture only ever read through the pool tables (bindless) never gets the "real bind" the size cap below waits for: Ocarina of Time's Deku Tree floor patches (fragment shader
+// 03ab1cfada13bafc, 12 draws) read a 5072x5056 two-channel texture (nvn format 0x4b, 25,644,032 bytes, ID 13855 in one session) only through a handle in their material table; at
+// 24.5 MB it was over the 16 MB cap at every fill, it never got an image, its entry stayed the dummy (zeros) and the patches lit to black (the doorway between the two pillars of 2F
+// and the dark blob on the floor). With the pool read marks a fill knows the ID was read lately (pool_mark_warm), which is what the cap was standing in for: such an ID takes its
+// first use from the fill whatever its size, within the fill's own first-use budget (64 a fill, 64 MB). Without the marks, or with them partial, every ID counts as read and the cap
+// stays. DM_VK_POOL_BIG_READ=0 (start-up): the cap for every ID, as before
+static __thread int t_pool_read;
+void vk_tex_pool_read(int read) { t_pool_read = read; }
+static int big_read_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_POOL_BIG_READ"); on = !e || !*e || atoi(e) != 0; } return on; }
 int vk_tex_pool_ok(const tex_t *t) {
     if (!t || !t->mem || !t->L.size || t->magic != MAGIC('T', 'E', 'X', 0) || t->d.target == NVN_TEXTURE_TARGET_BUFFER) return 0;
     const vkfmt_t *f = vk_fmt(t->d.format); if (!f) return 0;
@@ -512,7 +691,11 @@ int vk_tex_pool_ok(const tex_t *t) {
         return 2;
     }
     static long cap = -1; if (cap < 0) { const char *e = getenv("DM_VK_POOL_UPLOAD_MB"); cap = (e ? atol(e) : 16) << 20; }
-    if ((long)t->L.size > cap) return 0;
+    if ((long)t->L.size > cap) {
+        if (!t_pool_read || !big_read_on()) return 0;
+        static int n; if (n++ < 8) VKLOG("pool tables: texture %ux%u nvn format %#x (%.1f MB, over the %ld MB first-use cap) is read by a shader through the tables: given its first use there (DM_VK_POOL_BIG_READ)",
+                                         t->d.width, t->d.height, t->d.format, t->L.size / 1048576.0, cap >> 20);
+    }
     return range_mapped(t->mem, t->L.size) ? 1 : 0;
 }
 void vk_tex_touch_ids(const int *ids, int n) {   // (each looked up as vk_tex_pool_ok does: registry first, then the image under its lock; an ID without an image is passed over)
@@ -551,12 +734,35 @@ static vkimg_t *vk_tex_(const tex_t *t) {
     tex_pin_image *pinned = NULL;
     vkimg_t *im = tex_image_find(t, &k, &pinned);
     if (!im) {
-        if (keyed) evict_overlaps(k.pool, t->off, (int64_t)t->L.size);
-        if (keyed && !t_pool_fill && g_reclaimed.n && nvn_hm_get(&g_reclaimed, &k)) nvn_hm_del(&g_reclaimed, &k);
-        if (vk_sub_open()) vk_img_budget_make_room(t->L.size);   // (the texture budget: the least recently drawn go once the GPU is past this submission)
-        im = img_new(t, f, 0, VK_FORMAT_UNDEFINED); if (!im) { pthread_mutex_unlock(&g_img_mu); return NULL; }
-        im->pool = k.pool; im->off = t->off; im->size = (int64_t)t->L.size; im->flags = t->d.flags; g_img_n++; g_img_bytes += t->L.size; g_img_vkbytes += im->vkbytes;
-        if (keyed) { alias_link(im); nvn_hm_put(&g_by_key, &k, im); } else nvn_hm_put(&g_by_serial, &t->serial, im);
+        // DM_VK_IMG_UNLOCKED (start-up, default on; 0 = as before): the image and its memory are made with g_img_mu released (vkCreateImage and a kernel
+        // allocation took up to 78-102 ms under it in Ocarina of Time's village, the game's texture registrations and snapshots waiting behind). The makers of
+        // images still go one at a time (g_img_new_mu, taken before g_img_mu), so the steps of one creation keep their order against every other creation: the
+        // evictions and the budget run under the lock as before, the new image is published under it, and the look-up is made again after each reacquire (a
+        // lock holder in between only reads the tables, pins, drops or evicts: none of that puts an image under this key, so the second look-up finds none)
+        int unl = img_unlocked_on(); uint64_t lp0 = g_lp_on > 0 ? lp_now() : 0, lp1 = 0, lp2 = 0;
+        if (unl) { pthread_mutex_unlock(&g_img_mu); pthread_mutex_lock(&g_img_new_mu); pthread_mutex_lock(&g_img_mu); im = tex_image_find(t, &k, &pinned); }
+        if (!im) {
+            extern int g_prof_on; extern uint64_t g_prof2_ns[8]; struct timespec pa, pb; if (g_prof_on) clock_gettime(CLOCK_MONOTONIC, &pa);   // (DM_VK_PROF_SLOW: evictions and the budget, prof2[6])
+            if (keyed) evict_overlaps(k.pool, t->off, (int64_t)t->L.size);
+            if (keyed && !t_pool_fill && g_reclaimed.n && nvn_hm_get(&g_reclaimed, &k)) nvn_hm_del(&g_reclaimed, &k);
+            if (vk_sub_open()) vk_img_budget_make_room(t->L.size);   // (the texture budget: the least recently drawn go once the GPU is past this submission)
+            if (g_prof_on) { clock_gettime(CLOCK_MONOTONIC, &pb); __atomic_add_fetch(&g_prof2_ns[6], (uint64_t)((pb.tv_sec - pa.tv_sec) * 1000000000ll + (pb.tv_nsec - pa.tv_nsec)), __ATOMIC_RELAXED); }
+            if (lp0) lp1 = lp_now();
+            vkimg_t *nim;
+            if (unl) { pthread_mutex_unlock(&g_img_mu); nim = img_new(t, f, 0, VK_FORMAT_UNDEFINED); pthread_mutex_lock(&g_img_mu); im = tex_image_find(t, &k, &pinned);
+                       if (im && nim) { static int nd; if (nd++ < 8) VKLOG("[RED] image creation outside the lock: an image appeared under the key meanwhile (made again, the new one freed)");
+                                        if (nim->sub) vk_defer_free_image_sub(nim->img, nim->sub); else vk_defer_free_image(nim->img, nim->mem); free(nim); nim = NULL; } }
+            else nim = img_new(t, f, 0, VK_FORMAT_UNDEFINED);
+            if (lp0) lp2 = lp_now();
+            if (!im) {
+                im = nim; if (!im) { pthread_mutex_unlock(&g_img_mu); if (unl) pthread_mutex_unlock(&g_img_new_mu); return NULL; }
+                im->pool = k.pool; im->off = t->off; im->size = (int64_t)t->L.size; im->flags = t->d.flags; g_img_n++; g_img_bytes += t->L.size; g_img_vkbytes += im->vkbytes;
+                if (keyed) { alias_link(im); nvn_hm_put(&g_by_key, &k, im); } else nvn_hm_put(&g_by_serial, &t->serial, im);
+            }
+            if (lp0 && lp2 - lp0 >= 5000000) { static int nl; if (nl++ < 60) VKLOG("lock profile: an image creation took %.2f ms: %.2f in evictions and the budget, %.2f making the image and its memory (%ux%u nvn format %#x, %.1f MB, %s)",
+                (lp2 - lp0) / 1e6, (lp1 - lp0) / 1e6, (lp2 - lp1) / 1e6, t->d.width, t->d.height, t->d.format, im->vkbytes / 1048576.0, unl ? "outside the lock" : "under the lock"); }
+        }
+        if (unl) pthread_mutex_unlock(&g_img_new_mu);
     }
     tex_image_pin_resolved(pinned, im);
     if (!(t_pool_fill && t_pool_cold)) im->used = g_tex_frame;
@@ -567,6 +773,7 @@ static vkimg_t *vk_tex_(const tex_t *t) {
     if (!vk_sub_open()) return __atomic_load_n(&im->looked, __ATOMIC_ACQUIRE) ? im : NULL;   // looked up outside a submission (present): nothing can be recorded, a new image has no contents yet
     if (unc_rule()) vcs_unc_drop(cpu_unc_dropped);   // taken uncompressed textures over storage the GPU wrote since: GPU textures from now on (nvn_mtl.m cpu_unc_drop)
     int first = !__atomic_exchange_n(&im->looked, 1, __ATOMIC_ACQ_REL);   // its first use is the first lookup inside a submission, not its creation (which may have been outside one)
+    if (first) fu_note(&k);   // (the first-use log: the ring's cold waiting IDs of this storage are tried again)
     if (first && !t_pool_fill) { g_tex_gen++; { extern uint64_t g_tex_gen_why[4]; g_tex_gen_why[1]++; } vk_tex_diag_native(TEX_DIAG_FIRST_USE, t, im); }   // the pool tables (gfx_vk_exec.c tbl_set) bind only images with contents: a real bind's first use has them built again with this one
     // a texture's first use: written by the CPU since it was registered (profile tex_dirty_upload), it is CPU-written from now on, as at nvn_mtl.m's first resolution;
     // otherwise only a later nvn_ft_poll pass finds it, and its first draws read zeros
@@ -582,10 +789,10 @@ static vkimg_t *vk_tex_(const tex_t *t) {
               zc_hit ? "zero-copy slot" : lin_hit ? "lin_copy from the pool buffer" : packaged_tex(t) ? "packaged (CPU re-upload)" : nvn_ft_written(t) ? "dirty at first use" : "GPU-only image (nothing uploads it)", zc_tex_wants(t->mem, t->L.size) ? "yes" : "no",
               vk_buf_at((uint64_t)(uintptr_t)t->mem, t->L.size, &b_, &o_) ? "yes" : "NO", im->levels, im->layers, f ? f->bpb : 0); }
     if (zc_hit) { if (first && im->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(vk_upload_cmd(), im); }
-    else if (lin_hit) {}
+    else if (lin_hit) { if (first && !t_pool_fill) fb_note(t); }
     else if (t->mem && (packaged_tex(t) || (first && (nvn_ft_written(t) || cpu_content_tex(t, f))))) {
         im->pkg_used = g_tex_frame;
-        if (!im->packaged) { im->packaged = 1; pkg_upload(im, t, f); }
+        if (!im->packaged) { im->packaged = 1; pkg_upload(im, t, f); if (first && !t_pool_fill) fb_note(t); }
         else {
             uint64_t now = nvn_dirty_now();
             if (im->pkg_sparse) { if (nvn_sparse_since(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size, im->pkg_vgen, im->pkg_stamp)) pkg_upload(im, t, f); }   // mapped or written since
@@ -653,6 +860,7 @@ int vk_tex_storage_prepare(const tex_t *t, const view_t *view) {
     vk_tex_view_drop_all(im);
     if (im->full) { vk_defer_free_view(im->full); im->full = VK_NULL_HANDLE; }
     if (im->sub) vk_defer_free_image_sub(im->img, im->sub); else vk_defer_free_image(im->img, im->mem);
+    native_image_resize(im, next->vkbytes);
     g_img_vkbytes -= im->vkbytes; g_img_vkbytes += next->vkbytes;
     im->img = next->img; im->mem = next->mem; im->sub = next->sub; im->usage = next->usage; im->cflags = next->cflags;
     im->layout = next->layout; im->fixed_fmt = next->fixed_fmt; im->fmt2 = next->fmt2; im->vkbytes = next->vkbytes; im->fmt = next->fmt; im->promoted = next->promoted;
@@ -889,7 +1097,7 @@ static pthread_mutex_t g_view_mu = PTHREAD_MUTEX_INITIALIZER;
 extern uint64_t g_tex_gen;
 // The images whose views went, in order (gfx_vk_exec.c tbl_ring rewrites only the pool table entries that held one). vk_droplog_take: those after position from, -1 when
 // more went than the log or the caller holds; *to is the log's end either way
-enum { DROPLOG_N = 1024 }; static const void *g_droplog[DROPLOG_N]; static uint64_t g_droplog_seq;
+enum { DROPLOG_N = 16384 }; static const void *g_droplog[DROPLOG_N]; static uint64_t g_droplog_seq;
 uint64_t vk_droplog_seq(void) { return __atomic_load_n(&g_droplog_seq, __ATOMIC_ACQUIRE); }
 int vk_droplog_take(uint64_t from, const void **out, int max, uint64_t *to) {
     pthread_mutex_lock(&g_view_mu); uint64_t end = g_droplog_seq; int n = -1;
@@ -898,6 +1106,7 @@ int vk_droplog_take(uint64_t from, const void **out, int max, uint64_t *to) {
 }
 static void vk_tex_view_drop_all(vkimg_t *im) {
     pthread_mutex_lock(&g_view_mu);
+    native_image_changed(im);
     g_droplog[g_droplog_seq % DROPLOG_N] = im; __atomic_store_n(&g_droplog_seq, g_droplog_seq + 1, __ATOMIC_RELEASE);
     vview *v = nvn_hm_get(&g_views, &im); g_tex_gen++; { extern uint64_t g_tex_gen_why[4]; g_tex_gen_why[2]++; } vk_tex_diag_native(TEX_DIAG_VIEW_DROP, NULL, im);
     while (v) { vview *n = v->next; vk_defer_free_view(v->v); free(v); v = n; }
@@ -1067,8 +1276,12 @@ VkImageView vk_tex_view_as(const tex_t *t, const view_t *vw, int dim, int arraye
 enum { TREG_OLD = 3 };
 typedef struct { tex_t t; view_t v; uint8_t ok, has_v; uint64_t seq; } treg_ver;
 typedef struct treg_history { treg_ver v; uint64_t until; struct treg_history *next; } treg_history;
-typedef struct { treg_ver cur; treg_ver *old; treg_history *history; uint32_t history_next; } treg_t;   // old: TREG_OLD earlier versions, newest first (allocated at the first rewrite)
-static treg_t *g_treg; static int g_ntreg, g_tid_max, g_sid_max;   // the registry, and the highest IDs registered (the pool tables' logs, gfx_vk_exec.c tbl_set)
+typedef struct { treg_ver cur; treg_ver *old; treg_history *history; uint32_t history_next; _Atomic uint32_t vs; } treg_t;   // old: TREG_OLD earlier versions, newest first (allocated at the first rewrite); vs: cur's write count (odd while written)
+// The registry in chunks of TREG_CHUNK entries that never move (it was one array that grew by realloc), so a lookup may read an entry without the lock (vk_tex_by_id)
+enum { TREG_CHUNK = 1024, TREG_CHUNKS = (1 << 20) / TREG_CHUNK };
+static treg_t *_Atomic g_tregc[TREG_CHUNKS]; static _Atomic int g_ntreg_pub;
+static inline treg_t *treg_at(int tid) { treg_t *c = atomic_load_explicit(&g_tregc[tid / TREG_CHUNK], memory_order_acquire); return c ? &c[tid % TREG_CHUNK] : NULL; }
+static int g_ntreg, g_tid_max, g_sid_max;   // the registry's entries (g_rmu), and the highest IDs registered (the pool tables' logs, gfx_vk_exec.c tbl_set)
 int vk_tex_id_max(void) { return __atomic_load_n(&g_tid_max, __ATOMIC_RELAXED); }
 int vk_samp_id_max(void) { return __atomic_load_n(&g_sid_max, __ATOMIC_RELAXED); }
 uint64_t g_tex_gen = 1; uint64_t g_tex_gen_why[4];   // bumps by cause: orphan, first use, view drop, registration (logged with the texture table stats)   // changes whenever a texture ID is registered again or views go (gfx_vk_exec.c's per-submission view cache)
@@ -1116,7 +1329,7 @@ void vk_registry_texlist(int target) {
     unsigned n = 0; int truncated = 0;
     pthread_mutex_lock(&g_rmu);
     for (int tid = 1; tid < g_ntreg; tid++) {
-        const treg_ver *v = &g_treg[tid].cur;
+        const treg_ver *v = &treg_at(tid)->cur;
         if (!v->ok || v->t.d.target != target) continue;
         if (n == LIMIT) { truncated = 1; break; }
         records[n++] = (struct record){tid, *v};
@@ -1140,9 +1353,9 @@ void vk_registry_texlist(int target) {
 }
 __attribute__((weak)) uint64_t nvn_jobs_queued(void) { return 0; }
 __attribute__((weak)) uint64_t nvn_replaying_job(void) { return 0; }
-// Logical queues can replay out of enqueue order or park for arbitrarily many later jobs.
+// Queued jobs retain exact registry snapshots; logical queues may also replay out of order.
 // Keep precisely the registration intervals visible to active jobs; never truncate them to TREG_OLD.
-// Job pin/unpin and registration are serialized by the scheduler's submit lock; g_rmu also protects
+// Logical pinning uses the scheduler submit lock; legacy enqueue is atomic under g_rmu, which protects
 // lookup and this retention state. Image pins are nested only g_rmu -> g_img_mu.
 static struct { uint64_t id, refs, sampler_seq, texture_seq; } *g_registry_jobs;
 static uint64_t g_texture_registrations;
@@ -1153,26 +1366,68 @@ static int registry_interval_needed(uint64_t after, uint64_t through) {
     for (size_t i = 0; i < g_registry_njobs; i++) if (g_registry_jobs[i].id > after && g_registry_jobs[i].id <= through) return 1;
     return 0;
 }
-void vk_registry_job_pin(uint64_t id) {
-    if (!id) return; pthread_mutex_lock(&g_rmu); g_registry_logical = 1;
-    for (size_t i = 0; i < g_registry_njobs; i++) if (g_registry_jobs[i].id == id) { g_registry_jobs[i].refs++; pthread_mutex_unlock(&g_rmu); return; }
+// g_rmu held: enabling retained jobs also preserves the sampler versions that
+// still fit the legacy bind-time ring before the first asynchronous enqueue.
+static void registry_history_enable(void) {
+    if (!g_shistory && g_nsreg) {
+        g_shistory = calloc((size_t)g_nsreg, sizeof *g_shistory);
+        if (!g_shistory) die("[vk] sampler history table allocation failed");
+        for (int sid = 0; sid < g_nsreg; sid++) {
+            const sreg_ver *old = g_sold + (size_t)sid * SREG_OLD;
+            size_t n = 0; for (int k = SREG_OLD - 1; k >= 0; k--) if (old[k].seq) n++;
+            if (!n) continue;
+            sreg_history *h = &g_shistory[sid];
+            h->v = malloc(n * sizeof *h->v);
+            if (!h->v) die("[vk] sampler history allocation failed");
+            h->cap = n;
+            for (int k = SREG_OLD - 1; k >= 0; k--) if (old[k].seq) h->v[h->n++] = old[k];
+        }
+    }
+    g_registry_logical = 1;
+}
+static void registry_job_pin_locked(uint64_t id) {
+    registry_history_enable();
+    for (size_t i = 0; i < g_registry_njobs; i++) if (g_registry_jobs[i].id == id) { g_registry_jobs[i].refs++; return; }
     if (g_registry_njobs == g_registry_capjobs) {
         size_t cap = g_registry_capjobs ? 2 * g_registry_capjobs : 16;
+        if (cap < g_registry_capjobs || cap > SIZE_MAX / sizeof *g_registry_jobs) die("[vk] registry job retention too large");
         void *next = realloc(g_registry_jobs, cap * sizeof *g_registry_jobs); if (!next) die("[vk] registry job retention allocation failed");
         g_registry_jobs = next; g_registry_capjobs = cap;
     }
-    g_registry_jobs[g_registry_njobs++] = (__typeof__(*g_registry_jobs)){id, 1, g_sregs, g_texture_registrations}; pthread_mutex_unlock(&g_rmu);
+    g_registry_jobs[g_registry_njobs++] = (__typeof__(*g_registry_jobs)){id, 1, g_sregs, g_texture_registrations};
+}
+void vk_registry_job_pin(uint64_t id) {
+    if (!id) return; pthread_mutex_lock(&g_rmu);
+    registry_job_pin_locked(id); pthread_mutex_unlock(&g_rmu);
+}
+// Legacy FIFO publication and registry capture share the registration lock.
+// A registration before this boundary belongs to the new job; one after it
+// retains the old interval for that job. Caller holds g_job_mu, never g_sub_mu.
+uint64_t vk_registry_job_enqueue(uint64_t *counter) {
+    pthread_mutex_lock(&g_rmu);
+    uint64_t old = __atomic_load_n(counter, __ATOMIC_RELAXED);
+    if (old >= (UINT64_C(1) << 63) - 1) die("[vk] asynchronous job ID exhausted");
+    uint64_t id = old + 1;
+    registry_job_pin_locked(id);   // allocation failure cannot publish an unowned job
+    __atomic_store_n(counter, id, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_rmu); return id;
 }
 // Enqueue sequence is not a registration identity: many rewrites can happen between jobs.
 // Unpinned legacy asynchronous jobs have no complete semantic snapshot and cannot reuse tables.
+// A pinned job's snapshot does not change while it is replayed (it is unpinned after), so the replay thread keeps the last one it found: the pool table ring asks at
+// every draw, and the lock (shared with the game's registering threads) and the walk were a measurable part of the replay (Ocarina of Time, 2026-11-14)
 int vk_registry_snapshot(uint64_t *textures, uint64_t *samplers) {
     uint64_t job = nvn_replaying_job(); int ok = 0;
+    static __thread uint64_t c_job, c_tex, c_samp;
+    if (job && job == c_job) { *textures = c_tex; *samplers = c_samp; return 1; }
     pthread_mutex_lock(&g_rmu);
     if (!job) { *textures = g_texture_registrations; *samplers = g_sregs; ok = 1; }
     else if (g_registry_logical) for (size_t i = 0; i < g_registry_njobs; i++) if (g_registry_jobs[i].id == job) {
         *textures = g_registry_jobs[i].texture_seq; *samplers = g_registry_jobs[i].sampler_seq; ok = 1; break;
     }
-    pthread_mutex_unlock(&g_rmu); return ok;
+    pthread_mutex_unlock(&g_rmu);
+    if (ok && job) { c_job = job; c_tex = *textures; c_samp = *samplers; }
+    return ok;
 }
 // g_rmu held. Pool samplers have no per-bind sequence, so use their enclosing job's snapshot.
 // A valid snapshot of zero registrations is distinct from the public API's zero-means-latest.
@@ -1189,7 +1444,7 @@ void vk_registry_job_unpin(uint64_t id) {
     }
     uint32_t *link = &g_registry_history;
     while (*link) {
-        treg_t *r = &g_treg[*link - 1]; treg_history **p = &r->history;
+        treg_t *r = treg_at((int)*link - 1); treg_history **p = &r->history;
         while (*p) { treg_history *h = *p;
             if (registry_interval_needed(h->v.seq, h->until)) p = &h->next;
             else { *p = h->next; if (h->v.ok) mtl_tex_unpin(h->v.t.serial); free(h); }
@@ -1209,11 +1464,12 @@ static void registry_retain(treg_t *r, int tid, uint64_t until) {
 }
 // The IDs whose registration changed, in order, with the job sequence each was queued at (the replay sees a registration from the jobs after it): gfx_vk_exec.c's ring of
 // pool tables rewrites only these in a table that was up to date before them. Written under g_rmu
-enum { RLOG_N = 1 << 15 };
+enum { RLOG_N = 1 << 17 };
 static struct { int tid; uint64_t seq; } g_rlog[RLOG_N]; static uint64_t g_rlog_head;
 uint64_t vk_reglog_head(void) { pthread_mutex_lock(&g_rmu); uint64_t h = g_rlog_head; pthread_mutex_unlock(&g_rmu); return h; }
 // Whether an entry after position p is visible to a job (its sequence below `before`)
-int vk_reglog_pending(uint64_t p, uint64_t before) { pthread_mutex_lock(&g_rmu); int r = p < g_rlog_head && (g_rlog_head - p > RLOG_N || g_rlog[p % RLOG_N].seq < before); pthread_mutex_unlock(&g_rmu); return r; }
+int vk_reglog_pending(uint64_t p, uint64_t before) { if (__atomic_load_n(&g_rlog_head, __ATOMIC_ACQUIRE) <= p) return 0;   // (nothing logged since p: no lock)
+    pthread_mutex_lock(&g_rmu); int r = p < g_rlog_head && (g_rlog_head - p > RLOG_N || g_rlog[p % RLOG_N].seq < before); pthread_mutex_unlock(&g_rmu); return r; }
 // The IDs of the entries after `from` visible to a job (sequence below `before`), at most max: the position reached, or UINT64_MAX when the log no longer holds `from`
 // The position up to which every entry is visible to a job (sequence below `before`): entries are in sequence order, so the first one that is not ends them
 uint64_t vk_reglog_visible_end(uint64_t before) {
@@ -1229,10 +1485,12 @@ uint64_t vk_reglog_take(uint64_t from, uint64_t before, int *tids, int max, int 
 }
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     if (tid < 0) return;
-    uint64_t seq = nvn_jobs_queued();
     pthread_mutex_lock(&g_rmu);
-    if (tid >= g_ntreg) { int n = tid + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
-    treg_t *r = &g_treg[tid];
+    uint64_t seq = nvn_jobs_queued();   // same boundary as vk_registry_job_enqueue
+    if (tid >= (1 << 20)) { pthread_mutex_unlock(&g_rmu); VKRED_ONCE(347, "texture ID %d past the registry's 1,048,576 entries: not registered", tid); return; }
+    while (tid >= g_ntreg) { treg_t *c = calloc(TREG_CHUNK, sizeof *c); if (!c) die("[vk] texture registry allocation failed");
+        atomic_store_explicit(&g_tregc[g_ntreg / TREG_CHUNK], c, memory_order_release); g_ntreg += TREG_CHUNK; atomic_store_explicit(&g_ntreg_pub, g_ntreg, memory_order_release); }
+    treg_t *r = treg_at(tid);
     // Registering byte-identical texture/view snapshots changes no descriptor. Keep the original
     // seq too: advancing it or pushing a duplicate would hide meaningful history from queued jobs.
     // A full comparison is conservative; differing padding only misses this optimization.
@@ -1240,30 +1498,62 @@ void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
         pthread_mutex_unlock(&g_rmu); return;
     }
     g_tex_gen++; { extern uint64_t g_tex_gen_why[4]; g_tex_gen_why[3]++; } g_texture_registrations++; if (tid > g_tid_max) g_tid_max = tid;
+    // DM_VK_ID_LOG (start-up here; gfx_vk_exec.c idlog_note): each registration of the watched ID
+    { static int watch = -2, nl; if (watch == -2) { const char *e = getenv("DM_VK_ID_LOG"); watch = e && *e ? atoi(e) : -1; } if (watch >= 0 && watch == tid && nl < 200) { nl++;
+        VKLOG("[idlog] registration of id %d (job seq %llu, registration %llu): %ux%ux%u nvn format %#x target %d levels %u flags %#x serial %llu mem %p pool %p+%#llx%s (was serial %llu)", tid, (unsigned long long)seq,
+              (unsigned long long)g_texture_registrations, t ? t->d.width : 0, t ? t->d.height : 0, t ? t->d.depth : 0, t ? t->d.format : 0, t ? t->d.target : 0, t ? t->d.levels : 0, t ? t->d.flags : 0,
+              t ? (unsigned long long)t->serial : 0ull, t ? (const void *)t->mem : NULL, t ? (const void *)t->pool : NULL, t ? (unsigned long long)t->off : 0ull, v ? " with a view" : "", r->cur.ok ? (unsigned long long)r->cur.t.serial : 0ull); } }
     vk_tex_diag_registration(tid, r->cur.ok ? &r->cur.t : NULL, r->cur.has_v ? &r->cur.v : NULL, t, v, r->cur.seq, seq, g_texture_registrations);
     if (g_registry_logical) registry_retain(r, tid, seq);
     else if (r->cur.ok && seq) {   // keep the one replaced for legacy FIFO jobs queued before this registration
         if (!r->old) r->old = calloc(TREG_OLD, sizeof *r->old);
         if (r->old) { memmove(r->old + 1, r->old, sizeof *r->old * (TREG_OLD - 1)); r->old[0] = r->cur; }
     }
-    r->cur.ok = t != NULL; if (t) r->cur.t = *t; r->cur.has_v = v != NULL; if (v) r->cur.v = *v; r->cur.seq = seq;
+    { uint32_t s = atomic_load_explicit(&r->vs, memory_order_relaxed); atomic_store_explicit(&r->vs, s + 1, memory_order_relaxed); atomic_thread_fence(memory_order_release);   // (vk_tex_by_id's lookups without the lock)
+      r->cur.ok = t != NULL; if (t) r->cur.t = *t; r->cur.has_v = v != NULL; if (v) r->cur.v = *v; r->cur.seq = seq;
+      atomic_store_explicit(&r->vs, s + 2, memory_order_release); }
     g_rlog[g_rlog_head % RLOG_N].tid = tid; g_rlog[g_rlog_head % RLOG_N].seq = seq; g_rlog_head++;
     pthread_mutex_unlock(&g_rmu);
 }
 void mtl_set_tex_pool_n(int n) { (void)n; }
 static __thread treg_ver t_treg;   // the version a lookup found, copied (the table may be rewritten or grow meanwhile)
+// DM_VK_REG_FAST (start-up, default on; 0 = as before): a lookup whose entry's current registration is the one the replaying job sees (registered before it was queued,
+// or no job) reads it without the registry lock, as a sequence lock: its copy is kept when the entry's write count is even and the same before and after (else it tries
+// again, then takes the lock). The lock is the game's registering threads' too, and a registration holds it while it pins the replaced image (g_img_mu): the replay's
+// lookups waited 1.3 s on it in a 72 s Kokiri walk, in stretches of about 40 ms (simpleperf --trace-offcpu, Odin 3, 2026-11-28). A lookup that needs an older version
+// (registered after its job was queued) takes the lock and the history as before
+static int g_reg_fast = -1; static _Atomic uint64_t g_reg_fast_n, g_reg_slow_n;
+static int reg_fast(int tid, uint64_t job) {   // 1: t_treg holds the version (ok in *okp), 0: take the lock
+    int n = atomic_load_explicit(&g_ntreg_pub, memory_order_acquire); if (tid <= 0 || tid >= n) return 0;
+    treg_t *e = treg_at(tid); if (!e) return 0;
+    for (int tries = 0; tries < 4; tries++) {
+        uint32_t s0 = atomic_load_explicit(&e->vs, memory_order_acquire); if (s0 & 1) continue;
+        uint64_t sq = e->cur.seq; if (job && sq >= job) return 0;
+        memcpy(&t_treg, &e->cur, sizeof t_treg); atomic_thread_fence(memory_order_acquire);
+        if (atomic_load_explicit(&e->vs, memory_order_relaxed) == s0 && t_treg.seq == sq) return 1;
+    }
+    return 0;
+}
+void vk_reg_fast_report(void) { if (g_reg_fast > 0) VKLOG("texture registry look-ups (cumulative, DM_VK_REG_FAST): %llu without the lock, %llu with it",
+    (unsigned long long)atomic_load(&g_reg_fast_n), (unsigned long long)atomic_load(&g_reg_slow_n)); }
 vkimg_t *vk_tex_by_id(int tid, const view_t **view_out, const tex_t **tex_out) {
     uint64_t job = nvn_replaying_job();
+    if (g_reg_fast < 0) { const char *e = getenv("DM_VK_REG_FAST"); g_reg_fast = !(e && *e == '0'); }
+    if (g_reg_fast && reg_fast(tid, job)) { atomic_fetch_add_explicit(&g_reg_fast_n, 1, memory_order_relaxed);
+        if (!t_treg.ok) return NULL;
+        if (view_out) *view_out = t_treg.has_v ? &t_treg.v : NULL; if (tex_out) *tex_out = &t_treg.t;
+        return (vkimg_t *)1; }
+    if (g_reg_fast) atomic_fetch_add_explicit(&g_reg_slow_n, 1, memory_order_relaxed);
     pthread_mutex_lock(&g_rmu);
-    const treg_ver *r = tid > 0 && tid < g_ntreg ? &g_treg[tid].cur : NULL;
+    const treg_ver *r = tid > 0 && tid < g_ntreg ? &treg_at(tid)->cur : NULL;
     if (r && job && r->seq >= job) {
         if (g_registry_logical) {
             r = NULL;
-            for (const treg_history *h = g_treg[tid].history; h; h = h->next) if (h->v.seq < job && job <= h->until) { r = &h->v; break; }
+            for (const treg_history *h = treg_at(tid)->history; h; h = h->next) if (h->v.seq < job && job <= h->until) { r = &h->v; break; }
             // No retained interval means the ID did not exist, or the caller failed to pin its job.
             // Never substitute a future registration for a parked job.
-        } else if (g_treg[tid].old)
-            for (int k = 0; k < TREG_OLD; k++) { const treg_ver *o = &g_treg[tid].old[k]; if (!o->ok) break; r = o; if (o->seq < job) break; }
+        } else if (treg_at(tid)->old)
+            for (int k = 0; k < TREG_OLD; k++) { const treg_ver *o = &treg_at(tid)->old[k]; if (!o->ok) break; r = o; if (o->seq < job) break; }
     }
     int ok = r && r->ok; if (ok) t_treg = *r;
     pthread_mutex_unlock(&g_rmu);
@@ -1311,7 +1601,7 @@ void mtl_reg_samp(int sid, const samp_par *sp) {
         g_sseq = realloc(g_sseq, n * sizeof *g_sseq); g_sold = realloc(g_sold, (size_t)n * SREG_OLD * sizeof *g_sold);
         memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_samp + g_nsreg, 0, (n - g_nsreg) * sizeof *g_samp); memset(g_sseq + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sseq);
         memset(g_sold + (size_t)g_nsreg * SREG_OLD, 0, (size_t)(n - g_nsreg) * SREG_OLD * sizeof *g_sold);
-        if (nvn_logical_queues_on()) {
+        if (nvn_logical_queues_on() || g_registry_logical) {
             sreg_history *history = realloc(g_shistory, (size_t)n * sizeof *history);
             if (!history) die("[vk] sampler history table allocation failed");
             g_shistory = history; memset(g_shistory + g_nsreg, 0, (size_t)(n - g_nsreg) * sizeof *g_shistory);
@@ -1321,7 +1611,7 @@ void mtl_reg_samp(int sid, const samp_par *sp) {
     if (!g_sreg_ok[sid] || memcmp(&g_sreg[sid], sp, sizeof *sp)) {
         sreg_ver *o = g_sold + (size_t)sid * SREG_OLD;
         if (g_sreg_ok[sid]) {
-            if (nvn_logical_queues_on()) samp_history_append(sid);
+            if (nvn_logical_queues_on() || g_registry_logical) samp_history_append(sid);
             memmove(o + 1, o, sizeof *o * (SREG_OLD - 1)); o[0] = (sreg_ver){g_sreg[sid], g_sseq[sid]};
         }
         g_sreg[sid] = *sp; g_sreg_ok[sid] = 1; g_samp[sid] = VK_NULL_HANDLE; g_sseq[sid] = __atomic_add_fetch(&g_sregs, 1, __ATOMIC_RELEASE); __atomic_fetch_add(&g_samp_gen, 1, __ATOMIC_RELEASE); }   // samplers are cached by parameters below
@@ -1342,7 +1632,7 @@ void vk_samp_describe(int sid, char *out, size_t n) { vk_samp_describe_at(sid, 0
 static const samp_par *samp_at(int sid, uint64_t seq) {   // under g_rmu: the version a bind made after seq registrations sees; NULL when not registered
     if (sid <= 0 || sid >= g_nsreg || !g_sreg_ok[sid]) return NULL;
     if (!seq || g_sseq[sid] <= seq) return &g_sreg[sid];
-    if (nvn_logical_queues_on()) {
+    if (nvn_logical_queues_on() || g_registry_logical) {
         const sreg_history *h = &g_shistory[sid];
         size_t lo = 0, hi = h->n;
         while (lo < hi) { size_t mid = lo + (hi - lo) / 2; if (h->v[mid].seq <= seq) lo = mid + 1; else hi = mid; }

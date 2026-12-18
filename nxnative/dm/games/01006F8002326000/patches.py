@@ -1,6 +1,7 @@
 # Animal Crossing: New Horizons (01006F8002326000): the rewriter's patches of this game's own builds. dm/tools/patch_nso.py loads every profile's patches.py and applies those of a module's NSO build
-# ID (FRAME_STEP as described there, "Registered patches"). The game has no frame step stubs: FRAME_STEP only gives its main the state page that the screen shape stubs read
-# (DM_SCREEN_ASPECT, as for Breath of the Wild); with DM_SCREEN_ASPECT unset the page stays zero and every stub runs the original instructions.
+# ID (FRAME_STEP as described there, "Registered patches"). 3.0.3's FRAME_STEP only gives its main the state page that the screen shape stubs read (DM_SCREEN_ASPECT, as for
+# Breath of the Wild); with DM_SCREEN_ASPECT unset the page stays zero and every stub runs the original instructions. 2.0.0's (frame_step_200, below) is the start of a 60 fps
+# conversion: with no target fps (DM_FPS_TARGET unset, fps_target not in game.tsv) every stub runs the game's own instructions.
 import struct
 from nso_asm import ADRP, B
 
@@ -224,8 +225,225 @@ def screen_shape(ctx):
 
 
 
+# ---- 60 fps on 2.0.0 (v1441792) main, game time at real time (2026-11-20) ----
+# The game counts its logic in 1/30 s updates (README "Frame rate"). The stubs below (a) let the host's frame step decide the present interval, (b) count the vsyncs each
+# update steps (state page +0x30, the host's game-time log), and (c) convert the per-update timing the runtime audit found live to real time, site by site, with the host's
+# step: +0x2c the step in seconds (0 = no host step: every stub runs the game's own instructions), +0x214 the tick (1 once per 1/30 s stepped), +0x218 the step in 30 fps
+# frames rounded to quarters (0.5 at 60 fps, 1 at 30), +0x21c 30 over it (hle_fcount.c). With the target fps at 0 (no DM_FPS_TARGET) the interval stays the Switch's 2 and
+# every value the stubs read is the game's own, so the build plays as it did.
+# Audit image (DM_ACNH_TIMING=inventory at patch time): every row of timing_inventory_200.tsv (inventory.py's per-update patterns in 2.0.0's main, less the loops, appends,
+# indexes and atomics classify.py rules out, plus the rodata loads of 1/30, 1/60, 30.0 and 60.0) counts its hits in slot = row (state page +0x1000 + 2 x slot); with
+# DM_FCOUNT_AUDIT=1 the host logs the slots that run every update. Nothing is converted in that image but the rows of timing_fixes_200.tsv are left out of it too.
+import os as _os
+import re
+_GD = _os.path.dirname(_os.path.abspath(__file__))
+
+
+def _rows(name):
+    p = _os.path.join(_GD, name)
+    return [l.rstrip('\n').split('\t') for l in open(p) if l.strip() and l[0] != '#'] if _os.path.exists(p) else []
+
+
+def frame_step_200(ctx):
+    here, emit, site, put, STATE = ctx.here, ctx.emit, ctx.site, ctx.put, ctx.state
+    # (a) sead::GameFrameworkNx keeps its present interval at +0xa0 (2), copied from the create arg by its constructor (main+0x26db95c, with +0xa4) and handed to the window
+    # (main+0x26dbf44 → main+0x26e4220, nvnWindowSetPresentInterval) and to its frame wait (main+0x26dcdc8, interval / 60 s). With a target fps (state +0) the stub stores 1
+    # after the copy: the host's frame step then holds each frame for the vsyncs it decides (1 at 60 fps, 2 at 30). x16 / x17 are not used in the constructor
+    site(0x26db95c, '68260aa9')
+    start = here(); emit(0xa90a2668)   # orig: stp x8,x9,[x19,#0xa0]
+    emit(ADRP(16, here(), STATE))
+    for w in (0xb9400211,   # ldr w17,[x16]          target fps (float bits; 0 = off)
+              0x34000071,   # cbz w17,back (+3)
+              0x52800031,   # mov w17,#1
+              0xb900a271):  # str w17,[x19,#0xa0]    present interval 1
+        emit(w)
+    emit(B(here(), 0x26db960))
+    put(0x26db95c, [B(0x26db95c, start)], 'frame step: sead GameFrameworkNx present interval 1 with a target fps (state page; 0 = the game\'s 2)')
+    # (b) The framework's frame wait (vtable slot, main+0x26dcc68, once a frame) adds the host's step in vsyncs (+0x20) to +0x30, for the host's log of game time against
+    # real time, and decides this update's skip for the counter fixes (+0x264: 1 = this update does not count a 30 fps frame; 0 = it does). The stub sums the host's step
+    # in seconds (+0x2c) at +0x260 and counts an update when the sum reaches 1/32 s (a little under 1/30, for rounding), taking 1/30 off (a debt over one frame is
+    # dropped). The skip is per update, not per present, and it is 0 until the host hands a step: before the first present (the page is zero) and with no target fps
+    # every update counts. (The host's own tick at +0x214 and factor at +0x218 are 0 until its first present: batch 2 built on them stayed at a black screen at boot.)
+    # x8 is written by the instruction the stub ends with; x16 / x17 are not used in the function; v16 / v17 are call-clobbered and not live at its start
+    site(0x26dcc80, '08084939')
+    start = here(); emit(ADRP(16, here(), STATE))
+    for w in (0xb9402211,   # ldr w17,[x16,#0x20]    the step in vsyncs (0 = none)
+              0xf9401a08,   # ldr x8,[x16,#0x30]
+              0x8b110108,   # add x8,x8,x17
+              0xf9001a08,   # str x8,[x16,#0x30]     vsyncs stepped
+              0xbd402e10,   # ldr s16,[x16,#0x2c]    the step in seconds
+              0x1e202208,   # fcmp s16,#0.0
+              0x540001e0,   # b.eq count (+15)       no step: every update counts
+              0xbd426211,   # ldr s17,[x16,#0x260]   the sum
+              0x1e302a31,   # fadd s17,s17,s16
+              0x52a7a011,   # mov w17,#0x3d000000    1/32
+              0x1e270230,   # fmov s16,w17
+              0x1e302220,   # fcmp s17,s16
+              0x5400016b,   # b.lt skip (+11)
+              0x52911131,   # mov w17,#0x8889
+              0x72a7a111,   # movk w17,#0x3d08,lsl #16
+              0x1e270230,   # fmov s16,w17           1/30
+              0x1e303a31,   # fsub s17,s17,s16
+              0x1e302220,   # fcmp s17,s16
+              0x5400004d,   # b.le keep (+2)
+              0x1e2703f1,   # fmov s17,wzr           more than one frame owed: dropped
+              0xbd026211,   # keep: str s17,[x16,#0x260]
+              0xb902661f,   # count: str wzr,[x16,#0x264]
+              0x14000005,   # b end (+5)
+              0xbd026211,   # skip: str s17,[x16,#0x260]
+              0x52800031,   # mov w17,#1
+              0xb9026611,   # str w17,[x16,#0x264]
+              0x14000001,   # b end (+1)
+              0x39490808):  # end: orig ldrb w8,[x0,#0x242]
+        emit(w)
+    emit(B(here(), 0x26dcc84))
+    put(0x26dcc80, [B(0x26dcc80, start)], 'frame step: counts the vsyncs each update steps (state page +0x30, the host\'s game-time log) and decides the update\'s 30 fps skip (+0x264)')
+    if _os.environ.get('DM_ACNH_TIMING') == 'inventory':
+        done = skipped = 0
+        for slot, r in enumerate(_rows('timing_inventory_200.tsv')):
+            off = int(r[0], 16); orig = int(r[3], 16)
+            if (orig & 0x1f000000) == 0x10000000 or (orig & 0x3b000000) == 0x18000000 or (orig & 0x7c000000) == 0x14000000 or (orig & 0x7e000000) == 0x34000000 \
+               or (orig & 0xff000010) == 0x54000000 or (orig & 0x7e000000) == 0x36000000:   # pc-relative: adr(p), literal loads, branches
+                skipped += 1; continue
+            try: site(off, struct.pack('<I', orig).hex())
+            except AssertionError: skipped += 1; continue
+            so = 0x1000 + 2 * slot; pg, o = so & ~0xfff, so & 0xfff
+            start = here(); emit(0xa9bf47f0)                                # stp x16,x17,[sp,#-16]!
+            emit(ADRP(16, here(), STATE + pg))
+            emit(0x39400211 | o << 10); emit(0x11000631); emit(0x39000211 | o << 10)   # ldrb w17,[x16,#o]; add w17,w17,#1; strb w17,[x16,#o]   hits
+            emit(0xa8c147f0)                                                # ldp x16,x17,[sp],#16
+            emit(orig); emit(B(here(), off + 4))                            # the site's instruction; back
+            put(off, [B(off, start)], 'timing inventory %d: counts its hits' % slot); done += 1
+        print('timing inventory: %d stubs, %d sites left out (pc-relative or a rewrite site)' % (done, skipped))
+        return
+    timing_fixes(ctx, _rows('timing_fixes_200.tsv'))
+
+
+# Timing fixes (timing_fixes_200.tsv, one row a site: main offset, kind, the site's instruction word, what it is). Each site's instruction runs in a stub with x16 / x17 (and
+# s16) saved on the stack. Kinds (as Pokémon Legends: Arceus's, its patches.py):
+#   tick              an integer add / adds / sub / subs of 1 uses the update's 30 fps tick (1 - the skip at +0x264, set by the frame wait stub) for the 1
+#                     (an immediate of 2, 4, ...: that many on an update with a tick, none on one without)
+#   tickskip:<t>:<w>  a countdown (subs #1) that acts at exactly 0: an update with no tick runs <w> (the instruction after the site) and goes to <t> (its "not yet" path)
+#   tickhold          a countdown subs wD,wN,#1 whose flags or wD decide later (subs; b.lt; str, or subs; b.lt; cmp wD,#0): an update with no tick keeps wD = wN with
+#                     the flags of wN - 1, so an expired counter (0) still takes its "expired" branch and a running one does not move
+#   scale<r>          the float add / sub's step operand s<r> is multiplied by the step in 30 fps frames (+0x218)
+#   fscale<r>         a float multiply / load result s<r> is multiplied by the step in 30 fps frames after the site's instruction (a per-update velocity or rate)
+#   premul<r>         a float step in s<r> (a call's result) times the step in 30 fps frames, before the site's instruction
+#   iscale<r>         an unsigned integer step in w<r> (an angle chase's step) times the step in 30 fps frames, rounded, before the site's instruction
+#   wscale<r>         a load of float bits into w<r>: the value times the step in 30 fps frames (a per-update speed moved as an integer register)
+#   lerpstore<r>      the store of a value stepped once an update (s<r>): the change since the stored value times the step in 30 fps frames (a speed's acceleration)
+#   per30             fmov s<r>,#30.0 loads 30 over that factor (+0x21c)
+#   step30            a load of the constant 1/30 into s<r> loads the host's step in seconds (+0x2c) when there is one
+# At 30 fps every row behaves exactly as on the Switch (tick 1, factor 1, 30.0, 1/30). A row whose text names its audit slot can be turned off while the game runs:
+# DM_FCOUNT_ON=<file> (hle_fcount.c, read again when the file changes) lists the slots whose fix is off (their mode byte 1); without the file every fix is on.
+def timing_fixes(ctx, rows):
+    here, emit, site, put, STATE = ctx.here, ctx.emit, ctx.site, ctx.put, ctx.state
+    for r in rows:
+        off, kind, orig = int(r[0], 16), r[1], int(r[2], 16)
+        site(off, struct.pack('<I', orig).hex())
+        start = here(); emit(0xa9be47f0)                                   # stp x16,x17,[sp,#-32]!
+        m = re.search(r'\(audit slot (\d+)\)', r[3]) if len(r) > 3 else None
+        if m:   # an off switch: the slot's mode byte (state page +0x1000 + 2 x slot + 1, hle_fcount.c DM_FCOUNT_ON lists the slots set to 1) turns the fix off
+            so = 0x1000 + 2 * int(m.group(1)) + 1; pg, o = so & ~0xfff, so & 0xfff
+            emit(ADRP(17, here(), STATE + pg)); emit(0x39400231 | o << 10)   # ldrb w17,[x17,#o]
+            emit(0x34000000 | 4 << 5 | 17)                                 # cbz w17,fix (+4)
+            emit(0xa8c247f0); emit(orig); emit(B(here(), off + 4))         # off: ldp; the site's own instruction; back
+        emit(ADRP(16, here(), STATE))
+        if kind.startswith('tickskip:'):
+            _, tgt, extra = kind.split(':'); d, n = orig & 31, (orig >> 5) & 31; assert (orig >> 24) == 0x71 and 16 not in (d, n) and 17 not in (d, n), r
+            emit(0xb9426611)                                               # ldr w17,[x16,#0x264]   the update's skip
+            emit(0x35000000 | 4 << 5 | 17)                                 # cbnz w17,skip (+4)
+            emit(orig)                                                     # subs wD,wN,#1
+            emit(0xa8c247f0); emit(B(here(), off + 4))                     # ldp x16,x17,[sp],#32; back
+            emit(0xa8c247f0); emit(int(extra, 16)); emit(B(here(), int(tgt, 16)))   # skip: ldp; the next instruction; the skip target
+            put(off, [B(off, start)], 'frame step: ' + r[3]); continue
+        if kind == 'tickhold':   # a countdown subs wD,wN,#1 whose flags decide (b.lt / b.le after it, or a cmp of wD): an update with no tick sets the flags of wN - 1 and keeps wD = wN
+            d, n = orig & 31, (orig >> 5) & 31; assert (orig & 0xfffffc00) == 0x71000400 and 16 not in (d, n) and 17 not in (d, n) and 31 not in (d, n), r
+            emit(0xb9426611)                                               # ldr w17,[x16,#0x264]   the update's skip
+            emit(0x34000000 | 4 << 5 | 17)                                 # cbz w17,real (+4)
+            emit(0x7100041f | n << 5)                                      # cmp wN,#1              the flags of wN - 1
+            emit(0x2a0003e0 | n << 16 | d)                                 # mov wD,wN              (no flags)
+            emit(B(here(), here() + 8))                                    # b ldp
+            emit(orig)                                                     # real: subs wD,wN,#1
+            emit(0xa8c247f0); emit(B(here(), off + 4))                     # ldp x16,x17,[sp],#32; back
+            put(off, [B(off, start)], 'frame step: ' + r[3]); continue
+        if kind == 'tick':
+            d, n, imm = orig & 31, (orig >> 5) & 31, (orig >> 10) & 0xfff; sh = imm.bit_length() - 1
+            assert (orig & 0x9fc00000) == 0x11000000 and imm == 1 << sh and 16 not in (d, n) and 17 not in (d, n) and 31 not in (d, n), r
+            emit(0xb9426611)                                               # ldr w17,[x16,#0x264]   the update's skip
+            emit(0x52000231)                                               # eor w17,w17,#1         the tick
+            if sh: emit(0x53000231 | ((32 - sh) % 32) << 16 | (31 - sh) << 10)   # lsl w17,w17,#sh  (an immediate of 2^sh: that many on a tick update)
+            emit({0x11: 0x0b110000, 0x31: 0x2b110000, 0x51: 0x4b110000, 0x71: 0x6b110000}[orig >> 24] | n << 5 | d)   # add/adds/sub/subs wD,wN,w17
+        elif kind.startswith('scale'):
+            k = int(kind[5:]); d, n, m = orig & 31, (orig >> 5) & 31, (orig >> 16) & 31
+            assert (orig & 0xffe0ec00) == 0x1e202800 and 16 not in (d, n, m) and k in (n, m), r
+            emit(0xbd0013f0)                                               # str s16,[sp,#16]
+            emit(0xb9421a11); emit(0x35000051); emit(0x52a7f011); emit(0x1e270230)   # ldr w17,[x16,#0x218]; cbnz w17,+2; mov w17,#1.0; fmov s16,w17: the factor
+                                                                           # (1.0 before the host's first present has written one: the page is zero then; no flags)
+            emit(0x1e300810 | k << 5)                                      # fmul s16,sK,s16
+            emit((orig & ~(31 << (5 if n == k else 16))) | 16 << (5 if n == k else 16))   # the add/sub with s16 for sK
+            emit(0xbd4013f0)                                               # ldr s16,[sp,#16]
+        elif kind.startswith('fscale'):
+            k = int(kind[6:]); assert k != 16 and (orig & 31) == k, r
+            emit(orig)                                                     # the site's instruction (no pc-relative or x16 / x17 operand)
+            emit(0xbd0013f0)                                               # str s16,[sp,#16]
+            emit(0xb9421a11); emit(0x35000051); emit(0x52a7f011); emit(0x1e270230)   # ldr w17,[x16,#0x218]; cbnz w17,+2; mov w17,#1.0; fmov s16,w17: the factor
+                                                                           # (1.0 before the host's first present has written one: the page is zero then; no flags)
+            emit(0x1e300800 | k << 5 | k)                                  # fmul sK,sK,s16
+            emit(0xbd4013f0)                                               # ldr s16,[sp,#16]
+        elif kind.startswith('premul'):   # a float step already in sR (a call's result): times the step in 30 fps frames, then the site's instruction
+            k = int(kind[6:]); assert k not in (16, 17), r
+            emit(0xbd0013f0); emit(0xbd0017f1)                             # str s16,[sp,#16]; str s17,[sp,#20]
+            emit(0xb9421a11); emit(0x35000051); emit(0x52a7f011); emit(0x1e270231)   # the factor in s17 (1.0 before the first present)
+            emit(0x1e310800 | k << 5 | k)                                  # fmul sK,sK,s17
+            emit(0xbd4013f0); emit(0xbd4017f1)                             # ldr s16 / s17 back
+            emit(orig)                                                     # the site's instruction
+        elif kind.startswith('iscale'):   # an unsigned step in wR (an angle step an update), times the step in 30 fps frames, rounded, before the site's instruction
+            k = int(kind[6:]); assert k not in (16, 17), r
+            emit(0xbd0013f0); emit(0xbd0017f1)                             # str s16,[sp,#16]; str s17,[sp,#20]
+            emit(0x1e230010 | k << 5)                                      # ucvtf s16,wK
+            emit(0xb9421a11); emit(0x35000051); emit(0x52a7f011); emit(0x1e270231)   # the factor in s17 (1.0 before the first present)
+            emit(0x1e310a10)                                               # fmul s16,s16,s17
+            emit(0x1e210200 | k)                                           # fcvtnu wK,s16
+            emit(0xbd4013f0); emit(0xbd4017f1)                             # ldr s16 / s17 back
+            emit(orig)                                                     # the site's instruction
+        elif kind.startswith('wscale'):   # a load of float bits into wR (ldr wR,[..]): the value times the step in 30 fps frames
+            k = int(kind[6:]); assert (orig & 31) == k and k not in (16, 17) and (orig & 0xffc00000) == 0xb9400000, r
+            emit(orig)                                                     # the site's load
+            emit(0xbd0013f0)                                               # str s16,[sp,#16]
+            emit(0x1e270010 | k << 5)                                      # fmov s16,wK
+            emit(0xbd0017f1)                                               # str s17,[sp,#20]
+            emit(0xb9421a11); emit(0x35000051); emit(0x52a7f011); emit(0x1e270231)   # ldr w17,[x16,#0x218]; cbnz +2; mov w17,#1.0; fmov s17,w17: the factor
+            emit(0x1e310a10)                                               # fmul s16,s16,s17
+            emit(0x1e260200 | k)                                           # fmov wK,s16
+            emit(0xbd4013f0); emit(0xbd4017f1)                             # ldr s16 / s17 back
+        elif kind.startswith('lerpstore'):   # str sR,[xB,#off] of a value stepped once an update: the change since the stored value times the step in 30 fps frames
+            k = int(kind[9:]); assert (orig & 0xffc00000) == 0xbd000000 and (orig & 31) == k and k not in (16, 17) and ((orig >> 5) & 31) not in (16, 17), r
+            emit(0xbd0013f0); emit(0xbd0017f1)                             # str s16,[sp,#16]; str s17,[sp,#20]
+            emit((orig | 0x00400000) & ~31 | 16)                           # ldr s16,[xB,#off]      the stored value
+            emit(0xb9421a11); emit(0x35000051); emit(0x52a7f011); emit(0x1e270231)   # the factor in s17 (1.0 before the first present)
+            emit(0x1e303800 | k << 5 | k)                                  # fsub sK,sK,s16
+            emit(0x1e310800 | k << 5 | k)                                  # fmul sK,sK,s17
+            emit(0x1e302800 | k << 5 | k)                                  # fadd sK,sK,s16
+            emit(orig)                                                     # the store
+            emit(0xbd4013f0); emit(0xbd4017f1)                             # ldr s16 / s17 back
+        elif kind == 'per30':
+            d = orig & 31; assert (orig & 0xffffffe0) == 0x1e27d000, r
+            emit(0xbd421e00 | d)                                           # ldr sD,[x16,#0x21c]    30 / the factor
+        elif kind == 'step30':   # ldr sD,[xN,#imm] of 1/30 (its adrp's register xN holds the constant's page)
+            d = orig & 31; assert (orig & 0xffc00000) == 0xbd400000, r
+            emit(0xb9402e11)                                               # ldr w17,[x16,#0x2c]    the host's step in seconds
+            emit(0x34000071)                                               # cbz w17,const (+3)
+            emit(0x1e270220 | d); emit(B(here(), here() + 8))              # fmov sD,w17
+            emit(orig)                                                     # const: the game's 1/30
+        else: raise AssertionError(r)
+        emit(0xa8c247f0); emit(B(here(), off + 4))                         # ldp x16,x17,[sp],#32; back
+        put(off, [B(off, start)], 'frame step: ' + r[3])
+
+
 FRAME_STEP = {
     'ff1d1c05670db6021c85b624a710b963': screen_shape,   # 3.0.3 (v2228224) main
+    'e4bbd879d326a0adce6efda88d11622e': frame_step_200,   # 2.0.0 (v1441792) main: 60 fps (above)
 }
 
 # How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md): what, its binding now, the loosest it could have (goal),

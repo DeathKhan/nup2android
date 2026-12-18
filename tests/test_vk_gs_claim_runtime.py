@@ -47,7 +47,7 @@ typedef uint64_t VkDeviceSize;
 #define VK_WHOLE_SIZE UINT64_MAX
 typedef struct { uintptr_t buffer; uint64_t offset,range; } VkDescriptorBufferInfo;
 static uint64_t g_set_epoch=1;static int g_buffer_memo=1;
-static struct { struct { struct { uint64_t minStorageBufferOffsetAlignment,maxStorageBufferRange; } limits; } props; } V;
+static struct { struct { struct { uint64_t minStorageBufferOffsetAlignment,maxStorageBufferRange; } limits; } props; int turnip; } V;
 static unsigned char arena[GS_CLAIM_BUDGET+4096];static uint64_t cursor;static int allocations;
 static uintptr_t vk_zero_buffer(void){return 1;}
 static void *vk_scratch(uint64_t n,uint64_t align,uintptr_t *buffer,uint64_t *offset){

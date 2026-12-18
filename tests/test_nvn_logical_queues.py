@@ -59,6 +59,7 @@ static void dm_host_mutex_lock(pthread_mutex_t *m) { pthread_mutex_lock(m); }
 static void gfx_enter(void) {}
 static void gfx_leave(void) {}
 static void mtl_prepare(void) {}
+static void mtl_sub_coalesce_bar(void) {}
 void mtl_set_frame(uint64_t f) { assert(f==3); }
 static void mtl_queue_activate(uint64_t s) { assert(s>=1 && s<=4); }
 static void mtl_set_queue_origin_lower_left(int x) { (void)x; }

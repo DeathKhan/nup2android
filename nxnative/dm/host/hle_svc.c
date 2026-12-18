@@ -81,6 +81,14 @@ static size_t g_gf_chunk;          // each file's size; the last one holds the r
 static uint64_t g_gf_min_free;     // DM_GUEST_FILE_MIN_FREE in bytes: the free space on the files' disk, less what the dirty pages may still take, under which the game is stopped; 0 = never
 static int g_gf_punch = 1;         // DM_GUEST_FILE_PUNCH=0: what the game gives back keeps its disk blocks (only PROT_NONE), as before
 static _Atomic uint64_t g_gf_punched;   // bytes given back as holes (guest_file_punch)
+// The guest's heap (from the block's start to the largest heap so far) and its alias region up to the high-water mark: what a host tool that looks for guest data reads
+// (hle_luastep.c). Returns the number of spans written
+int dm_guest_spans(uint8_t **a, size_t *n, int max) {
+    int k = 0;
+    if (k < max && g_as) { a[k] = g_as; n[k] = (size_t)(g_heap - g_as) + g_heap_seen; k++; }
+    if (k < max && g_alias) { a[k] = g_alias; n[k] = (size_t)atomic_load(&g_alias_hw); k++; }
+    return k;
+}
 #if defined(__APPLE__)   // (ours: the guest-file code below is the Mac and iOS host's; its #endif is further down)
 int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);   // libproc.h, which the iOS SDK does not have
 
@@ -393,6 +401,7 @@ static size_t image_bytes(void) { size_t n = 0; for (int i = 0; i < g_nmod; i++)
 static size_t big_bss_bytes(void) { size_t n = 0; for (int i = 0; i < g_nmod; i++) if (!g_mod[i].nro && g_mod[i].patch_off < 0) n += g_mod[i].size - g_mod[i].back_len - g_mod[i].file_image_len; return n; }
 
 // For memory accounting (memstat.m): the range of the whole guest address space block (base = NULL when not initialized)
+void svc_mem_init(void) { mem_init(); }   // (front_android.c: reserved before the warm-up's vk_init when DM_VK_POOL_SVM is set)
 void svc_guest_range(uint8_t **base, size_t *size) { *base = g_as; *size = g_reserve; }
 void svc_alias_range(uint8_t **base, size_t *size) { *base = g_alias; *size = g_alias_cap; }   // the alias region (GetInfo's), NULL before mem_init
 

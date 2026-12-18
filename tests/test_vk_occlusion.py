@@ -55,7 +55,8 @@ enum { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO=1,VK_QUERY_TYPE_OCCLUSION=0,
 #define DM_GAME_RENDER_COND 0
 #define MAIN_CBS 32
 typedef struct { int kind; volatile uint32_t *val; uint32_t mode,v; uint64_t addr; uint32_t type; int q; } post_op;
-typedef struct { VkQueryPool *oq; int noq,capoq,nocc,nmain_used,ncq; VkCommandBuffer main,mains[MAIN_CBS]; int nmain_sent,nup_used; TRACE_FIELD post_op *post; int npost,cappost; uint64_t fence; } vksub_t;
+typedef struct { uint64_t used; int pp_half; } vk_mesh_arena_t;
+typedef struct { VkQueryPool *oq; int noq,capoq,nocc,nmain_used,ncq; VkCommandBuffer main,mains[MAIN_CBS]; int nmain_sent,nup_used; TRACE_FIELD post_op *post; int npost,cappost; uint64_t fence; vk_mesh_arena_t mesh_arena; } vksub_t;
 static vksub_t g_slot[2];
 static int g_cur, g_prereset, in_pass, begin_calls, end_calls, reset_calls, get_calls, last_flags, creates;
 static int cpu_waits,gpu_waits,complete_on_wait,expect_die;
@@ -306,7 +307,7 @@ static void r_vkCmdBeginQuery(VkCommandBuffer cb,VkQueryPool p,uint32_t q,VkQuer
 static void r_vkCmdDraw(VkCommandBuffer cb,uint32_t n,uint32_t i,uint32_t f,uint32_t fi){assert(cb==5&&n==123&&i==2&&f==3&&fi==4&&active);order[called++]='D';}
 static void r_vkCmdEndQuery(VkCommandBuffer cb,VkQueryPool p,uint32_t q){assert(cb==5&&p==71&&q==17&&active);active=0;order[called++]='E';}
 static void r_vkCmdEndRenderPass(VkCommandBuffer cb){assert(cb==5&&!active);order[called++]='P';}
-static void run(const rec_hdr *h){const uint8_t *p=(const uint8_t *)(h+1);VkCommandBuffer cb=h->cb;switch(h->op){
+static void run(const rec_hdr *h){const uint8_t *p=(const uint8_t *)(h+1);VkCommandBuffer cb=h->cb;int lb_prev=0,lb_now=0;(void)lb_prev;(void)lb_now;switch(h->op){
 CASES
 default: assert(0);
 }}
@@ -352,8 +353,8 @@ int main(void){
         # the indirect draws choose between the count and the plain indirect command after the one vk_occ_draw
         # (170571070, #151: indirect-count multi-draws honour the GPU's count): `vk_occ_draw(); if (mcb) vkCmdDraw...IndirectCount(`
         guest_calls = re.findall(r'vk_occ_draw\(\);\s*(?:if \(mcb\) )?vkCmdDraw\w*\(', runtime)
-        self.assertEqual(len(guest_calls), 8)  # includes the raster draw of mesh emulation
-        self.assertEqual(len(re.findall(r'vk_occ_draw\(\);', runtime)), 8)  # and no other guest draw counts
+        self.assertEqual(len(guest_calls), 9)  # includes direct and batched raster draws of mesh emulation
+        self.assertEqual(len(re.findall(r'vk_occ_draw\(\);', runtime)), 13)  # plus fast_draw (2) and batched mesh enqueue (2), and no internal clears
 
 
 if __name__ == '__main__':

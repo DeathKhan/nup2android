@@ -27,6 +27,7 @@ class DescriptorHash(unittest.TestCase):
 #include <string.h>
 static uint64_t g_set_epoch = 1, g_set_hits, g_set_new, g_ns_set_hash, g_ns_set_new;
 static int g_tracing, g_x_nosetc, g_x_nosetc_bits, updates;
+static int g_fstorage_collecting; static uint64_t g_fstorage_verify_hash[3];   // fast storage's verify pass (gfx_vk_fast_storage.inc): off
 static struct { VkDevice dev; } V;
 static uint64_t tick(void) { return 0; }
 static VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {

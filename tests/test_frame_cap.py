@@ -17,7 +17,7 @@ STUB = r'''
 #include <stdint.h>
 #include <stdio.h>
 #define LOG(...) do { if (0) printf(__VA_ARGS__); } while (0)
-enum { OBS_FRAME_CAP = 28, OBS_RES_PARAM = 29 };
+enum { OBS_FRAME_CAP = 28, OBS_RES_PARAM = 29, OBS_SEAD_RATE = 30 };
 enum { DM_FRAME_CAP_NONE, DM_FRAME_CAP_GAME, DM_FRAME_CAP_PACE, DM_FRAME_CAP_STEP };
 enum { DM_RES_PERF, DM_RES_BALANCED, DM_RES_QUALITY, DM_RES_MAX, DM_RES_N };
 enum { DM_RES_P_GPU_PCT = 1, DM_RES_P_MIN_SCALE, DM_RES_P_NDSR_MIN, DM_RES_P_NDSR_MAX, DM_RES_P_N };
@@ -26,6 +26,7 @@ static inline int gate_obs_present(int id) { (void)id; return t_gate; }
 void gate_obs_set(int id, void (*fn)(uint64_t *, int));
 static inline int dm_sdk_ounce(void) { return 1; }
 static inline uint64_t now_ns(void) { return (uint64_t)t_ms * 1000000ull; }
+static inline void dm_guest_write_prepare(void *p, size_t n) { (void)p; (void)n; }
 int dm_frame_cap_how(void); int dm_frame_cap(void); void dm_frame_cap_set(int fps); uint64_t dm_frame_cap_period(uint64_t period);
 int dm_res_levels(void); void dm_res_set(int level);
 '''

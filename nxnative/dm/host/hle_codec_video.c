@@ -37,6 +37,7 @@
 #define CV_MAGIC 0x56436d44u        // 'DmCV'
 #define CV_SYNC 0x53436d44u         // 'DmCS': a sync handle the host made (dec id, index, generation)
 #define CV_BUFS 32
+#define CV_ZC_STALL 8               // refused packets with no picture yet in a buffer before zero copy gives way to the CPU path (cv_dec_submit)
 #define CV_READY 4                  // decoded pictures waiting for a released buffer at which the submission-ready event goes down
 #define CV_HOLD 12                  // and at which packets are refused. Mario Tennis Fever's player sends one packet per signal and ignores the result (nro0+0xd16130), so a signal in flight when the
                                     // event goes down must still find room: refused at 4, a packet about 6 s into the title movie was lost, and libvpx found every frame after it corrupt
@@ -62,6 +63,7 @@ typedef struct {
 #ifdef __ANDROID__
     zc_frame *held_zc[CV_HOLD];   // zero copy: the held picture is a frame (held[i] NULL)
     int zc, zc_off;               // the H.264 / AV1 decoder's pictures are frames; a CPU read of a pool asked for the CPU path (the next packet switches)
+    int zc_stall;                 // packets refused while zero copy had not put one picture into a buffer (cv_dec_submit)
 #endif
 } cv_dec;
 #ifdef __ANDROID__
@@ -489,6 +491,18 @@ static vpx_image_t *av1_to_i420(const mav1_picture *p) {   // the decoder's NV12
 static Result cv_dec_submit(uint64_t *out, void *t, const void *data, uint64_t size, int64_t ts, bool eos) {
     cv_dec *d = cv_of(t); if (!d) return CV_R(2004);
     pthread_mutex_lock(&d->mu);
+#ifdef __ANDROID__
+    // Zero copy stalled before its first picture: the decoder holds CV_HOLD frames, no released buffer has taken one, and the game keeps sending (Ocarina of Time's title movie
+    // on the trueup host: 12 pictures waiting, never a release, so the game never reads a picture and cv_zc_cpu_read never switches). The CPU path, as a CPU read asks for it:
+    // the packet is taken, the held frames are dropped and the codec opens again in the CPU mode below (the packets since the key frame are decoded again)
+    // The GPU driver refused a codec buffer (zc_import_failed): the pictures would stay black (Welcome Tour's 4K intro on Turnip). The CPU path in the same way
+    if (d->zc && !d->zc_off && zc_import_failed()) {
+        d->zc_off = 1; LOG("[codec] %s decoder %u: the GPU driver cannot take the codec's buffers: zero copy off, the CPU path from this packet (hardware decode stays)", k_cv_name[d->codec], d->id); }
+    else
+    if (d->nheld >= CV_HOLD && d->zc && !d->zc_off && !d->pictures && ++d->zc_stall >= CV_ZC_STALL) {
+        d->zc_off = 1; LOG("[codec] %s decoder %u: %d packets refused before zero copy put a picture into a buffer: zero copy off, the CPU path from this packet", k_cv_name[d->codec], d->id, d->zc_stall); }
+    else
+#endif
     if (d->nheld >= CV_HOLD) { static int n; if (n++ < 4) LOG("nn::codec %s: busy (result 3603), a packet refused with %d pictures waiting for a released buffer",k_cv_name[d->codec], d->nheld); if (d->event) hle_clear_system_event(d->event); pthread_mutex_unlock(&d->mu); return CV_BUSY; }
     int got = 0;
     if (CV_MC(d->codec) && d->avc) {   // VideoToolbox reorders: pictures leave in presentation order, all of them at the end of the stream

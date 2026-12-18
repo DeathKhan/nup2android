@@ -48,14 +48,18 @@
 #define DQ_REAL(f) static PFN_##f r_##f;
 DQ_CMDS(DQ_REAL) DQ_SYNC(DQ_REAL) DQ_MODE2(DQ_REAL)
 #define DQ_OP(f) OP_##f,
-enum { OP_WRAP, DQ_CMDS(DQ_OP) OP_UPDDS, OP_BEGINCB, OP_ENDCB, OP_SUBMIT, OP_N };
+enum { OP_WRAP, DQ_CMDS(DQ_OP) OP_UPDDS, OP_BEGINCB, OP_ENDCB, OP_SUBMIT, OP_DQCALL, OP_SHWRITE, OP_N };
+// a driver's own command (vk_dq_call): its function and n bytes of argument after this
+typedef struct { void (*fn)(VkCommandBuffer, const void *); uint32_t n, pad; } a_call;
+static int g_dq_swapped;
 
+#define DQ_DRAIN_SPIN_NS 20000
 // ---- the queue: one producer, one consumer; positions count bytes since the start (the ring index is position % RING), records 16-byte aligned ----
 enum { RING = 32 << 20 };
 typedef struct { uint32_t op, size; VkCommandBuffer cb; } rec_hdr;   // size: the whole record, header included
 static uint8_t *g_ring; static uint64_t g_w;   // the producer's write position
 static _Atomic uint64_t g_pub, g_rd;           // published end, the recorder's read position
-static _Atomic int g_sleeping, g_draining;
+static _Atomic int g_sleeping, g_draining;   // g_draining: the producers waiting in vk_dq_drain (a count: the replay and the present thread can drain at once)
 static pthread_spinlock_t g_pl;   // the producers' lock, from rec_begin to rec_end
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER, g_dcv = PTHREAD_COND_INITIALIZER;
 static int g_on, g_mode;   // g_mode: DM_VK_MT_REPLAY, 1 or 2
@@ -67,40 +71,79 @@ static clockid_t g_rec_clk, g_rep_clk; static _Atomic int g_rec_clk_ok, g_rep_cl
 static uint64_t ns_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 
 static void wake(void) { if (atomic_load(&g_sleeping)) { pthread_mutex_lock(&g_mu); pthread_cond_signal(&g_cv); pthread_mutex_unlock(&g_mu); } }
-void vk_dq_drain(void) {
-    if (!g_on) return;
-    pthread_spin_lock(&g_pl); uint64_t w = g_w; pthread_spin_unlock(&g_pl);   // the records queued so far (another producer may add more meanwhile)
+int vk_dq_active(void) { return g_dq_swapped; }
+// Repeated full barriers (DM_VK_BAR_DEDUP=0, live: all made, as before). A global memory barrier whose record directly follows the same barrier in the same command
+// buffer, with no other record and no drain between (after a drain a producer may have recorded into the command buffer directly, or begun it again), orders nothing
+// the first did not: everything before it is before the first, and everything after it is after the first. The recorder leaves it out. Breath of the Wild ends a pass
+// at each of its barriers with one (gfx_vk_exec.c OP_BARRIER) and the next pass begins with another, about 150 pairs a frame (DM_VK_X_BARCENSUS, Odin 3)
+static _Atomic uint64_t g_drain_ep; uint64_t g_bar_dedup_n; int g_bar_dedup = 1;
+static void vk_dq_drain_(void);
+void vk_dq_drain(void) { if (!g_on) return; vk_dq_drain_(); atomic_fetch_add_explicit(&g_drain_ep, 1, memory_order_release); }
+static void vk_dq_drain_(void) {
+    pthread_spin_lock(&g_pl); uint64_t w = g_w; atomic_store(&g_pub, w); pthread_spin_unlock(&g_pl);   // the records queued so far, published (another producer may add more meanwhile)
     if (atomic_load_explicit(&g_rd, memory_order_acquire) >= w) return;
     g_dq_drains++; wake(); uint64_t t0 = ns_now();
-    for (int i = 0; i < 2000 && atomic_load_explicit(&g_rd, memory_order_acquire) < w; i++) sched_yield();   // the recorder is usually a few calls behind
+    // The recorder is usually a few calls behind: poll for DQ_DRAIN_SPIN_NS, then sleep until it has made them (it signals g_dcv after each run of records while a
+    // drain waits). This used to be 2,000 sched_yields, which return at once on a core with nothing else to run: Tears of the Kingdom's replay thread spun 0.8-2.2 ms
+    // a frame in its 8-10 drains (about 130 us each) on a prime core
+    for (unsigned i = 1; atomic_load_explicit(&g_rd, memory_order_acquire) < w; i++) {
+#if defined(__aarch64__)
+        __asm__ __volatile__("yield");
+#else
+        sched_yield();
+#endif
+        if (!(i & 31) && ns_now() - t0 > DQ_DRAIN_SPIN_NS) break; }
     if (atomic_load_explicit(&g_rd, memory_order_acquire) >= w) { atomic_fetch_add(&g_dq_wait_ns, ns_now() - t0); return; }
-    pthread_mutex_lock(&g_mu); atomic_store(&g_draining, 1);
+    // A count, not a flag: with two producers draining at once (the replay thread and the present thread), the first to finish used to clear the flag, the recorder then
+    // skipped its broadcast and the other slept out its whole 1 s timed wait (game time 0.79 of real time). Hidden while the drains spun 2,000 sched_yields first
+    pthread_mutex_lock(&g_mu); atomic_fetch_add(&g_draining, 1);
+    // The timed wait looks again every 5 ms: a missed wake costs 5 ms, not a second, and is reported
+    int slow = 0;
     while (atomic_load_explicit(&g_rd, memory_order_acquire) < w) { pthread_cond_signal(&g_cv);
-        struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 1;
-        if (pthread_cond_timedwait(&g_dcv, &g_mu, &dl)) { uint64_t rd = atomic_load(&g_rd); const rec_hdr *h = (const rec_hdr *)(g_ring + rd % RING); static int n;
+        struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 5000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
+        if (!pthread_cond_timedwait(&g_dcv, &g_mu, &dl)) continue;
+        uint64_t rd = atomic_load(&g_rd);
+        if (rd >= w) { static int m; if (m++ < 10) VKLOG("[RED] two-stage replay: a drain missed the recorder's wake (it had made every call; found 5 ms later)"); break; }
+        if (!slow && ns_now() - t0 > 1000000000ull) { slow = 1; const rec_hdr *h = (const rec_hdr *)(g_ring + rd % RING); static int n;
             if (n++ < 20) VKLOG("[RED] two-stage replay: a drain waits over 1 s: written %llu, published %llu, read %llu; the record there: op %u size %u",
                 (unsigned long long)w, (unsigned long long)atomic_load(&g_pub), (unsigned long long)rd, h->op, h->size); } }
-    atomic_store(&g_draining, 0); pthread_mutex_unlock(&g_mu);
+    atomic_fetch_sub(&g_draining, 1); pthread_mutex_unlock(&g_mu);
     atomic_fetch_add(&g_dq_wait_ns, ns_now() - t0);
 }
+// The per-draw records (binds, dynamic state, draws, descriptor set writes, a driver's own command) are published to the recorder a batch at a time (DM_VK_DQ_BATCH bytes,
+// 16384 by default; 0: each record as before): published one by one, every record cost the producer a full-barrier store and a look at the recorder's sleep flag, the
+// recorder ran dry after each (it does a third of the producer's work), yielded 200 times and slept, and the next record woke it through the kernel. Donkey Kong Bananza,
+// 45,600 records a frame: the replay thread stayed at 14.1 ms and the recorder burned 15.3 ms. Every other record (a command buffer's begin and end, a submission, a
+// pass's begin and end, copies, clears, barriers) publishes at once with what is before it, and so do a drain and a full ring: nothing waits on an unpublished record
+static uint32_t g_batch = 16384;
+static int dq_batched(uint32_t op);
 static void *rec_begin(uint32_t op, VkCommandBuffer cb, size_t n) {   // room for a record with n bytes after its header
     size_t need = (sizeof(rec_hdr) + n + 15) & ~(size_t)15;   // 16-byte records: the ring's end always has room for a whole header
     if (need > RING / 4) return NULL;   // (no call copies that much: such a call is made directly)
     pthread_spin_lock(&g_pl);   // released by rec_end
     size_t off = (size_t)(g_w % RING);
     if (off + need > RING) {   // the rest of the ring is skipped
-        while (g_w + (RING - off) - atomic_load_explicit(&g_rd, memory_order_acquire) > RING) { wake(); sched_yield(); }
+        while (g_w + (RING - off) - atomic_load_explicit(&g_rd, memory_order_acquire) > RING) { atomic_store(&g_pub, g_w); wake(); sched_yield(); }
         rec_hdr *h = (rec_hdr *)(g_ring + off); h->op = OP_WRAP; h->size = (uint32_t)(RING - off); g_w += RING - off; atomic_store_explicit(&g_pub, g_w, memory_order_release); off = 0;
     }
-    while (g_w + need - atomic_load_explicit(&g_rd, memory_order_acquire) > RING) { wake(); sched_yield(); }
+    while (g_w + need - atomic_load_explicit(&g_rd, memory_order_acquire) > RING) { atomic_store(&g_pub, g_w); wake(); sched_yield(); }
     rec_hdr *h = (rec_hdr *)(g_ring + off); h->op = op; h->size = (uint32_t)need; h->cb = cb;
     return h + 1;
 }
+// DM_VK_DQ_WAKE (start-up, bytes, default 65536; 0 = every publish wakes, as before): a published record wakes a sleeping recorder only when it is a submission
+// or at least that many bytes were published since the last wake; between those the recorder, when awake, takes the records as before (it reads g_pub), and a
+// drain wakes it itself. The recorder outruns the replay, so it slept after nearly every publish and the wakes' futex calls were 6.4% of the replay thread
+// (Ocarina of Time's village, Odin 3, 2026-11-30). The calls and their order are the same; only when the recorder makes them moves (at most that many bytes later)
+static uint64_t g_woke; static int64_t g_wake_bytes = -1; uint64_t g_dq_wakes, g_dq_wakes_skipped;
 static void rec_end(void *payload) {
     rec_hdr *h = (rec_hdr *)payload - 1; g_w += h->size; g_dq_recs++;
+    if (g_batch && dq_batched(h->op) && g_w - atomic_load_explicit(&g_pub, memory_order_relaxed) < g_batch) { pthread_spin_unlock(&g_pl); return; }   // (g_pub is only written under g_pl)
     atomic_store(&g_pub, g_w);   // (seq_cst, against the recorder's sleep flag: either it sees this record or this sees it asleep)
+    if (g_wake_bytes < 0) { const char *e = getenv("DM_VK_DQ_WAKE"); g_wake_bytes = e ? atoll(e) : 65536; if (g_wake_bytes < 0) g_wake_bytes = 0; }
+    int now = !g_wake_bytes || h->op == OP_SUBMIT || g_w - g_woke >= (uint64_t)g_wake_bytes;
+    if (now) g_woke = g_w; else g_dq_wakes_skipped++;
     pthread_spin_unlock(&g_pl);
-    wake();
+    if (now) { g_dq_wakes++; wake(); }
 }
 // copying helpers: a record is a fixed struct followed by its arrays
 #define ARR(T, p, n) ((n) && (p) ? (size_t)(n) * sizeof(T) : 0)
@@ -235,85 +278,131 @@ typedef struct { uint32_t first, n; int has_sizes, has_bufs, has_offs; } a_xfb;
 typedef struct { uint32_t inst, first_inst; VkBuffer b; VkDeviceSize off; uint32_t ctr_off, stride; } a_bytecount;
 typedef struct { VkBuffer b; VkDeviceSize off; VkBuffer cb; VkDeviceSize coff; uint32_t max, stride; } a_indcount;
 
-static void run(const rec_hdr *h) {
+static int lb_last;   // the recorder's last record was a global barrier (run)
+static void run_(const rec_hdr *h, int lb_prev, int *lb_now_p);
+static void run(const rec_hdr *h) { int now = 0; run_(h, lb_last, &now); lb_last = now; }
+static void run_(const rec_hdr *h, int lb_prev, int *lb_now_p) {
     const uint8_t *p = (const uint8_t *)(h + 1); VkCommandBuffer cb = h->cb;
+#define lb_now (*lb_now_p)
+    static int g_dirty_bar = -1;
+    static VkCommandBuffer dcb; static uint32_t dom = 15;
+    if (g_dirty_bar < 0) { const char *e = getenv("DM_VK_DIRTY_BAR"); g_dirty_bar = e ? atoi(e) : 0; }
+    if (cb != dcb) { dcb = cb; dom = 15; }
     switch (h->op) {
     case OP_vkCmdPipelineBarrier: { const a_barrier *a = (const void *)p; const uint8_t *q = p + sizeof *a;
         const VkMemoryBarrier *m = (const void *)q; q += a->nm * sizeof *m; const VkBufferMemoryBarrier *b = (const void *)q; q += a->nb * sizeof *b; const VkImageMemoryBarrier *im = (const void *)q;
-        r_vkCmdPipelineBarrier(cb, a->src, a->dst, a->dep, a->nm, a->nm ? m : NULL, a->nb, a->nb ? b : NULL, a->ni, a->ni ? im : NULL); break; }
-    case OP_vkCmdCopyBuffer: { const a_copybuf *a = (const void *)p; r_vkCmdCopyBuffer(cb, a->s, a->d, a->n, (const VkBufferCopy *)(p + sizeof *a)); break; }
-    case OP_vkCmdCopyBufferToImage: { const a_b2i *a = (const void *)p; r_vkCmdCopyBufferToImage(cb, a->b, a->i, a->l, a->n, (const VkBufferImageCopy *)(p + sizeof *a)); break; }
-    case OP_vkCmdCopyImageToBuffer: { const a_i2b *a = (const void *)p; r_vkCmdCopyImageToBuffer(cb, a->i, a->l, a->b, a->n, (const VkBufferImageCopy *)(p + sizeof *a)); break; }
-    case OP_vkCmdCopyImage: { const a_img2 *a = (const void *)p; r_vkCmdCopyImage(cb, a->si, a->sl, a->di, a->dl, a->n, (const VkImageCopy *)(p + sizeof *a)); break; }
-    case OP_vkCmdBlitImage: { const a_img2 *a = (const void *)p; r_vkCmdBlitImage(cb, a->si, a->sl, a->di, a->dl, a->n, (const VkImageBlit *)(p + sizeof *a), a->f); break; }
-    case OP_vkCmdResolveImage: { const a_img2 *a = (const void *)p; r_vkCmdResolveImage(cb, a->si, a->sl, a->di, a->dl, a->n, (const VkImageResolve *)(p + sizeof *a)); break; }
-    case OP_vkCmdFillBuffer: { const a_fill *a = (const void *)p; r_vkCmdFillBuffer(cb, a->b, a->off, a->size, a->data); break; }
-    case OP_vkCmdUpdateBuffer: { const a_upd *a = (const void *)p; r_vkCmdUpdateBuffer(cb, a->b, a->off, a->size, p + sizeof *a); break; }
-    case OP_vkCmdClearColorImage: { const a_clrimg *a = (const void *)p; r_vkCmdClearColorImage(cb, a->i, a->l, &a->c, a->n, (const VkImageSubresourceRange *)(p + sizeof *a)); break; }
-    case OP_vkCmdClearDepthStencilImage: { const a_clrimg *a = (const void *)p; r_vkCmdClearDepthStencilImage(cb, a->i, a->l, &a->ds, a->n, (const VkImageSubresourceRange *)(p + sizeof *a)); break; }
+        VkPipelineStageFlags use_src = a->src, use_dst = a->dst; VkMemoryBarrier nm = a->nm ? *m : (VkMemoryBarrier){0};
+        if (!a->nb && !a->ni && a->nm <= 1) {   // a global one: left out when it repeats the record just before it (the comment at vk_dq_drain)
+            static VkCommandBuffer lcb; static a_barrier la; static VkAccessFlags lsrc, ldst; static uint64_t lep;
+            uint64_t ep = atomic_load_explicit(&g_drain_ep, memory_order_acquire); VkAccessFlags ms = a->nm ? m->srcAccessMask : 0, md = a->nm ? m->dstAccessMask : 0;
+            if (lb_prev && g_bar_dedup && lcb == cb && lep == ep && la.dep == a->dep && la.nm >= a->nm) {
+                int src_ok = (la.src == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) || ((la.src & a->src) == a->src);
+                int dst_ok = (la.dst == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) || ((la.dst & a->dst) == a->dst);
+                int ms_ok  = (lsrc == (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)) || ((lsrc & ms) == ms);
+                int md_ok  = (ldst == (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)) || ((ldst & md) == md);
+                if (src_ok && dst_ok && ms_ok && md_ok) { g_bar_dedup_n++; lb_now = 1; break; }
+            }
+            if (g_dirty_bar && a->nm == 1 && a->src == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT && (ms == VK_ACCESS_MEMORY_WRITE_BIT || ms == (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT))) {
+                if (dom == 0) { g_bar_dedup_n++; lcb = cb; la = *a; lsrc = ms; ldst = md; lep = ep; lb_now = 1; break; }
+                if (dom != 15) {
+                    VkPipelineStageFlags ns = 0; VkAccessFlags na = 0;
+                    if (dom & 1) { ns |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT; na |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT; }
+                    if (dom & 2) { ns |= VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT; na |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT; }
+                    if (dom & 4) { ns |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT; na |= VK_ACCESS_SHADER_WRITE_BIT; }
+                    if (dom & 8) { ns |= VK_PIPELINE_STAGE_TRANSFER_BIT; na |= VK_ACCESS_TRANSFER_WRITE_BIT; }
+                    use_src = ns; nm.srcAccessMask = na;
+                    if (g_dirty_bar >= 3 && !(dom & (4 | 8)) && use_dst == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) {
+                        use_dst = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+                    }
+                }
+                dom = 0;
+            }
+            lcb = cb; la = *a; lsrc = ms; ldst = md; lep = ep; lb_now = 1; }
+        r_vkCmdPipelineBarrier(cb, use_src, use_dst, a->dep, a->nm, a->nm ? &nm : NULL, a->nb, a->nb ? b : NULL, a->ni, a->ni ? im : NULL); break; }
+    case OP_vkCmdCopyBuffer: { const a_copybuf *a = (const void *)p; r_vkCmdCopyBuffer(cb, a->s, a->d, a->n, (const VkBufferCopy *)(p + sizeof *a)); dom |= 8; break; }
+    case OP_vkCmdCopyBufferToImage: { const a_b2i *a = (const void *)p; r_vkCmdCopyBufferToImage(cb, a->b, a->i, a->l, a->n, (const VkBufferImageCopy *)(p + sizeof *a)); dom |= 8; break; }
+    case OP_vkCmdCopyImageToBuffer: { const a_i2b *a = (const void *)p; r_vkCmdCopyImageToBuffer(cb, a->i, a->l, a->b, a->n, (const VkBufferImageCopy *)(p + sizeof *a)); dom |= 8; break; }
+    case OP_vkCmdCopyImage: { const a_img2 *a = (const void *)p; r_vkCmdCopyImage(cb, a->si, a->sl, a->di, a->dl, a->n, (const VkImageCopy *)(p + sizeof *a)); dom |= 8; break; }
+    case OP_vkCmdBlitImage: { const a_img2 *a = (const void *)p; r_vkCmdBlitImage(cb, a->si, a->sl, a->di, a->dl, a->n, (const VkImageBlit *)(p + sizeof *a), a->f); dom |= 8; break; }
+    case OP_vkCmdResolveImage: { const a_img2 *a = (const void *)p; r_vkCmdResolveImage(cb, a->si, a->sl, a->di, a->dl, a->n, (const VkImageResolve *)(p + sizeof *a)); dom |= 8; break; }
+    case OP_vkCmdFillBuffer: { const a_fill *a = (const void *)p; r_vkCmdFillBuffer(cb, a->b, a->off, a->size, a->data); dom |= 8; break; }
+    case OP_vkCmdUpdateBuffer: { const a_upd *a = (const void *)p; r_vkCmdUpdateBuffer(cb, a->b, a->off, a->size, p + sizeof *a); dom |= 8; break; }
+    case OP_vkCmdClearColorImage: { const a_clrimg *a = (const void *)p; r_vkCmdClearColorImage(cb, a->i, a->l, &a->c, a->n, (const VkImageSubresourceRange *)(p + sizeof *a)); dom |= 8; break; }
+    case OP_vkCmdClearDepthStencilImage: { const a_clrimg *a = (const void *)p; r_vkCmdClearDepthStencilImage(cb, a->i, a->l, &a->ds, a->n, (const VkImageSubresourceRange *)(p + sizeof *a)); dom |= 8; break; }
     case OP_vkCmdClearAttachments: { const a_clratt *a = (const void *)p; const VkClearAttachment *at = (const void *)(p + sizeof *a);
-        r_vkCmdClearAttachments(cb, a->na, at, a->nr, (const VkClearRect *)(at + a->na)); break; }
+        r_vkCmdClearAttachments(cb, a->na, at, a->nr, (const VkClearRect *)(at + a->na)); dom |= 3; break; }
     case OP_vkCmdBeginRenderPass: { a_rpbegin a; memcpy(&a, p, sizeof a); const uint8_t *q = p + sizeof a;
         a.bi.pClearValues = a.bi.clearValueCount ? (const VkClearValue *)q : NULL; q += a.bi.clearValueCount * sizeof(VkClearValue);
         if (a.has_ab) { a.ab.pAttachments = (const VkImageView *)q; a.bi.pNext = &a.ab; } else a.bi.pNext = NULL;
-        r_vkCmdBeginRenderPass(cb, &a.bi, a.c); break; }
+        r_vkCmdBeginRenderPass(cb, &a.bi, a.c); dom = 15; break; }
     case OP_vkCmdEndRenderPass: r_vkCmdEndRenderPass(cb); break;
     case OP_vkCmdBeginRendering: { a_rbegin a; memcpy(&a, p, sizeof a);
         a.ri.pColorAttachments = a.ri.colorAttachmentCount ? (const VkRenderingAttachmentInfo *)(p + sizeof a) : NULL;
-        a.ri.pDepthAttachment = a.has_d ? &a.d : NULL; a.ri.pStencilAttachment = a.has_s ? &a.s : NULL; r_vkCmdBeginRendering(cb, &a.ri); break; }
+        a.ri.pDepthAttachment = a.has_d ? &a.d : NULL; a.ri.pStencilAttachment = a.has_s ? &a.s : NULL; r_vkCmdBeginRendering(cb, &a.ri); for (uint32_t i = 0; i < a.ri.colorAttachmentCount; i++) if (a.ri.pColorAttachments[i].imageView) { dom |= 1; break; } if (a.has_d || a.has_s) dom |= 2; if (g_dirty_bar < 2) dom |= 4; break; }
     case OP_vkCmdEndRendering: r_vkCmdEndRendering(cb); break;
-    case OP_vkCmdBindPipeline: { const a_bindpipe *a = (const void *)p; r_vkCmdBindPipeline(cb, a->bp, a->p); break; }
+    case OP_vkCmdBindPipeline: { const a_bindpipe *a = (const void *)p; r_vkCmdBindPipeline(cb, a->bp, a->p); lb_now = lb_prev; break; }
     case OP_vkCmdBindDescriptorSets: { const a_sets *a = (const void *)p; const VkDescriptorSet *s = (const void *)(p + sizeof *a);
-        r_vkCmdBindDescriptorSets(cb, a->bp, a->l, a->first, a->n, s, a->ndyn, a->ndyn ? (const uint32_t *)(s + a->n) : NULL); break; }
+        r_vkCmdBindDescriptorSets(cb, a->bp, a->l, a->first, a->n, s, a->ndyn, a->ndyn ? (const uint32_t *)(s + a->n) : NULL); lb_now = lb_prev; break; }
     case OP_vkCmdBindVertexBuffers: { const a_range *a = (const void *)p; const VkBuffer *b = (const void *)(p + sizeof *a);
-        r_vkCmdBindVertexBuffers(cb, a->first, a->n, b, (const VkDeviceSize *)(b + a->n)); break; }
-    case OP_vkCmdBindIndexBuffer: { const a_index *a = (const void *)p; r_vkCmdBindIndexBuffer(cb, a->b, a->off, a->t); break; }
-    case OP_vkCmdSetViewport: { const a_range *a = (const void *)p; r_vkCmdSetViewport(cb, a->first, a->n, (const VkViewport *)(p + sizeof *a)); break; }
-    case OP_vkCmdSetScissor: { const a_range *a = (const void *)p; r_vkCmdSetScissor(cb, a->first, a->n, (const VkRect2D *)(p + sizeof *a)); break; }
-    case OP_vkCmdSetBlendConstants: { const a_blend *a = (const void *)p; r_vkCmdSetBlendConstants(cb, a->c); break; }
-    case OP_vkCmdSetStencilReference: { const a_stencil *a = (const void *)p; r_vkCmdSetStencilReference(cb, a->f, a->v); break; }
-    case OP_vkCmdSetStencilCompareMask: { const a_stencil *a = (const void *)p; r_vkCmdSetStencilCompareMask(cb, a->f, a->v); break; }
-    case OP_vkCmdSetStencilWriteMask: { const a_stencil *a = (const void *)p; r_vkCmdSetStencilWriteMask(cb, a->f, a->v); break; }
-    case OP_vkCmdSetDepthBias: { const a_bias *a = (const void *)p; r_vkCmdSetDepthBias(cb, a->c, a->clamp, a->slope); break; }
-    case OP_vkCmdSetLineWidth: { float w; memcpy(&w, p, sizeof w); r_vkCmdSetLineWidth(cb, w); break; }
-#define DQ_RUN_U32(f, T) case OP_##f: { uint32_t v; memcpy(&v, p, 4); r_##f(cb, (T)v); break; }
+        r_vkCmdBindVertexBuffers(cb, a->first, a->n, b, (const VkDeviceSize *)(b + a->n)); lb_now = lb_prev; break; }
+    case OP_vkCmdBindIndexBuffer: { const a_index *a = (const void *)p; r_vkCmdBindIndexBuffer(cb, a->b, a->off, a->t); lb_now = lb_prev; break; }
+    case OP_vkCmdSetViewport: { const a_range *a = (const void *)p; r_vkCmdSetViewport(cb, a->first, a->n, (const VkViewport *)(p + sizeof *a)); lb_now = lb_prev; break; }
+    case OP_vkCmdSetScissor: { const a_range *a = (const void *)p; r_vkCmdSetScissor(cb, a->first, a->n, (const VkRect2D *)(p + sizeof *a)); lb_now = lb_prev; break; }
+    case OP_vkCmdSetBlendConstants: { const a_blend *a = (const void *)p; r_vkCmdSetBlendConstants(cb, a->c); lb_now = lb_prev; break; }
+    case OP_vkCmdSetStencilReference: { const a_stencil *a = (const void *)p; r_vkCmdSetStencilReference(cb, a->f, a->v); lb_now = lb_prev; break; }
+    case OP_vkCmdSetStencilCompareMask: { const a_stencil *a = (const void *)p; r_vkCmdSetStencilCompareMask(cb, a->f, a->v); lb_now = lb_prev; break; }
+    case OP_vkCmdSetStencilWriteMask: { const a_stencil *a = (const void *)p; r_vkCmdSetStencilWriteMask(cb, a->f, a->v); lb_now = lb_prev; break; }
+    case OP_vkCmdSetDepthBias: { const a_bias *a = (const void *)p; r_vkCmdSetDepthBias(cb, a->c, a->clamp, a->slope); lb_now = lb_prev; break; }
+    case OP_vkCmdSetLineWidth: { float w; memcpy(&w, p, sizeof w); r_vkCmdSetLineWidth(cb, w); lb_now = lb_prev; break; }
+#define DQ_RUN_U32(f, T) case OP_##f: { uint32_t v; memcpy(&v, p, 4); r_##f(cb, (T)v); lb_now = lb_prev; break; }
     DQ_U32(DQ_RUN_U32)
-    case OP_vkCmdSetStencilOp: { const a_sop *a = (const void *)p; r_vkCmdSetStencilOp(cb, a->f, a->fail, a->pass, a->dfail, a->op); break; }
+    case OP_vkCmdSetStencilOp: { const a_sop *a = (const void *)p; r_vkCmdSetStencilOp(cb, a->f, a->fail, a->pass, a->dfail, a->op); lb_now = lb_prev; break; }
     case OP_vkCmdSetVertexInputEXT: { const a_vi *a = (const void *)p; const VkVertexInputBindingDescription2EXT *b = (const void *)(p + sizeof *a);
-        r_vkCmdSetVertexInputEXT(cb, a->nb, a->nb ? b : NULL, a->na, a->na ? (const VkVertexInputAttributeDescription2EXT *)(b + a->nb) : NULL); break; }
+        r_vkCmdSetVertexInputEXT(cb, a->nb, a->nb ? b : NULL, a->na, a->na ? (const VkVertexInputAttributeDescription2EXT *)(b + a->nb) : NULL); lb_now = lb_prev; break; }
     case OP_vkCmdDraw: { const a_draw *a = (const void *)p; r_vkCmdDraw(cb, a->a, a->b, a->c, a->d); break; }
     case OP_vkCmdDrawIndexed: { const a_draw *a = (const void *)p; r_vkCmdDrawIndexed(cb, a->a, a->b, a->c, a->e, a->f); break; }
-    case OP_vkCmdPushConstants: { const a_push *a = (const void *)p; r_vkCmdPushConstants(cb, a->l, a->st, a->off, a->size, p + sizeof *a); break; }
+    case OP_vkCmdPushConstants: { const a_push *a = (const void *)p; r_vkCmdPushConstants(cb, a->l, a->st, a->off, a->size, p + sizeof *a); lb_now = lb_prev; break; }
     case OP_vkCmdDrawIndirect: { const a_indirect *a = (const void *)p; r_vkCmdDrawIndirect(cb, a->b, a->off, a->n, a->stride); break; }
     case OP_vkCmdDrawIndexedIndirect: { const a_indirect *a = (const void *)p; r_vkCmdDrawIndexedIndirect(cb, a->b, a->off, a->n, a->stride); break; }
-    case OP_vkCmdDispatch: { const a_draw *a = (const void *)p; r_vkCmdDispatch(cb, a->a, a->b, a->c); break; }
-    case OP_vkCmdDispatchIndirect: { const a_indirect *a = (const void *)p; r_vkCmdDispatchIndirect(cb, a->b, a->off); break; }
-    case OP_vkCmdResetQueryPool: { const a_qreset *a = (const void *)p; r_vkCmdResetQueryPool(cb, a->p, a->first, a->n); break; }
+    case OP_vkCmdDispatch: { const a_draw *a = (const void *)p; r_vkCmdDispatch(cb, a->a, a->b, a->c); dom |= 4; break; }
+    case OP_vkCmdDispatchIndirect: { const a_indirect *a = (const void *)p; r_vkCmdDispatchIndirect(cb, a->b, a->off); dom |= 4; break; }
+    case OP_vkCmdResetQueryPool: { const a_qreset *a = (const void *)p; r_vkCmdResetQueryPool(cb, a->p, a->first, a->n); lb_now = lb_prev; break; }
     case OP_vkCmdBeginQuery: { const a_query *a = (const void *)p; r_vkCmdBeginQuery(cb, a->p, a->q, a->flags); break; }
     case OP_vkCmdEndQuery: { const a_query *a = (const void *)p; r_vkCmdEndQuery(cb, a->p, a->q); break; }
-    case OP_vkCmdWriteTimestamp: { const a_ts *a = (const void *)p; r_vkCmdWriteTimestamp(cb, a->st, a->p, a->q); break; }
+    case OP_vkCmdWriteTimestamp: { const a_ts *a = (const void *)p; r_vkCmdWriteTimestamp(cb, a->st, a->p, a->q); lb_now = lb_prev; break; }
     case OP_vkCmdBindTransformFeedbackBuffersEXT: { const a_xfb *a = (const void *)p; const VkBuffer *b = (const void *)(p + sizeof *a); const VkDeviceSize *o = (const void *)(b + a->n);
         r_vkCmdBindTransformFeedbackBuffersEXT(cb, a->first, a->n, b, o, a->has_sizes ? o + a->n : NULL); break; }
     case OP_vkCmdBeginTransformFeedbackEXT: case OP_vkCmdEndTransformFeedbackEXT: { const a_xfb *a = (const void *)p; const VkBuffer *b = (const void *)(p + sizeof *a);
         const VkDeviceSize *o = (const void *)(b + (a->has_bufs ? a->n : 0));
         (h->op == OP_vkCmdBeginTransformFeedbackEXT ? r_vkCmdBeginTransformFeedbackEXT : r_vkCmdEndTransformFeedbackEXT)(cb, a->first, a->n, a->has_bufs ? b : NULL, a->has_offs ? o : NULL); break; }
+    case OP_DQCALL: { const a_call *a = (const void *)p; a->fn(cb, p + sizeof *a); dom = 15; break; }
+    case OP_SHWRITE: dom |= 4; lb_now = lb_prev; break;
     case OP_vkCmdDrawIndirectCount: { const a_indcount *a = (const void *)p; r_vkCmdDrawIndirectCount(cb, a->b, a->off, a->cb, a->coff, a->max, a->stride); break; }
     case OP_vkCmdDrawIndexedIndirectCount: { const a_indcount *a = (const void *)p; r_vkCmdDrawIndexedIndirectCount(cb, a->b, a->off, a->cb, a->coff, a->max, a->stride); break; }
     case OP_vkCmdDrawIndirectByteCountEXT: { const a_bytecount *a = (const void *)p; r_vkCmdDrawIndirectByteCountEXT(cb, a->inst, a->first_inst, a->b, a->off, a->ctr_off, a->stride); break; }
-    case OP_UPDDS: { const a_updds *a = (const void *)p; VkWriteDescriptorSet w[DS_MAX]; ds_unpack(p + sizeof *a, a->n, w); r_vkUpdateDescriptorSets(a->dev, a->n, w, 0, NULL); break; }
-    case OP_BEGINCB: begin_rec(cb, (const a_begincb *)(const void *)p); break;
+    case OP_UPDDS: { const a_updds *a = (const void *)p; VkWriteDescriptorSet w[DS_MAX]; ds_unpack(p + sizeof *a, a->n, w); r_vkUpdateDescriptorSets(a->dev, a->n, w, 0, NULL); lb_now = lb_prev; break; }
+    case OP_BEGINCB: begin_rec(cb, (const a_begincb *)(const void *)p); dom = 15; break;
     case OP_ENDCB: { VkResult r = r_vkEndCommandBuffer(cb); if (r < 0) cb_refused(cb, r, "vkEndCommandBuffer"); break; }
-    case OP_SUBMIT: submit_rec(p); break;
+    case OP_SUBMIT: submit_rec(p); dom = 15; break;
     default: break;
     }
 }
+#undef lb_now
 static void *recorder_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk record"); uint64_t r = 0;
+    { void dm_perf_recorder_thread(void) __attribute__((weak)); if (dm_perf_recorder_thread) dm_perf_recorder_thread(); }   // with the replay thread on the fast cores (DM_PIN_REPLAY)
     if (!pthread_getcpuclockid(pthread_self(), &g_rec_clk)) atomic_store(&g_rec_clk_ok, 1);   // (vk_dq_report)
     for (;;) {
         uint64_t pub = atomic_load(&g_pub);
         if (r == pub) {
-            for (int i = 0; i < 200 && (pub = atomic_load(&g_pub)) == r; i++) sched_yield();   // the producer usually queues the next call within microseconds
+#if defined(__aarch64__)
+            for (int i = 0; i < 2000 && (pub = atomic_load(&g_pub)) == r; i++) __asm__ __volatile__("yield");   // a few microseconds without the kernel: the next batch, or a submission's end
+#else
+            for (int i = 0; i < 200 && (pub = atomic_load(&g_pub)) == r; i++) sched_yield();
+#endif
             if (pub == r) {
                 pthread_mutex_lock(&g_mu);
                 if (atomic_load(&g_draining)) pthread_cond_broadcast(&g_dcv);
@@ -328,9 +417,21 @@ static void *recorder_main(void *arg) {
     return NULL;
 }
 
+static int dq_batched(uint32_t op) {
+    switch (op) {
+    case OP_vkCmdBindPipeline: case OP_vkCmdBindDescriptorSets: case OP_vkCmdBindVertexBuffers: case OP_vkCmdBindIndexBuffer: case OP_vkCmdSetViewport: case OP_vkCmdSetScissor:
+    case OP_vkCmdSetBlendConstants: case OP_vkCmdSetStencilReference: case OP_vkCmdSetStencilCompareMask: case OP_vkCmdSetStencilWriteMask: case OP_vkCmdSetDepthBias:
+    case OP_vkCmdSetLineWidth: case OP_vkCmdDraw: case OP_vkCmdPushConstants: case OP_vkCmdDrawIndexed: case OP_UPDDS: case OP_DQCALL: return 1;
+    default: return op >= OP_vkCmdSetCullMode && op <= OP_vkCmdSetVertexInputEXT;   // the dynamic state of pipelines linked from parts
+    }
+}
 // ---- the wrappers (the producer) ----
 #define DIRECT(f, ...) do { vk_dq_drain(); g_dq_direct++; r_##f(__VA_ARGS__); } while (0)
 #define BEGIN(op, T, extra) uint8_t *base_ = rec_begin(op, cb, sizeof(T) + (extra)); if (!base_) goto direct; T *a = (T *)base_; uint8_t *at_ = base_ + sizeof(T)
+// A driver's own command (nx2android's Turnip: tu_x_fwmesh_draw) queued in order with the rest: fn(cb, a copy of the n bytes at arg). Made directly without the recorder
+void vk_dq_call(VkCommandBuffer cb, void (*fn)(VkCommandBuffer, const void *), const void *arg, uint32_t n) {
+    if (!g_dq_swapped) { fn(cb, arg); return; }
+    { BEGIN(OP_DQCALL, a_call, n); a->fn = fn; a->n = n; put(&at_, arg, n); rec_end(base_); return; } direct: vk_dq_drain(); g_dq_direct++; fn(cb, arg); }
 static VKAPI_ATTR void VKAPI_CALL w_vkCmdPipelineBarrier(VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst, VkDependencyFlags dep, uint32_t nm, const VkMemoryBarrier *m,
                                                          uint32_t nb, const VkBufferMemoryBarrier *b, uint32_t ni, const VkImageMemoryBarrier *im) {
     for (uint32_t i = 0; i < nm; i++) if (m[i].pNext) goto direct;
@@ -507,6 +608,17 @@ static VKAPI_ATTR void VKAPI_CALL w_vkUpdateDescriptorSets(VkDevice d, uint32_t 
     *a = (a_updds){d, nw, 0}; ds_pack((uint8_t *)(a + 1), nw, w); g_dq_desc++; rec_end(a);
 }
 
+// Writes and copies into sets no queued command names and no queued write touches (the pool tables' ring set the replay just picked: its last submission is done and every
+// write of it is made here; gfx_vk_exec.c tbl_ring): made at once on the calling thread. Through the queue, a call of more than DS_MAX writes (every ring patch: a write an
+// entry) waited for the recorder to make everything queued first (vk_dq_drain): 1.6 s of the replay thread in a 72 s Kokiri walk on the Odin 3, much of it in the
+// frames the recorder was already behind (2026-11-28). DM_VK_DQ_UNBOUND=0 (start-up): through the queue as before. Vulkan synchronizes descriptor writes per set
+static int g_unbound = -1; static uint64_t g_dq_unbound;
+void vk_dq_update_unbound(VkDevice d, uint32_t nw, const VkWriteDescriptorSet *w, uint32_t nc, const VkCopyDescriptorSet *c) {
+    if (g_unbound < 0) { const char *e = getenv("DM_VK_DQ_UNBOUND"); g_unbound = !(e && *e == '0'); }
+    if (!g_on || g_mode < 2 || !g_unbound || !r_vkUpdateDescriptorSets) { vkUpdateDescriptorSets(d, nw, w, nc, c); return; }
+    g_dq_unbound++; r_vkUpdateDescriptorSets(d, nw, w, nc, c);
+}
+
 // The replay thread's and the recorder's CPU time a frame, beside the replay's line (gfx_vk_present.c, every 600 presents), and what went through the queue
 static uint64_t clk_ns(clockid_t c) { struct timespec t; return clock_gettime(c, &t) ? 0 : (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 void vk_dq_replay_thread(void) {   // gfx_vk_exec.c mtl_exec: the thread replaying now
@@ -526,16 +638,19 @@ void vk_dq_report(unsigned frames) {
                "%.1f drains (the producers waited %.2f ms in them), %.1f calls made directly (%.1f descriptor set writes); %llu command buffers refused on the recorder (cumulative)",
                frames, g_mode, rep_ms, prec ? (rec - prec) / f / 1e6 : -1, (g_dq_recs - precs) / f, (g_dq_desc - pdesc) / f, (g_dq_subs - psubs) / f,
                (g_dq_drains - pdrains) / f, (wait - pwait) / f / 1e6, (g_dq_direct + g_dq_desc_direct - pdirect - pddir) / f, (g_dq_desc_direct - pddir) / f, (unsigned long long)g_dq_refused);
+    { static uint64_t pbd; if (g_on) VKLOG("two-stage replay: %.1f repeated full barriers a frame left out (DM_VK_BAR_DEDUP=%d)", (g_bar_dedup_n - pbd) / f, g_bar_dedup); pbd = g_bar_dedup_n; }
+    { static uint64_t pub; if (g_on && g_unbound > 0) VKLOG("two-stage replay: %.1f pool table writes a frame made at once, not after a drain (DM_VK_DQ_UNBOUND)", (g_dq_unbound - pub) / f); pub = g_dq_unbound; }
     prep = rep; pclk = rc; prec = rec; precs = g_dq_recs; pdesc = g_dq_desc; pddir = g_dq_desc_direct; psubs = g_dq_subs; pdrains = g_dq_drains; pwait = wait; pdirect = g_dq_direct;
 }
 
 void vk_dq_init(void) {   // vk_init, after the device's entry points are loaded
-    const char *e = getenv("DM_VK_MT_REPLAY"); int m = e ? atoi(e) : 0; if (m <= 0) return;
+    const char *e = getenv("DM_VK_MT_REPLAY"); int m = e ? atoi(e) : 0; if (m <= 0) return; { const char *b = getenv("DM_VK_DQ_BATCH"); if (b && *b) g_batch = (uint32_t)strtoul(b, NULL, 10); }
     pthread_spin_init(&g_pl, PTHREAD_PROCESS_PRIVATE);
     if (!(g_ring = malloc(RING))) { VKLOG("[RED] DM_VK_MT_REPLAY: no memory for the queue; recording on the replay thread"); return; }
     g_mode = m >= 2 ? 2 : 1;
 #define DQ_SWAP(f) r_##f = f; if (r_##f) f = w_##f;
     DQ_CMDS(DQ_SWAP) DQ_SYNC(DQ_SWAP)
+    g_dq_swapped = 1;
     if (g_mode >= 2) { DQ_MODE2(DQ_SWAP) }
     g_on = 1;
     pthread_t t; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
@@ -544,3 +659,5 @@ void vk_dq_init(void) {   // vk_init, after the device's entry points are loaded
     if (g_mode >= 2) VKLOG("two-stage replay: vkCmd* calls, command buffer begins and ends, submissions and descriptor set writes queued for the recorder thread (DM_VK_MT_REPLAY=2)");
     else VKLOG("two-stage replay: vkCmd* calls queued for the recorder thread (DM_VK_MT_REPLAY)");
 }
+
+void vk_dq_mark_shwrite(VkCommandBuffer cb) { if (!g_on) return; void *p = rec_begin(OP_SHWRITE, cb, 0); rec_end(p); }

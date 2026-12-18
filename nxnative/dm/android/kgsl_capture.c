@@ -39,7 +39,7 @@ typedef struct { uint32_t id; uint64_t gpuaddr, size, flags; void *cpu; int fd; 
 static kc_buf *g_b; static int g_nb, g_cb; static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static int (*real_ioctl)(int, int, ...); static void *(*real_mmap)(void *, size_t, int, int, int, off_t); static int (*real_munmap)(void *, size_t);
 static int g_out = -1, g_left; static double g_t0, g_start_s; static uint64_t g_hist[256], g_subs, g_written;
-static char g_path[1100];
+static char g_path[1100]; static int g_all;
 
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 static kc_buf *find_id(int fd, uint32_t id) { for (int i = 0; i < g_nb; i++) if (g_b[i].id == id && g_b[i].fd == fd) return &g_b[i]; return NULL; }
@@ -59,7 +59,7 @@ static void capture(int fd, const struct kc_gpu_command *c) {
     for (int i = 0; i < g_nb; i++) {
         kc_buf *b = &g_b[i]; if (b->fd != fd) continue;
         uint32_t ga[3] = {(uint32_t)b->gpuaddr, (uint32_t)b->size, (uint32_t)(b->gpuaddr >> 32)}; sect(3 /* RD_GPUADDR */, ga, 12);
-        int want = (b->flags & KC_GPUREADONLY) && b->size <= (16u << 20);
+        int want = ((b->flags & KC_GPUREADONLY) || g_all) && b->size <= (16u << 20);   // (DM_KGSL_CAPTURE_ALL=1: every mapped buffer, e.g. draw-state groups, for a small test)
         for (uint32_t k = 0; !want && k < c->numcmds; k++) { const struct kc_command_object *o = (const void *)((const char *)cl + (size_t)k * c->cmdsize);
             want = o->gpuaddr >= b->gpuaddr && o->gpuaddr < b->gpuaddr + b->size; }
         if (want && b->cpu) sect(12 /* RD_BUFFER_CONTENTS */, b->cpu, (uint32_t)b->size);
@@ -123,6 +123,7 @@ static int patch_lib(struct dl_phdr_info *info, size_t sz, void *data) {
 }
 void kgsl_capture_install(const char *root) {   // before vkCreateDevice: the driver's libraries are loaded by then (instance and physical devices made)
     const char *e = getenv("DM_KGSL_CAPTURE"); if (!e || !*e || real_ioctl) return;
+    { const char *a = getenv("DM_KGSL_CAPTURE_ALL"); g_all = a && *a == '1'; }
     g_start_s = atof(e); const char *c = strchr(e, ':'); g_left = c ? atoi(c + 1) : 30; g_t0 = now_s();
     real_ioctl = (int (*)(int, int, ...))dlsym(RTLD_DEFAULT, "ioctl"); real_mmap = (void *(*)(void *, size_t, int, int, int, off_t))dlsym(RTLD_DEFAULT, "mmap");
     real_munmap = (int (*)(void *, size_t))dlsym(RTLD_DEFAULT, "munmap");
@@ -134,4 +135,47 @@ void kgsl_capture_report(void) {   // the ioctl histogram (which submission path
     if (!real_ioctl) return; char b[600]; int o = snprintf(b, sizeof b, "ioctls by number (0x09 type):");
     for (int i = 0; i < 256 && o < (int)sizeof b - 24; i++) if (g_hist[i]) o += snprintf(b + o, sizeof b - (size_t)o, " %#x=%llu", i, (unsigned long long)g_hist[i]);
     KLOG("%s; %d buffers tracked, %llu GPU_COMMAND submissions", b, g_nb, (unsigned long long)g_subs);
+}
+void *kgsl_capture_cpu(uint64_t gpuaddr) {   // the CPU mapping of a tracked GPU address (NULL: not tracked or not mapped); for tests that look into the driver's buffers
+    void *r = NULL; pthread_mutex_lock(&g_mu);
+    for (int i = 0; i < g_nb && !r; i++) if (g_b[i].cpu && gpuaddr >= g_b[i].gpuaddr && gpuaddr < g_b[i].gpuaddr + g_b[i].size) r = (char *)g_b[i].cpu + (gpuaddr - g_b[i].gpuaddr);
+    pthread_mutex_unlock(&g_mu); return r;
+}
+void kgsl_capture_each(void (*fn)(uint64_t gpuaddr, void *cpu, uint64_t size)) {   // every tracked buffer with a CPU mapping (tests that rewrite command streams before a submission)
+    pthread_mutex_lock(&g_mu); for (int i = 0; i < g_nb; i++) if (g_b[i].cpu) fn(g_b[i].gpuaddr, g_b[i].cpu, g_b[i].size); pthread_mutex_unlock(&g_mu);
+}
+
+// A symbol of a library already loaded in another linker namespace (libadrenotools loads the driver beside its own copy of the Vulkan loader, so dlsym on the handle it
+// returns finds the loader's symbols, not the driver's): the first loaded object whose name holds lib, its dynamic symbol table searched by name
+typedef struct { const char *lib, *sym; void *found; } find_sym_t;
+static int find_sym_cb(struct dl_phdr_info *info, size_t sz, void *data) {
+    (void)sz; find_sym_t *f = data; if (f->found || !info->dlpi_name || !strstr(info->dlpi_name, f->lib)) return 0;
+    const ElfW(Dyn) *dyn = NULL; for (int i = 0; i < info->dlpi_phnum; i++) if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) dyn = (const void *)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+    if (!dyn) return 0;
+    const ElfW(Sym) *symtab = NULL; const char *strtab = NULL; size_t strsz = 0; const uint32_t *gnuhash = NULL, *hash = NULL;
+    for (const ElfW(Dyn) *d = dyn; d->d_tag != DT_NULL; d++) switch (d->d_tag) {
+        case DT_SYMTAB: symtab = (const void *)d->d_un.d_ptr; break; case DT_STRTAB: strtab = (const void *)d->d_un.d_ptr; break; case DT_STRSZ: strsz = d->d_un.d_val; break;
+        case DT_GNU_HASH: gnuhash = (const void *)d->d_un.d_ptr; break; case DT_HASH: hash = (const void *)d->d_un.d_ptr; break; }
+#define FS_FIX(p) do { if ((uintptr_t)(p) && (uintptr_t)(p) < info->dlpi_addr) (p) = (void *)((uintptr_t)(p) + info->dlpi_addr); } while (0)   /* (bionic leaves them as linked) */
+    FS_FIX(symtab); FS_FIX(strtab); FS_FIX(gnuhash); FS_FIX(hash);
+    if (!symtab || !strtab) return 0;
+    size_t nsym = 0;
+    if (hash) nsym = hash[1];
+    else if (gnuhash) {   // the highest symbol index any bucket's chain reaches
+        uint32_t nb = gnuhash[0], so = gnuhash[1], bw = gnuhash[2]; const uint32_t *buckets = gnuhash + 4 + bw * (sizeof(ElfW(Addr)) / 4), *chain = buckets + nb; uint32_t mx = 0;
+        for (uint32_t b = 0; b < nb; b++) if (buckets[b] > mx) mx = buckets[b];
+        if (mx >= so) { while (!(chain[mx - so] & 1)) mx++; nsym = mx + 1; }
+    }
+    for (size_t i = 0; i < nsym; i++) if (symtab[i].st_name < strsz && symtab[i].st_value && !strcmp(strtab + symtab[i].st_name, f->sym)) { f->found = (void *)(info->dlpi_addr + symtab[i].st_value); return 1; }
+    return 0;
+}
+static int list_libs_cb(struct dl_phdr_info *info, size_t sz, void *data) {   // (diagnostic: the loaded objects a failed lookup could have meant)
+    (void)sz; int *n = data; const char *nm = info->dlpi_name;
+    if (nm && (strstr(nm, "vulkan") || strstr(nm, "freedreno") || strstr(nm, "adrenotools")) && (*n)++ < 12) dm_log("[dm] [vk]   loaded: %s at %p", nm, (void *)info->dlpi_addr);
+    return 0;
+}
+void *dm_loaded_symbol(const char *lib, const char *sym) {
+    find_sym_t f = {lib, sym, NULL}; dl_iterate_phdr(find_sym_cb, &f);
+    if (!f.found) { int n = 0; dm_log("[dm] [vk] %s not found in a loaded %s; the objects loaded:", sym, lib); dl_iterate_phdr(list_libs_cb, &n); }
+    return f.found;
 }

@@ -210,6 +210,26 @@ enum { MACCT_TAGS = 32 };
 static struct { const char *name; uint64_t live, peak, n, logged; } g_macct[MACCT_TAGS]; static int g_macct_n; static uint64_t g_macct_total, g_macct_total_logged;
 static nvn_hmap g_macct_map = {.klen = 8}; static pthread_mutex_t g_macct_mu = PTHREAD_MUTEX_INITIALIZER; static void *g_lib_base;
 static int macct_tag(const char *name) { for (int i = 0; i < g_macct_n; i++) if (!strcmp(g_macct[i].name, name)) return i; if (g_macct_n == MACCT_TAGS) return 0; g_macct[g_macct_n].name = strdup(name); return g_macct_n++; }
+// DM_VK_MEM_TRACE=<seconds> (start-up, a diagnostic; off by default): every 500 ms for that long, one line with the process's RSS split (status) and the
+// device memory by tag, so a peak can be tied to what allocated it (Ocarina of Time's village world entry: RssShmem 150 -> 675 MB for a few seconds)
+static void *mem_trace_main(void *a) {
+    long secs = (long)(intptr_t)a; pthread_setname_np(pthread_self(), "dm-mem-trace");
+    for (long i = 0; i < secs * 2; i++) {
+        char l[160], line[1536]; long anon = -1, file = -1, shm = -1, hwm = -1; FILE *f = fopen("/proc/self/status", "r");
+        if (f) { while (fgets(l, sizeof l, f)) { if (!strncmp(l, "RssAnon:", 8)) anon = atol(l + 8); else if (!strncmp(l, "RssFile:", 8)) file = atol(l + 8); else if (!strncmp(l, "RssShmem:", 9)) shm = atol(l + 9); else if (!strncmp(l, "VmHWM:", 6)) hwm = atol(l + 6); } fclose(f); }
+        int n = snprintf(line, sizeof line, "mem trace %ld: anon %ld file %ld shmem %ld (MB), HWM %ld; device %.0f MB:", i, anon >> 10, file >> 10, shm >> 10, hwm >> 10, g_macct_total / 1048576.0);
+        pthread_mutex_lock(&g_macct_mu);
+        for (int t = 0; t < g_macct_n && n < (int)sizeof line - 64; t++) if (g_macct[t].live >= (8u << 20)) n += snprintf(line + n, sizeof line - n, " %s %.0f", g_macct[t].name, g_macct[t].live / 1048576.0);
+        pthread_mutex_unlock(&g_macct_mu);
+        VKLOG("%s", line); usleep(500000);
+    }
+    return NULL;
+}
+void vk_mem_trace_start(void) {
+    const char *e = getenv("DM_VK_MEM_TRACE"); long secs = e ? atol(e) : 0; if (secs <= 0) return;
+    pthread_t t; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    pthread_create(&t, &at, mem_trace_main, (void *)(intptr_t)secs); pthread_attr_destroy(&at);
+}
 static void macct_table(const char *why) {
     char line[2048]; int n = snprintf(line, sizeof line, "device memory %s: %.0f MB live;", why, g_macct_total / 1048576.0);
     for (int i = 0; i < g_macct_n && n < (int)sizeof line - 80; i++) if (g_macct[i].live || g_macct[i].peak > (64u << 20)) n += snprintf(line + n, sizeof line - n, " %s %.0f MB (peak %.0f, %llu allocs);", g_macct[i].name, g_macct[i].live / 1048576.0, g_macct[i].peak / 1048576.0, (unsigned long long)g_macct[i].n);
@@ -296,10 +316,11 @@ static int uab_type_ok(VkDescriptorType t) {
 }
 static VKAPI_ATTR VkResult VKAPI_CALL uab_dsl(VkDevice dev, const VkDescriptorSetLayoutCreateInfo *ci, const VkAllocationCallbacks *cb, VkDescriptorSetLayout *out) {
     int big = 0; for (uint32_t i = 0; i < ci->bindingCount; i++) if (ci->pBindings[i].descriptorCount >= UAB_MIN && uab_type_ok(ci->pBindings[i].descriptorType)) big = 1;
-    if (!big || ci->pNext) return real_vkCreateDescriptorSetLayout(dev, ci, cb, out);   // (a chained info of the caller's: left as it is)
+    int regs_only = ci->pNext && (uint32_t)((const VkBaseInStructure *)ci->pNext)->sType == 1000990001u && !((const VkBaseInStructure *)ci->pNext)->pNext;   // (gfx_vk_shader.c shader_layout: the registers of its uniform buffers, for nx2android's Turnip; kept in the chain below)
+    if (!big || (ci->pNext && !regs_only)) return real_vkCreateDescriptorSetLayout(dev, ci, cb, out);   // (a chained info of the caller's: left as it is)
     VkDescriptorBindingFlags fl[128]; uint32_t n = ci->bindingCount < 128 ? ci->bindingCount : 128, maxc = 0;
     for (uint32_t i = 0; i < n; i++) { const VkDescriptorSetLayoutBinding *b = &ci->pBindings[i]; fl[i] = b->descriptorCount >= UAB_MIN && uab_type_ok(b->descriptorType) ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT : 0; if (b->descriptorCount > maxc) maxc = b->descriptorCount; }
-    VkDescriptorSetLayoutBindingFlagsCreateInfo bf = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, NULL, n, fl};
+    VkDescriptorSetLayoutBindingFlagsCreateInfo bf = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, ci->pNext, n, fl};
     VkDescriptorSetLayoutCreateInfo c2 = *ci; c2.pNext = &bf; c2.flags |= VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
     VkResult r = real_vkCreateDescriptorSetLayout(dev, &c2, cb, out);
     if (r) { VKRED_ONCE(160, "descriptor set layout with update-after-bind arrays refused (%d): made as before", r); return real_vkCreateDescriptorSetLayout(dev, ci, cb, out); }
@@ -535,7 +556,24 @@ void vk_init(void) {
             VKLOG("[RED] DM_VK_DRIVER %s: adrenotools could not load it from %s; the system's driver instead", drv, dir);
         else if (!(p_vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr")) || !drv_has_gpu(p_vkGetInstanceProcAddr)) {
             VKLOG("[RED] DM_VK_DRIVER %s: no Vulkan 1.3 GPU through it; the system's driver instead", drv); lib = NULL; }   // (left loaded: a driver does not always unload cleanly)
-        else VKLOG("Vulkan driver %s through adrenotools, not the system's (%s)", drv, dir);
+        else { VKLOG("Vulkan driver %s through adrenotools, not the system's (%s)", drv, dir);
+            V.tu_fwmesh = (void (*)(VkCommandBuffer, const void *))dm_loaded_symbol(drv, "tu_x_fwmesh_draw");   // nx2android's Turnip: the Adreno 830's firmware mesh draw (in the driver adrenotools loaded)
+            if (V.tu_fwmesh) VKLOG("the driver draws mesh kernels through the GPU's firmware mesh path (tu_x_fwmesh_draw)");
+            unsigned (*slots)(void) = (unsigned (*)(void))dm_loaded_symbol(drv, "tu_x_dyn_slots");
+            V.tu_dyn_slot = slots ? slots() : 0;
+            { const char *xe = getenv("DM_VK_XUBO"); void *xf = xe && atoi(xe) && V.tu_dyn_slot ? dm_loaded_symbol(drv, "tu_x_dyn_ubos") : NULL;   /* opt-in again (DM_VK_XUBO=1): on by default it came with a black Odyssey level intro and broken Tomodachi terrain edges, cause not yet isolated */ V.tu_x_ubos = (void (*)(VkCommandBuffer, uint32_t, uint32_t, const void *))xf;
+              if (V.tu_x_ubos) VKLOG("dynamic uniform buffers go to the driver by GPU address (tu_x_dyn_ubos, DM_VK_XUBO): resolved once a binding, no descriptor written for them");
+              V.tu_x_draw = V.tu_x_ubos ? (void (*)(VkCommandBuffer, const void *))dm_loaded_symbol(drv, "tu_x_draw") : NULL;
+              V.tu_x_bind_offsets = V.tu_x_ubos ? (uint32_t (*)(VkCommandBuffer, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet *, uint32_t, const uint32_t *))dm_loaded_symbol(drv, "tu_x_bind_offsets") : NULL;
+              if (V.tu_x_bind_offsets) VKLOG("storage refresh can bind immutable stage-set offsets directly (tu_x_bind_offsets); unsupported driver state binds canonically");
+              { unsigned (*us)(void) = (unsigned (*)(void))dm_loaded_symbol(drv, "tu_x_ubo_state"); const char *ne = getenv("DM_VK_NATIVE_REC");
+                V.tu_x_enc = (uint32_t (*)(VkDevice, uint32_t *, uint32_t, uint64_t, const void *))dm_loaded_symbol(drv, "tu_x_enc_draw"); V.tu_x_words = (int (*)(VkCommandBuffer, const uint32_t *, uint32_t, uint32_t, uint32_t))dm_loaded_symbol(drv, "tu_x_words");
+                V.nat_on = V.tu_x_draw && V.tu_x_enc && V.tu_x_words && us && us() && !(ne && *ne == '0');
+                if (V.nat_on) VKLOG("draws are written as the GPU's own packets when the game records them (tu_x_enc_draw, tu_x_words; the driver has TU_X_UBO_STATE; DM_VK_NATIVE_REC=0: at replay)"); }
+              if (V.tu_x_draw) VKLOG("the driver takes a draw whole (tu_x_draw): its uniform buffers, vertex and index buffers and range in one call"); }
+            { unsigned (*once)(void) = (unsigned (*)(void))dm_loaded_symbol(drv, "tu_x_gs_once"); V.tu_gs_once = once && once();
+              if (V.tu_gs_once) VKLOG("the driver runs a geometry shader's memory writes once per primitive (tu_x_gs_once): no primitive claims"); }
+            if (V.tu_dyn_slot) VKLOG("the driver keeps dynamic descriptors in fixed slots of %u bytes per set (tu_x_dyn_slots): dynamic uniform buffers stay on with pipeline libraries", V.tu_dyn_slot); }
     }
     if (!lib) {
         if (!(lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL))) die("[vk] libvulkan.so: %s", dlerror());
@@ -778,7 +816,7 @@ void vk_init(void) {
         VKLOG("[vk] timeline semaphores reported but vkWaitSemaphores / vkGetSemaphoreCounterValue did not load: submissions signal fences");
         V.has_timeline = 0;
     }
-    { void vk_dq_init(void); vk_dq_init(); }   // DM_VK_MT_REPLAY: the vkCmd* calls through the recorder thread (gfx_vk_dq.c)
+    { void vk_dq_init(void); vk_dq_init(); }   { void vk_mem_trace_start(void); vk_mem_trace_start(); }   // DM_VK_MT_REPLAY: the vkCmd* calls through the recorder thread (gfx_vk_dq.c)
     vkGetDeviceQueue(V.dev, V.qf, 0, &V.q);
     size_t dn = pcache_load(); free(ex);
     VKLOG("%s, Vulkan %u.%u, driver %#x; timeline semaphores %s, BC %s, ASTC %s, geometry shaders %s, nullDescriptor %s, custom border colours %s, depth clip control %s, transform feedback %s; pipeline cache %zu bytes",
@@ -803,6 +841,7 @@ const void *vk_sg_pin(VkShaderStageFlagBits stage, const uint32_t *local) {
 #define MAXPOOL 32768
 static vkpool_t g_pool[MAXPOOL]; static int g_npool;
 static pthread_rwlock_t g_pool_mu = PTHREAD_RWLOCK_INITIALIZER;
+static uint32_t g_pool_rm_gen;   // bumped when a pool is removed: the only change that can make a buffer address another memory's (gfx_vk_exec.c's record-time draws hold addresses)
 static uint32_t g_pool_gen;   // bumped under the write lock when a pool is added or removed: vk_pool_of's per-thread cache holds while it is unchanged
 // g_pool's indices by lo, remade under the write lock whenever a pool is added or removed: vk_pool_of searches it. A linear scan of g_pool behind the per-thread
 // cache was 18% of the profiler's samples of Super Mario Bros. Wonder's replay in its first level (a draw looks up more pools than the cache holds); with the
@@ -835,6 +874,9 @@ static const VkBufferUsageFlags POOL_USAGE0 = VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
 #define POOL_USAGE (POOL_USAGE0 | (V.has_xfb ? VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT : 0) | (V.has_bda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0))   // any pool range may be a transform feedback buffer, or reached through a raw global memory pointer (vk_gmem_map)
 // A buffer made with the device-address usage must have its memory allocated with this flag (VUID-vkBindBufferMemory-bufferDeviceAddress-03339): every POOL_USAGE allocation's chain starts here
 #define BDA_ALLOC_FLAGS(next) VkMemoryAllocateFlagsInfo bda_fl = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, (next), VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0}; void *bda_next = V.has_bda ? (void *)&bda_fl : (void *)(next)
+static uint64_t buf_gpu_addr(VkBuffer b);
+uint64_t vk_buf_gpu_addr(VkBuffer b) { return buf_gpu_addr(b); }
+
 static uint64_t buf_gpu_addr(VkBuffer b) {   // the buffer's device address, 0 without the feature
     if (!V.has_bda || !vkGetBufferDeviceAddress) return 0;
     VkBufferDeviceAddressInfo i = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, NULL, b}; return vkGetBufferDeviceAddress(V.dev, &i);
@@ -873,16 +915,30 @@ static void pool_cache_sync(vkpool_t *p, int invalidate, uint64_t lo, uint64_t h
 }
 // The pool's bytes into the hardware buffer's fresh (zero) pages: only the pages the game has touched (present or swapped, /proc/self/pagemap bits 63 and 62); an
 // untouched anonymous page is zero on both sides. A pool backed lazily (below) may be mostly untouched, and the copy is what a game thread waits on (nvn_dirty_freeze)
+// /proc/self/pagemap, opened once (both the touched-page copies below). An Android app that is not debuggable is not dumpable, so its /proc/self files belong to
+// root (mode 0400) and its own open() fails with EACCES: every pool copy then copied every page (copy_resident, pool_svm), found 2026-11-30 (OoT: "untouched 0.0 MB"
+// with the pools at their own addresses). The process is made dumpable for the open only, then put back; reads on the open descriptor are not checked again.
+// DM_VK_PAGEMAP=1 (start-up, default 0 until gated): opened so; unset: not opened, every page copied as before
+#include <sys/prctl.h>
+static int pagemap_fd(void) {
+    static int fd = -2; if (fd != -2) return fd;
+    const char *e = getenv("DM_VK_PAGEMAP"); if (!(e && *e == '1')) { fd = -1; return fd; }   // (off: whole copies, as before)
+    fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC); int e1 = fd < 0 ? errno : 0, flip = 0;
+    if (fd < 0 && e1 == EACCES) { int d = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0); if (d == 0 && !prctl(PR_SET_DUMPABLE, 1, 0, 0, 0)) { flip = 1; fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC); prctl(PR_SET_DUMPABLE, 0, 0, 0, 0); } }
+    if (fd >= 0) VKLOG("pool copies: /proc/self/pagemap open%s: only touched pages (present or swapped) are copied", flip ? " (dumpable for the open only: it was refused, errno 13)" : "");
+    else VKLOG("[RED] pool copies: /proc/self/pagemap cannot be opened (errno %d%s): every page is copied", fd < 0 && flip ? errno : e1, flip ? ", also when dumpable" : "");
+    return fd;
+}
 static uint64_t g_zc_copied, g_zc_skipped;   // bytes copied and bytes skipped as untouched, for the lazy pools' line
 static void copy_resident(uint8_t *dst, const uint8_t *src, uint64_t size) {
-    static int fd = -2; if (fd == -2) fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    int fd = pagemap_fd();
     uint64_t pg = (uint64_t)getpagesize();
     if (fd < 0 || ((uintptr_t)src & (pg - 1)) || (size & (pg - 1))) { memcpy(dst, src, size); g_zc_copied += size; return; }
     enum { N = 4096 }; uint64_t ent[N];
     for (uint64_t off = 0; off < size; ) {
         uint64_t first = ((uintptr_t)src + off) / pg, n = (size - off) / pg; if (n > N) n = N;
         ssize_t got = pread(fd, ent, n * sizeof *ent, (off_t)(first * sizeof *ent));
-        if (got < (ssize_t)(n * sizeof *ent)) { memcpy(dst + off, src + off, size - off); g_zc_copied += size - off; return; }   // (the rest whole: the read came short)
+        if (got < (ssize_t)(n * sizeof *ent)) { static int said; if (!said++) VKLOG("[RED] pool copies: pagemap read came short (%zd of %zu bytes, errno %d): the rest copied whole", got, (size_t)(n * sizeof *ent), errno); memcpy(dst + off, src + off, size - off); g_zc_copied += size - off; return; }   // (the rest whole: the read came short)
         for (uint64_t i = 0; i < n; i++, off += pg) {
             if (ent[i] & (3ull << 62)) { memcpy(dst + off, src + off, pg); g_zc_copied += pg; } else g_zc_skipped += pg;
         }
@@ -1001,26 +1057,85 @@ static void slab_give(slab_t *s, uint32_t i, uint64_t fence) {
 }
 // Zero copy: the pages of [mem, mem+size) become an AHardwareBuffer's, imported as a VkBuffer (a slab's slot for a small pool, or a kept buffer of a freed pool of that size). 0 on success
 uint64_t g_svm_pools, g_svm_identity;
+#ifndef MREMAP_DONTUNMAP
+#define MREMAP_DONTUNMAP 4
+#endif
+// DM_VK_SVM_LEAN (default 1; 0 = whole copies as before): a pool's chunk put at its own address (pool_svm) takes only the pages the game touched, and without a second
+// copy of them. Before, the whole chunk (up to ZC_CHUNK, 400 MB) was copied to a malloc'd buffer and back, so every page of the device memory was written: with the pools
+// at their own addresses OoT's heavy village peaked at 7.9-8.6 GB (2.56 GB of pool memory mapped on the GPU, against 1.04 GB copied lazily by the hardware-buffer path,
+// which copies touched pages only: copy_resident). Now the game's pages are moved aside (mremap MREMAP_DONTUNMAP: page tables move, nothing is copied, the range stays
+// mapped and empty until the driver maps the device memory over it), then each present or swapped page is copied into the device memory and the moved pages are dropped
+// 16 MB at a time. A page never touched is zero on both sides (the anonymous page reads 0; KGSL's fresh memory is zeroed, checked on the first chunk). Where the move is
+// refused, the touched pages alone are saved (pagemap) and put back. The chunk is frozen (pool_back_locked) as before: game writes wait, reads see zeros during the swap
+// as they did between the old copy and its copy-back
+static int svm_lean_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_SVM_LEAN"); v = !(e && *e == '0'); } return v; }
+static uint64_t g_svm_moved, g_svm_saved, g_svm_copied, g_svm_skipped;
+// The pagemap bits of [src, src+size) (present or swapped = touched), one byte per page in *t (to free); -1 when pagemap cannot be read
+static int svm_touched(const uint8_t *src, uint64_t size, uint8_t **t) {
+    int fd = pagemap_fd();
+    uint64_t pg = (uint64_t)getpagesize(), np = size / pg; *t = NULL;
+    static int said; int why = fd < 0 ? 1 : (((uintptr_t)src & (pg - 1)) || (size & (pg - 1))) ? 2 : 0;
+    if (why) { if (!said++) VKLOG("[RED] pools at their own addresses: touched pages unknown (%s): whole copies", why == 1 ? "no pagemap" : "not page-aligned"); return -1; }
+    uint8_t *m = malloc(np ? np : 1); if (!m) { if (!said++) VKLOG("[RED] pools at their own addresses: touched pages unknown (malloc of %llu): whole copies", (unsigned long long)np); return -1; }
+    enum { N = 4096 }; uint64_t ent[N];
+    for (uint64_t i = 0; i < np; ) {
+        uint64_t n = np - i < N ? np - i : N;
+        ssize_t got = pread(fd, ent, n * sizeof *ent, (off_t)(((uintptr_t)src / pg + i) * sizeof *ent));
+        if (got < (ssize_t)(n * sizeof *ent)) { if (!said++) VKLOG("[RED] pools at their own addresses: pagemap read came short (%zd of %zu, errno %d): whole copies", got, (size_t)(n * sizeof *ent), errno); free(m); return -1; }
+        for (uint64_t k = 0; k < n; k++) m[i + k] = (ent[k] >> 62) != 0;
+        i += n;
+    }
+    *t = m; return 0;
+}
+// The touched pages of the moved-aside src into dst (the device memory), src's pages dropped behind the copy every 16 MB
+static void svm_copy_moved(uint8_t *dst, uint8_t *src, uint64_t size) {
+    uint64_t pg = (uint64_t)getpagesize(), np = size / pg; uint8_t *t = NULL;
+    if (svm_touched(src, size, &t)) { memcpy(dst, src, size); g_svm_copied += size; return; }
+    static int checked; int check = !checked++; uint64_t nz = 0, nck = 0;   // (the check reads at most 256 untouched pages: reading faults them in)
+    uint64_t dropped = 0;
+    for (uint64_t i = 0; i < np; i++) {
+        if (t[i]) { memcpy(dst + i * pg, src + i * pg, pg); g_svm_copied += pg; }
+        else { g_svm_skipped += pg; if (check && nck++ < 256) { const uint64_t *w = (const uint64_t *)(dst + i * pg); for (uint64_t k = 0; k < pg / 8; k++) if (w[k]) { nz++; memcpy(dst + i * pg, src + i * pg, pg); break; } } }
+        uint64_t done = (i + 1) * pg; if (done - dropped >= (16ull << 20) || i + 1 == np) { madvise(src + dropped, done - dropped, MADV_DONTNEED); dropped = done; }
+    }
+    free(t);
+    if (check) VKLOG("%spools at their own addresses (DM_VK_SVM_LEAN): the first chunk's untouched pages read %s in the fresh device memory (%llu of %llu checked not zero, copied)", nz ? "[RED] " : "", nz ? "NOT all zero" : "zero", (unsigned long long)nz, (unsigned long long)(nck < 256 ? nck : 256));
+}
 static int pool_svm(vkpool_t *p, uint8_t *mem, uint64_t size) {   // memory at the pool's own address (V.has_svm); 0 done. Called with the pool frozen (pool_back_locked)
-    uint8_t *save = malloc(size); if (!save) return -1;
-    memcpy(save, mem, size);
+    int lean = svm_lean_on(); uint64_t pg = (uint64_t)getpagesize();
+    uint8_t *aside = lean ? mremap(mem, size, size, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, NULL) : MAP_FAILED, *save = NULL, *t = NULL;
+    if (lean && aside == MAP_FAILED) { static int said; if (!said++) VKLOG("pools at their own addresses: moving a chunk's pages aside refused (errno %d): its touched pages are saved instead", errno); }
+    if (aside == MAP_FAILED) {
+        if (lean && !svm_touched(mem, size, &t)) {   // the touched pages packed in save
+            uint64_t n = 0; for (uint64_t i = 0; i < size / pg; i++) n += t[i];
+            save = malloc(n ? n * pg : 1);
+            if (save) { uint64_t j = 0; for (uint64_t i = 0; i < size / pg; i++) if (t[i]) memcpy(save + pg * j++, mem + i * pg, pg); g_svm_saved += n * pg; }
+        } else { save = malloc(size); if (save) memcpy(save, mem, size); }
+        if (!save) { free(t); return -1; }
+    } else g_svm_moved += size;
+#define SVM_UNDO() do { if (aside != MAP_FAILED) mremap(aside, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, mem); free(save); free(t); } while (0)
     VkBufferOpaqueCaptureAddressCreateInfo bc = {VK_STRUCTURE_TYPE_BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO, NULL, (uint64_t)(uintptr_t)mem};
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &bc, VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT, size, POOL_USAGE, VK_SHARING_MODE_EXCLUSIVE};
-    VkBuffer b; if (vkCreateBuffer(V.dev, &bi, NULL, &b)) { free(save); return -1; }
+    VkBuffer b; if (vkCreateBuffer(V.dev, &bi, NULL, &b)) { SVM_UNDO(); return -1; }
     VkMemoryOpaqueCaptureAddressAllocateInfo ca = {VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO, NULL, (uint64_t)(uintptr_t)mem};
     VkMemoryAllocateFlagsInfo fl = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, &ca, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT | VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT, 0};
     uint32_t ti = vk_mem_type(~0u, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
     VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &fl, size, ti}; VkDeviceMemory m;
     VkResult r = vkAllocateMemory(V.dev, &ai, NULL, &m);   // (the driver maps it at mem, over the game's pages)
-    if (r) { vkDestroyBuffer(V.dev, b, NULL); free(save); static int s; if (s++ < 4) VKLOG("[RED] pool at its own address refused (%d): %p +%#llx (the game's pages are untouched)", r, (void *)mem, (unsigned long long)size); return -1; }
+    if (r) { vkDestroyBuffer(V.dev, b, NULL); SVM_UNDO(); static int s; if (s++ < 4) VKLOG("[RED] pool at its own address refused (%d): %p +%#llx (the game's pages are untouched)", r, (void *)mem, (unsigned long long)size); return -1; }
     void *map = NULL; vkMapMemory(V.dev, m, 0, VK_WHOLE_SIZE, 0, &map);
     if (map != mem) { static int s; if (!s++) VKLOG("[RED] pool at its own address: mapped at %p, not %p", map, (void *)mem); }
-    memcpy(mem, save, size); free(save);
+    if (aside != MAP_FAILED) { svm_copy_moved(mem, aside, size); munmap(aside, size); }
+    else if (t) { uint64_t j = 0; for (uint64_t i = 0; i < size / pg; i++) if (t[i]) memcpy(mem + i * pg, save + pg * j++, pg); }
+    else memcpy(mem, save, size);
+    free(save); free(t);
+#undef SVM_UNDO
     if (vkBindBufferMemory(V.dev, b, m, 0)) { vkDestroyBuffer(V.dev, b, NULL); vkFreeMemory(V.dev, m, NULL); return -1; }
     p->buf = b; p->mem = m; p->ahb = NULL; p->slab = NULL; p->boff = 0; p->zero_copy = 1; p->svm = 1; p->gpu = buf_gpu_addr(b);
     g_svm_pools++; g_svm_identity += p->gpu == (uint64_t)(uintptr_t)mem;
-    static int n; if (n++ < 8 || !(g_svm_pools & 1023)) VKLOG("pool %p +%#llx at its own address: GPU address %#llx%s (%llu pools, %llu at the game's own address)", (void *)mem, (unsigned long long)size,
-        (unsigned long long)p->gpu, p->gpu == (uint64_t)(uintptr_t)mem ? ", the game's own" : "", (unsigned long long)g_svm_pools, (unsigned long long)g_svm_identity);
+    static int n; if (n++ < 8 || !(g_svm_pools & 1023) || size >= (64ull << 20)) VKLOG("pool %p +%#llx at its own address: GPU address %#llx%s (%llu pools, %llu at the game's own address; moved %.1f MB, saved %.1f MB, copied %.1f MB, untouched %.1f MB)", (void *)mem, (unsigned long long)size,
+        (unsigned long long)p->gpu, p->gpu == (uint64_t)(uintptr_t)mem ? ", the game's own" : "", (unsigned long long)g_svm_pools, (unsigned long long)g_svm_identity,
+        g_svm_moved / 1048576.0, g_svm_saved / 1048576.0, g_svm_copied / 1048576.0, g_svm_skipped / 1048576.0);
     return 0;
 }
 uint64_t g_hostptr_pools, g_hostptr_identity;
@@ -1162,7 +1277,18 @@ int vk_pool_remap_ro(void *mem, size_t len) {
 // written into that pool's buffer first, then mapped from it, so the bytes are there at every moment) or else as anonymous memory. p has left the table
 static void pool_copy_back(vkpool_t *p) {
     if (p->svm) {   // device memory at the pool's address (pool_svm): ordinary pages there again, with what it holds
-        uint64_t n = p->hi - p->lo; uint8_t *mem = (uint8_t *)(uintptr_t)p->lo, *save = malloc(n);
+        uint64_t n = p->hi - p->lo, pg = (uint64_t)getpagesize(); uint8_t *mem = (uint8_t *)(uintptr_t)p->lo;
+        // DM_VK_SVM_LEAN: the non-zero pages written into fresh anonymous memory, which then replaces the device mapping (one copy instead of two, zero pages left
+        // untouched). Every page is read: a page the GPU wrote need not be mapped on the CPU, so the CPU page tables cannot tell which pages hold data
+        if (svm_lean_on() && !(n & (pg - 1)) && !((uintptr_t)mem & (pg - 1))) {
+            uint8_t *tmp = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (tmp != MAP_FAILED) {
+                for (uint64_t o = 0; o < n; o += pg) { const uint64_t *w = (const uint64_t *)(mem + o); for (uint64_t k = 0; k < pg / 8; k++) if (w[k]) { memcpy(tmp + o, mem + o, pg); break; } }
+                if (mremap(tmp, n, n, MREMAP_MAYMOVE | MREMAP_FIXED, mem) == mem) return;
+                munmap(tmp, n);
+            }
+        }
+        uint8_t *save = malloc(n);
         if (save) { memcpy(save, mem, n); if (mmap(mem, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == mem) memcpy(mem, save, n); free(save); }
         return; }
     if (p->zero_copy && !p->ahb && !p->slab) return;   // imported in place (pool_hostptr): the pages were the game's own all along
@@ -1246,16 +1372,20 @@ static int pool_lazy_on(void) { if (g_pool_lazy < 0) { const char *e = getenv("D
 void vk_pool_stats(uint64_t *pools, uint64_t *backed, uint64_t *bytes, uint64_t *backed_bytes) { *pools = g_pool_chunks; *backed = g_pool_backed; *bytes = g_pool_bytes; *backed_bytes = g_pool_backed_bytes; }
 // The chunk's buffer: zero-copy where it can be, else a GPU copy refreshed before each submission. Under the write lock, or on a pool not published yet (pool_add_one).
 // late: after creation (the game may be writing it)
-static void pool_back_locked(vkpool_t *p, int late) {
+static void pool_back_locked_(vkpool_t *p, int late);
+static void pool_back_locked(vkpool_t *p, int late) { extern int g_prof_on; extern uint64_t g_prof2_ns[8]; struct timespec a, b; if (g_prof_on && late) clock_gettime(CLOCK_MONOTONIC, &a);
+    pool_back_locked_(p, late);
+    if (g_prof_on && late) { clock_gettime(CLOCK_MONOTONIC, &b); __atomic_add_fetch(&g_prof2_ns[4], (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)), __ATOMIC_RELAXED); } }
+static void pool_back_locked_(vkpool_t *p, int late) {
     uint8_t *mem = (uint8_t *)(uintptr_t)p->lo; uint64_t size = p->hi - p->lo;
     int zc = ((uintptr_t)mem & 0xfff) || (size & 0xfff) ? -3 : getenv("DM_VK_NO_ZEROCOPY") ? -4 : zc_over(p->end - p->base) ? -5 : 0, frozen = 0, held = 0;
-    if (!zc && late) {   // the game's writes to the chunk wait from here to the mapping; a write between the copy and the mapping would be lost
-        nvn_dirty_hold(mem, size); nvn_dirty_freeze(mem, size); held = 1;
+    if (!zc && late) {   // the game's writes to the chunk wait from here to the mapping; open protected pages without stamping untouched ones as CPU-written
+        nvn_dirty_open(mem, size); nvn_dirty_freeze(mem, size); held = 1;
         if (!mprotect(mem, size, PROT_READ)) frozen = 1; else { static int said; if (!said++) VKLOG("[RED] memory pool %p +%#llx: read-only for its late backing refused (errno %d); backed without the wait", (void *)mem, (unsigned long long)size, errno); }
     }
     if (!zc) zc = pool_zero_copy(p, mem, size);
     if (frozen && zc) mprotect(mem, size, PROT_READ | PROT_WRITE);   // (zero-copy done: the new mapping is writable by itself)
-    if (held) { nvn_dirty_unfreeze(); nvn_dirty_unhold(); }
+    if (held) { nvn_dirty_close(); nvn_dirty_unfreeze(); }
     if (zc) {
         static int said; if (!said++) VKLOG("[RED] memory pool %p +%#llx could not be zero-copy (%d): a GPU copy is refreshed before each submission (slow)", (void *)mem, (unsigned long long)size, zc);
         const char *e = getenv("DM_VK_POOL_CACHED"); int cached = e && atoi(e);
@@ -1293,6 +1423,10 @@ static void pool_add_one(const void *mem, uint64_t size, uint64_t base, uint64_t
     if (g_npool == MAXPOOL) { pthread_rwlock_unlock(&g_pool_mu); die("[vk] too many memory pools"); }
     { static uint64_t ser; q.serial = ++ser; }
     g_pool_chunks++; g_pool_bytes += size;
+    // A pool made inside another marks that one (has_inner, sticky): vk_pool_of_'s per-thread cache checks a hit against the pool's range only, and an address in the
+    // inner pool lies in the outer pool's range too, while the inner pool's pages are its own buffer's ("Pools inside pools"), so a cached outer pool bound a stale copy
+    // (shirai91 7a6eba18f: Fire Emblem: Three Houses lost the device on a dialogue sprite's vertices bound that way)
+    for (int j = 0; j < g_npool; j++) if (g_pool[j].base != base && g_pool[j].lo < q.hi && g_pool[j].hi > q.lo && g_pool[j].end - g_pool[j].base > end - base) __atomic_store_n(&g_pool[j].has_inner, 1, __ATOMIC_RELEASE);
     g_pool[g_npool] = q; pool_ord_insert(g_npool++); __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
     int np = g_npool;
     pthread_rwlock_unlock(&g_pool_mu);
@@ -1343,7 +1477,7 @@ void mtl_pool_del(const void *mem) {
         pthread_rwlock_wrlock(&g_pool_mu);
         int i = 0; while (i < g_npool && g_pool[i].base != (uint64_t)(uintptr_t)mem) i++;
         if (i == g_npool) { pthread_rwlock_unlock(&g_pool_mu); pthread_mutex_unlock(&g_nest_mu); return; }
-        vkpool_t p = g_pool[i]; g_pool[i] = g_pool[--g_npool]; pool_ord_remove(i); __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
+        vkpool_t p = g_pool[i]; g_pool[i] = g_pool[--g_npool]; pool_ord_remove(i); __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE); __atomic_fetch_add(&g_pool_rm_gen, 1, __ATOMIC_RELEASE);
         int inner = 0; for (int j = 0; j < g_npool && !inner; j++) inner = p.zero_copy && pool_within(&p, &g_pool[j]);   // its pages go back to the pool around it, as one step against that pool's remap
         pthread_rwlock_unlock(&g_pool_mu);
         if (!inner) pthread_mutex_unlock(&g_nest_mu);
@@ -1381,21 +1515,42 @@ vkpool_t *vk_pool_holding(uint64_t addr, uint64_t len) {
 static vkpool_t *vk_pool_of_(uint64_t addr, uint64_t len, int back) {
     if (len > UINT64_MAX - addr) return NULL;   // (as pool_find_locked: addr + len below would wrap)
     // the last pools this thread found, while none was added or removed: the replay looks up every buffer binding of every draw, and the read lock alone was ~6% of it
-    static __thread struct { uint32_t gen; vkpool_t *p[4]; } c;   // gen: g_pool_gen + 1 (0: empty)
+    // (16 pools, the oldest replaced: a Donkey Kong Bananza draw names ten uniform buffers, its vertex, index and storage buffers, in more than four pools, and with
+    // four the look-up went back to the lock and the search for most of them: 3.4 % of its replay thread here and 1.5 % in the lock)
+    static __thread struct { uint32_t gen, at; struct { uint64_t lo, hi; vkpool_t *p; } e[16]; } c;   // gen: g_pool_gen + 1 (0: empty); a pool's range is kept beside it, so a look-up reads this one array
     uint32_t g = __atomic_load_n(&g_pool_gen, __ATOMIC_ACQUIRE) + 1;
-    if (c.gen == g) for (int i = 0; i < 4; i++) { vkpool_t *p = c.p[i]; if (p && addr >= p->lo && addr + len <= p->hi) return p; }   // (cached pools are backed: backing bumps the generation)
+    // + 512 slots by the address's 4 KB page in front of them (upstream #267, for Breath of the Wild: over 4,096 pools live and a frame's draws bind buffers in
+    // hundreds of them, so most look-ups missed the recent pools and took the lock and the search). A slot is checked against its pool's range, so two pages
+    // sharing a slot only cost a miss, and a miss falls back to the 16. DM_VK_POOL_SLOTS=0 (live): the 16 alone, as before
+    extern int g_pool_slots; enum { PS = 512 }; static __thread struct { uint32_t gen; struct { uint64_t lo, hi; vkpool_t *p; } s[PS]; } cs;
+    unsigned ck = (unsigned)(((addr >> 12) * 0x9E3779B97F4A7C15ull) >> 55);   // (9 bits)
+    if (g_pool_slots && cs.gen == g && addr >= cs.s[ck].lo && addr + len <= cs.s[ck].hi && !__atomic_load_n(&cs.s[ck].p->has_inner, __ATOMIC_ACQUIRE)) return cs.s[ck].p;
+    if (c.gen == g) for (int i = 0; i < 16; i++) if (addr >= c.e[i].lo && addr + len <= c.e[i].hi && !__atomic_load_n(&c.e[i].p->has_inner, __ATOMIC_ACQUIRE)) {
+        if (g_pool_slots) { if (cs.gen != g) { memset(&cs, 0, sizeof cs); cs.gen = g; } cs.s[ck].lo = c.e[i].lo; cs.s[ck].hi = c.e[i].hi; cs.s[ck].p = c.e[i].p; } return c.e[i].p; }
     vkpool_t *r = NULL; int across = 0;
     pthread_rwlock_rdlock(&g_pool_mu);
     r = pool_find_locked(addr, len, &across);
     int unbacked = r && !r->backed;
     pthread_rwlock_unlock(&g_pool_mu);
     if (unbacked && back) { r = pool_back_at(addr, len); g = __atomic_load_n(&g_pool_gen, __ATOMIC_ACQUIRE) + 1; }
-    if (r && (r->backed || !back)) { if (c.gen != g) { memset(&c, 0, sizeof c); c.gen = g; } if (r->backed) { memmove(&c.p[1], &c.p[0], 3 * sizeof *c.p); c.p[0] = r; } }
+    if (r && (r->backed || !back)) { if (c.gen != g) { memset(&c, 0, sizeof c); c.gen = g; } if (r->backed) { unsigned k = c.at++ & 15; c.e[k].lo = r->lo; c.e[k].hi = r->hi; c.e[k].p = r;
+        if (g_pool_slots) { if (cs.gen != g) { memset(&cs, 0, sizeof cs); cs.gen = g; } cs.s[ck].lo = r->lo; cs.s[ck].hi = r->hi; cs.s[ck].p = r; } } }
     if (!r && across) { static uint64_t n; uint64_t k = ++n; if (!(k & (k - 1))) LOG("[RED] [vk] %llu ranges across two chunks of a memory pool (ZC_CHUNK; this one %#llx +%#llx, for %s): no buffer for them", (unsigned long long)k, (unsigned long long)addr, (unsigned long long)len, vk_pool_tag ? vk_pool_tag : "other"); }
     return r;
 }
 vkpool_t *vk_pool_of(uint64_t addr, uint64_t len) { return vk_pool_of_(addr, len, 1); }
+int vk_pool_look(uint64_t addr, vkpool_look *out) {
+    int across = 0, ok;
+    pthread_rwlock_rdlock(&g_pool_mu);
+    vkpool_t *r = pool_find_locked(addr, 1, &across); ok = r && r->backed; int unbacked = r && !r->backed;
+    if (ok) { out->lo = r->lo; out->hi = r->hi; out->end = r->end; out->buf = r->buf; out->boff = r->boff; }
+    pthread_rwlock_unlock(&g_pool_mu);
+    (void)unbacked;   // (a pool without its buffer is left to the replay thread: giving it one remaps the game's memory, and from a recording thread that raced the game's other
+                      // threads writing commands into pool memory: a recording with a hole of zeros, a crash in cmd_alloc)
+    return ok;
+}
 vkpool_t *vk_pool_peek(uint64_t addr, uint64_t len) { return vk_pool_of_(addr, len, 0); }
+uint32_t vk_pool_rm_gen(void) { return __atomic_load_n(&g_pool_rm_gen, __ATOMIC_ACQUIRE); }
 uint32_t vk_pool_gen(void) { return __atomic_load_n(&g_pool_gen, __ATOMIC_ACQUIRE); }   // pools added or removed (gfx_vk_exec.c's descriptor set memo: vk_pool_of's results hold while it is unchanged)
 int vk_buf_at(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) {
     vkpool_t *p = vk_pool_of(addr, len ? len : 1);
@@ -1510,12 +1665,14 @@ struct vksub {
     VkCommandBuffer mains[MAIN_CBS]; int nmain_alloc, nmain_used, cb_err;
     VkCommandBuffer ups[MAIN_CBS]; int nup_alloc, nup_used; int nmain_sent;   // upload command buffers in order (one per part sent early), main buffers already submitted   // the submission's main command buffers in order (vk_cmd_split); main = the one being recorded
     uint64_t fence;   // the fence this slot last committed with (0 = never)
+    uint64_t replay_frame, replay_serial;   // immutable through all command-buffer parts of this physical submission
     uint64_t t_begin, part_ns[MAIN_CBS];   // DM_VK_PASS_TIMES chain line: host time of mtl_sub_begin and of each part's vkQueueSubmit
     int cut_diag; uint32_t cut_success, cut_budget_refused, cut_capacity_refused; uint64_t cut_cpu_ns;
     int ncq;          // timestamp counter queries used in this submission (g_cq)
     VkQueryPool *oq; int noq, capoq, nocc;   // occlusion blocks kept until this slot's completion; nocc queries used this submission
     struct { uint32_t first_q, last_q, begins, ends, first_block, last_block, resets; VkCommandBuffer reset_cb; } occ[MAIN_CBS]; // bounded failure diagnostics, one record per native part
     scratch_blk *blk; int nblk, capblk;
+    vk_mesh_arena_t mesh_arena;   // lazily allocated, private to this retired/reused slot
     VkDescriptorPool *dp; int ndp, capdp, dp_cur;
     struct dsr_ent *dsr; uint32_t dsr_cap, dsr_n;   // this slot's sets by layout, handed out again after its recycle (descriptor_alloc_set)
     uint32_t dp_used[DP_TYPES], dp_sets; int dp_counted; int no_ts;   // what pool dp_cur has given out (vk_alloc_set)
@@ -1601,7 +1758,7 @@ uint32_t g_vk_pass_flags;   // the pass being ended (gfx_vk_exec.c vk_end_pass):
 void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws) {
     if (!pass_times_on() || g_cur < 0) return; int *n = &g_npass[g_cur]; if (*n >= PASSQ) return;
     vkCmdWriteTimestamp(g_slot_main_cb(), end ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_pq, (uint32_t)(g_cur * PASSQ * 2 + *n * 2 + end));
-    if (end) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); g_pmeta[g_cur][*n] = (pass_meta){w, h, fmt, draws, (uint32_t)(g_fpass < FPASSQ - 1 ? g_fpass : FPASSQ - 1), (uint32_t)(g_slot[g_cur].nmain_used - 1), g_vk_pass_flags, (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec, fmt == PT_DISPATCH ? g_vk_pass_key : 0}; (*n)++; g_fpass++; }
+    if (end) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); g_pmeta[g_cur][*n] = (pass_meta){w, h, fmt, draws, (uint32_t)(g_fpass < FPASSQ - 1 ? g_fpass : FPASSQ - 1), (uint32_t)(g_slot[g_cur].nmain_used - 1), g_vk_pass_flags, (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec, g_vk_pass_key}; (*n)++; g_fpass++; }
 }
 void vk_pass_report(void) {   // the most expensive passes since the last report, then the counters start again
     if (!pass_times_on()) return;
@@ -1611,7 +1768,7 @@ void vk_pass_report(void) {   // the most expensive passes since the last report
     char b[3000]; int o = snprintf(b, sizeof b, "passes by GPU time (%d passes, %.2f ms in passes per frame):", m, tot);
     for (int i = 0; i < m && i < 20 && o < (int)sizeof b - 80; i++) { int k = idx[i]; if (!g_pcnt[k]) continue;
         if (g_plast[k].fmt == PT_DISPATCH) o += snprintf(b + o, sizeof b - (size_t)o, " #%d %.2f ms (dispatch %ux%ux%u cs %016llx);", k, g_pacc[k] / g_pcnt[k], g_plast[k].w, g_plast[k].h, g_plast[k].draws, (unsigned long long)g_plast[k].key);
-        else o += snprintf(b + o, sizeof b - (size_t)o, " #%d %.2f ms (%ux%u fmt %u, %u draws over %u px wide);", k, g_pacc[k] / g_pcnt[k], g_plast[k].w, g_plast[k].h, g_plast[k].fmt, g_plast[k].draws & 0xffff, g_plast[k].draws >> 16); }
+        else o += snprintf(b + o, sizeof b - (size_t)o, " #%d %.2f ms (%ux%u fmt %u, %u dr fs %016llx);", k, g_pacc[k] / g_pcnt[k], g_plast[k].w, g_plast[k].h, g_plast[k].fmt, g_plast[k].draws & 0xffff, (unsigned long long)g_plast[k].key); }
     { extern uint64_t g_nvn_discards[2]; static uint64_t pd0, pd1; o += snprintf(b + o, sizeof b - (size_t)o, " discards since: colour %llu, depth %llu", (unsigned long long)(g_nvn_discards[0] - pd0), (unsigned long long)(g_nvn_discards[1] - pd1)); pd0 = g_nvn_discards[0]; pd1 = g_nvn_discards[1]; }
     VKLOG("%s", b);
     {   // the frame's dispatches summed by their shader (a shader dispatched at several places of the frame counts once each)
@@ -1724,6 +1881,9 @@ static void slot_recycle(vksub_t *s) {   // the GPU has passed this slot's last 
     if (g_prereset < 0) { const char *e = getenv("DM_VK_X_NOPRERESET"); g_prereset = !(e && atoi(e)); }
     // Query results are consumed on the completion thread; a GPU fence alone must not allow their pools to be reset first.
     if (g_prereset || s->nocc) mtl_wait(s->fence, ~0ull); else wait_fence(s->fence);
+    // No earlier GPU consumer can still read this slot's mesh outputs. Rewind
+    // only here, never on a logical-queue or descriptor-cache epoch change.
+    s->mesh_arena.used = 0; s->mesh_arena.pp_half = 0;
     pthread_mutex_lock(&g_df_mu); dfree_t *df = s->df; int ndf = s->ndf; s->df = NULL; s->ndf = s->capdf = 0; pthread_mutex_unlock(&g_df_mu);   // the list taken whole: a game thread may add to it meanwhile
     for (int i = 0; i < ndf; i++) {
         dfree_t *d = &df[i];
@@ -1747,9 +1907,62 @@ static void slot_recycle(vksub_t *s) {   // the GPU has passed this slot's last 
 }
 static vksub_t *cur(void) { if (g_cur < 0) die("[vk] no open submission"); return &g_slot[g_cur]; }
 int vk_sub_open(void) { return g_cur >= 0; }
+vk_mesh_arena_t *vk_sub_mesh_arena(void) { return &cur()->mesh_arena; }
 uint64_t vk_gpu_mapped(void) { return kgsl_mapped(); }   // (gfx_vk_exec.c pool read marks' periodic line)
 // A long submission is recorded into several command buffers, submitted together in order: Adreno's driver refuses a command buffer past some size at
 // vkEndCommandBuffer (VK_ERROR_OUT_OF_HOST_MEMORY), which NEO's handheld frames reached at about the 712th draw. The caller has ended the render pass.
+// Experimental first-prefix split: ordinary producer commits are allowed, but
+// only the first graphics-containing physical submission may request one early
+// prefix for a logical frame. Replay may revisit older frames on another queue;
+// a ring collision with a newer frame fails closed instead of reopening it.
+// All callers hold g_sub_lock. No command scheduling or guest event is changed.
+enum { FIRST_PREFIX_FRAMES = 64 };
+typedef struct { uint64_t frame, graphics_serial; int occupied, early; } first_prefix_frame_t;
+static first_prefix_frame_t g_first_prefix[FIRST_PREFIX_FRAMES];
+static uint64_t g_replay_serial;
+uint32_t vk_first_prefix_draws(void) {
+    static int value = -1;
+    if (value < 0) {
+        const char *e = getenv("DM_VK_FIRST_PREFIX_DRAWS");
+        value = e ? atoi(e) : 0; if (value < 0) value = 0; if (value > 4096) value = 4096;
+        if (value) VKLOG("first graphics prefix: %d draws, at most one early prefix per replay frame (experimental DM_VK_FIRST_PREFIX_DRAWS)", value);
+    }
+    return (uint32_t)value;
+}
+static first_prefix_frame_t *first_prefix_frame(uint64_t frame) {
+    first_prefix_frame_t *p = &g_first_prefix[frame % FIRST_PREFIX_FRAMES];
+    if (p->occupied && p->frame != frame) {
+        if (p->frame > frame) return NULL;
+        *p = (first_prefix_frame_t){0};
+    }
+    if (!p->occupied) { p->occupied = 1; p->frame = frame; }
+    return p;
+}
+int vk_first_prefix_eligible(void) {
+    vksub_t *s = cur(); first_prefix_frame_t *p = first_prefix_frame(s->replay_frame);
+    if (!p) return 0;
+    if (!p->graphics_serial) p->graphics_serial = s->replay_serial;
+    if (p->graphics_serial != s->replay_serial || p->early || s->nmain_used != 1 || s->nmain_sent || s->cb_err) return 0;
+    const char *e = getenv("DM_VK_SUBMIT_SPLIT");
+    return !(e && !atoi(e));
+}
+static void first_prefix_sent(vksub_t *s) {
+    if (!vk_first_prefix_draws()) return;
+    first_prefix_frame_t *p = first_prefix_frame(s->replay_frame);
+    if (p) p->early = 1;   // includes an ordinary/compute early split before graphics
+}
+void vk_first_prefix_report(void) {
+    static unsigned reports;
+    vksub_t *s = cur();
+    if (!s->nmain_sent || (!s->cut_diag && reports >= 8)) return;
+    reports++;
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    uint64_t ns = (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+    VKLOG("first prefix frame %llu replay %llu: %d parts sent after %.3f ms",
+          (unsigned long long)s->replay_frame, (unsigned long long)s->replay_serial,
+          s->nmain_sent, (ns - s->t_begin) / 1e6);
+}
+// end first-prefix helpers
 static void part_sent(vksub_t *s) { if (!pass_times_on()) return; struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); uint64_t ns = (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; for (int i = s->nmain_sent; i < s->nmain_used; i++) s->part_ns[i] = ns; }   // (the chain line's part times)
 static int vk_cmd_split_(void);
 static void pools_readback_barrier(VkCommandBuffer cb);
@@ -1794,6 +2007,7 @@ static void sub_stats(const char *what, int part) {   // the submission so far: 
           (unsigned long long)(g_vkst.draws - g_sub0.draws), (unsigned long long)(g_vkst.passes - g_sub0.passes), (unsigned long long)(g_vkst.dispatches - g_sub0.dispatches), (unsigned long long)(g_vkst.pipes_built - g_sub0.pipes), (g_pipe_kgsl - g_sub0.pipe_kgsl) / 1048576.0, (unsigned long long)(g_set_new - g_sub0.sets),
           (unsigned long long)(g_pkg_n - g_sub0.pkg_n), (g_pkg_bytes - g_sub0.pkg_bytes) / 1048576.0, kgsl_mapped() / 1048576.0, g_sub0.kgsl / 1048576.0);
 }
+static VkFence feed_fence_take(void); static VkFence g_feed_last; static const void *g_feed_sub;   // (DM_VK_IDLE_FEED, below)
 static int vk_cmd_split_(void) {
     vksub_t *s = cur(); if (s->nmain_used >= MAIN_CBS || s->nup_used >= MAIN_CBS) { static int said; if (!said++) sub_stats("a long submission: no parts left, the rest goes in the last", s->nmain_used); return 0; }
     pools_readback_barrier(s->main);
@@ -1811,11 +2025,13 @@ static int vk_cmd_split_(void) {
         if (!s->cb_err) {
             VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, n, cbs, 0, NULL};
             vk_stage_flush();   // (staged uploads before the part that may read them)
-            pthread_mutex_lock(&g_vk_queue_mu); VkResult r = vkQueueSubmit(V.q, 1, &si, VK_NULL_HANDLE); pthread_mutex_unlock(&g_vk_queue_mu);
+            VkFence pf = VK_NULL_HANDLE; if (vk_feed_fence_want) { pf = feed_fence_take(); g_feed_last = pf; g_feed_sub = s; }
+            pthread_mutex_lock(&g_vk_queue_mu); VkResult r = vkQueueSubmit(V.q, 1, &si, pf); pthread_mutex_unlock(&g_vk_queue_mu);
             if (r) { if (r == VK_ERROR_DEVICE_LOST) vk_device_lost(r, "vkQueueSubmit (a part)"); die("[vk] vkQueueSubmit (part): %d (device lost?)", r); }
             sub_stats("a long submission: part sent early", s->nmain_used);
-            part_sent(s);
+            part_sent(s); if (!vk_feed_fence_want) g_feed_last = VK_NULL_HANDLE;
             s->nmain_sent = s->nmain_used;
+            first_prefix_sent(s);
             if (s->up_used) {   // the next part records its uploads into a fresh upload buffer
                 if (s->nup_used == s->nup_alloc) { VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, s->pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
                     VKCHK(vkAllocateCommandBuffers(V.dev, &ai, &s->ups[s->nup_alloc])); s->nup_alloc++; }
@@ -1837,9 +2053,45 @@ int g_cs_chain, g_cs_in_disp; static VkCommandBuffer g_cs_chain_cb; uint64_t g_c
 int vk_cs_game(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_CS_BARRIER"); v = !(e && !strcmp(e, "full")); if (!v) VKLOG("DM_VK_CS_BARRIER=full: a full barrier before and after every compute dispatch"); } return v; }
 void vk_cs_chain_open(VkCommandBuffer cb) { g_cs_chain = 1; g_cs_chain_cb = cb; }
 int vk_cs_chained(VkCommandBuffer cb) { return g_cs_chain && g_cs_chain_cb == cb; }
-static void cs_chain_close(VkCommandBuffer cb) { g_cs_chain = 0; if (cb == g_cs_chain_cb) { vk_img_barrier_all(cb); g_cs_closed++; } }
+static void cs_chain_close(VkCommandBuffer cb) {
+    g_cs_chain = 0;
+    if (cb == g_cs_chain_cb) {
+        static int nb = -1; if (nb < 0) { const char *e = getenv("DM_VK_CS_NARROW_BAR"); nb = e && atoi(e) > 0; }
+        if (nb) {
+            VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, NULL, 0, NULL);
+        } else {
+            vk_img_barrier_all(cb);
+        }
+        g_cs_closed++;
+    }
+}
 VkCommandBuffer vk_cmd_peek(void) { return cur()->main; }   // for a caller that records its own barriers and must not close a run of dispatches
+VkCommandBuffer vk_cmd_for_full_bar(void) { VkCommandBuffer m = cur()->main; if (g_cs_chain && !g_cs_in_disp) g_cs_chain = 0; return m; }   // caller immediately emits vk_img_barrier_all() (strict superset of cs_chain_close)
 VkCommandBuffer vk_cmd(void) { VkCommandBuffer m = cur()->main; if (g_cs_chain && !g_cs_in_disp) cs_chain_close(m); return m; }
+// DM_VK_IDLE_CUT (gfx_vk_exec.c begin_pass): the GPU has finished every commit and no part of the submission being recorded has gone yet, so it idles
+// until this submission's first part is sent (OoT village: the replay starts a frame when the game signals its frame event, right after the GPU's end of the frame before)
+int vk_gpu_drained(void) { vksub_t *s = cur(); return !s->nmain_sent && vk_fence_done() >= g_fence; }
+// DM_VK_IDLE_FEED=K (start-up; 1 = as before, only the first part): up to K early parts of a submission go while the GPU is drained, not only the first. A part sent while
+// feeding carries a fence of its own (a ring of FEED_FENCES); the GPU is drained again once every commit is done and that fence has signalled. Cause (2026-12-03, OoT
+// village, hold off): the replay starts the frame's first 200-300 KB node only when the game signals its frame event, and the first part (the shadow and mip passes) is a
+// few hundred microseconds of GPU work; the GPU then idled again until the rest of the node was recorded (~3 ms after the signal). Only the cut's timing changes: the same
+// commands, in the same order, in more parts. vk_cmd_split_ attaches the fence when vk_feed_fence_want is set by the caller for that one cut
+enum { FEED_FENCES = 16 };
+static VkFence g_feed_fence[FEED_FENCES]; static unsigned g_feed_next; static int g_feed_used[FEED_FENCES];
+int vk_feed_fence_want;
+static VkFence feed_fence_take(void) {   // a fence not in use: never submitted, or signalled (so its submission was made and is done); none when the next is still pending
+    unsigned i = g_feed_next % FEED_FENCES;
+    if (!g_feed_fence[i]) { VkFenceCreateInfo ci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0}; if (vkCreateFence(V.dev, &ci, NULL, &g_feed_fence[i])) { g_feed_fence[i] = VK_NULL_HANDLE; return VK_NULL_HANDLE; } }
+    else if (g_feed_used[i]) { if (vkGetFenceStatus(V.dev, g_feed_fence[i]) != VK_SUCCESS || vkResetFences(V.dev, 1, &g_feed_fence[i])) { g_feed_next++; return VK_NULL_HANDLE; } }
+    g_feed_used[i] = 1; g_feed_next++; return g_feed_fence[i];
+}
+int vk_gpu_feed_drained(void) {   // nothing committed still running, and the last part sent while feeding (if any part of this submission was sent) has completed
+    vksub_t *s = cur(); if (vk_fence_done() < g_fence) return 0;
+    if (!s->nmain_sent) return 1;
+    if (g_feed_sub != (const void *)s || !g_feed_last) return 0;   // a part went without a feeding fence: its progress is unknown
+    return vkGetFenceStatus(V.dev, g_feed_last) == VK_SUCCESS;
+}
 int vk_cmd_parts_left(void) { vksub_t *s = cur(); return MAIN_CBS - (s->nmain_used > s->nup_used ? s->nmain_used : s->nup_used); }   // parts vk_cmd_split can still begin (gfx_vk_exec.c pass splits)
 uint64_t g_up_gen;   // upload command buffers begun (gfx_vk_tex.c lin_copy: once per upload buffer)
 VkCommandBuffer vk_upload_cmd(void) {
@@ -1847,7 +2099,10 @@ VkCommandBuffer vk_upload_cmd(void) {
     if (!s->up_used) { VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT}; VKCHK(vkBeginCommandBuffer(s->up, &bi)); s->up_used = 1; g_up_gen++; }
     return s->up;
 }
+static __thread vk_native_arena *g_native_arena;
+static void *native_arena_scratch(vk_native_arena *, VkDeviceSize, VkDeviceSize, VkBuffer *, VkDeviceSize *);
 void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize *off) {
+    if (g_native_arena) return native_arena_scratch(g_native_arena, n, align, buf, off);
     vksub_t *s = cur(); if (!align) align = 16;
     for (int i = 0; i < s->nblk; i++) {
         scratch_blk *b = &s->blk[i]; VkDeviceSize o = (b->used + align - 1) & ~(align - 1);
@@ -1869,6 +2124,111 @@ void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize
     { VkDeviceSize t = 0; for (int i = 0; i < s->nblk; i++) t += s->blk[i].size; static VkDeviceSize last; if (t >= last + (256u << 20)) { last = t; VKLOG("scratch: %.0f MB of blocks in this submission's slot (%d blocks; the latest %.1f MB)", t / 1048576.0, s->nblk, b->size / 1048576.0); } }
     return b->p;
 }
+// Native artifacts own their allocations, independently of recycled submission slots.
+// The lowering thread selects a fresh arena once, seals it at end, then only uses and retires it.
+// BEGIN native arena lifetime (also exercised by the offline lifetime harness)
+typedef struct { VkDescriptorPool pool; VkDescriptorSetLayout layout; uint32_t used, capacity; } native_dp;
+struct vk_native_arena {
+    scratch_blk *blk; uint32_t nblk, capblk;
+    native_dp *dp; uint32_t ndp, capdp;
+    uint64_t bytes, last_use;
+    unsigned selected, sealed, retired;
+    struct vk_native_arena *next;
+};
+static pthread_mutex_t g_native_mu = PTHREAD_MUTEX_INITIALIZER;
+static vk_native_arena *g_native_retired;
+static void native_arena_free(vk_native_arena *a) {
+    for (uint32_t i = 0; i < a->ndp; i++) vkDestroyDescriptorPool(V.dev, a->dp[i].pool, NULL);
+    for (uint32_t i = 0; i < a->nblk; i++) {
+        vkUnmapMemory(V.dev, a->blk[i].m);
+        vkDestroyBuffer(V.dev, a->blk[i].b, NULL);
+        vkFreeMemory(V.dev, a->blk[i].m, NULL);
+    }
+    free(a->dp); free(a->blk); free(a);
+}
+static void native_arena_collect(void) {
+    uint64_t done = vk_fence_done(); vk_native_arena *ready = NULL;
+    pthread_mutex_lock(&g_native_mu);
+    for (vk_native_arena **p = &g_native_retired; *p;) {
+        vk_native_arena *a = *p;
+        if (a->last_use > done) { p = &a->next; continue; }
+        *p = a->next; a->next = ready; ready = a;
+    }
+    pthread_mutex_unlock(&g_native_mu);
+    while (ready) { vk_native_arena *a = ready; ready = a->next; native_arena_free(a); }
+}
+vk_native_arena *vk_native_arena_create(void) {
+    native_arena_collect();
+    vk_native_arena *a = calloc(1, sizeof *a);
+    if (a) a->bytes = sizeof *a;
+    return a;
+}
+int vk_native_arena_begin(vk_native_arena *a) {
+    if (!a || g_native_arena) return 0;
+    pthread_mutex_lock(&g_native_mu);
+    int ok = !a->selected && !a->sealed && !a->retired;
+    if (ok) { a->selected = 1; g_native_arena = a; }
+    pthread_mutex_unlock(&g_native_mu);
+    return ok;
+}
+void vk_native_arena_end(vk_native_arena *a) {
+    if (!a || g_native_arena != a) die("[vk] native arena ended outside its lowering thread");
+    pthread_mutex_lock(&g_native_mu);
+    a->selected = 0; a->sealed = 1; g_native_arena = NULL;
+    pthread_mutex_unlock(&g_native_mu);
+}
+int vk_native_arena_active(void) { return g_native_arena != NULL; }
+uint64_t vk_native_arena_bytes(const vk_native_arena *a) { return a ? a->bytes : 0; }
+void vk_native_arena_use(vk_native_arena *a, uint64_t fence) {
+    if (!a) return;
+    pthread_mutex_lock(&g_native_mu);
+    if (!a->sealed || a->retired) die("[vk] native arena used before sealing or after retirement");
+    if (fence > a->last_use) a->last_use = fence;
+    pthread_mutex_unlock(&g_native_mu);
+}
+void vk_native_arena_destroy(vk_native_arena *a) {
+    if (!a) return;
+    pthread_mutex_lock(&g_native_mu);
+    if (a->selected || a->retired) die("[vk] native arena destroyed while selected or already retired");
+    a->retired = 1; a->next = g_native_retired; g_native_retired = a;
+    pthread_mutex_unlock(&g_native_mu);
+    native_arena_collect();
+}
+static void *native_arena_scratch(vk_native_arena *a, VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize *off) {
+    if (!align) align = 16;
+    if ((align & (align - 1)) || n > UINT64_MAX - 0xfff) die("[vk] invalid native scratch size/alignment");
+    if (!n) n = 1;
+    for (uint32_t i = 0; i < a->nblk; i++) {
+        scratch_blk *b = &a->blk[i];
+        if (b->used > UINT64_MAX - (align - 1)) continue;
+        VkDeviceSize o = (b->used + align - 1) & ~(align - 1);
+        if (o <= b->size && n <= b->size - o) { b->used = o + n; *buf = b->b; *off = o; return b->p + o; }
+    }
+    if (a->nblk == a->capblk) {
+        uint32_t cap = a->capblk ? a->capblk * 2 : 4;
+        scratch_blk *blk = realloc(a->blk, (size_t)cap * sizeof *blk);
+        if (!blk) die("[vk] native scratch block list allocation");
+        a->bytes += (uint64_t)(cap - a->capblk) * sizeof *blk; a->blk = blk; a->capblk = cap;
+    }
+    scratch_blk *b = &a->blk[a->nblk++]; memset(b, 0, sizeof *b);
+    // Most owned lists hold only one or two draws. Start at 4 KiB, then double up to
+    // 64 KiB; large individual allocations still get their own page-rounded block.
+    VkDeviceSize base = 4096;
+    if (a->nblk > 1) { VkDeviceSize prev = a->blk[a->nblk - 2].size; base = prev >= 32768 ? 65536 : 2 * prev; }
+    b->size = n > base ? (n + 0xfff) & ~0xfffull : base;
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, b->size, POOL_USAGE, VK_SHARING_MODE_EXCLUSIVE};
+    VKCHK(vkCreateBuffer(V.dev, &bi, NULL, &b->b));
+    VkMemoryRequirements req; vkGetBufferMemoryRequirements(V.dev, b->b, &req);
+    BDA_ALLOC_FLAGS(NULL);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, bda_next, req.size, vk_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
+    vk_mem_tag = "native"; VKCHK(vkAllocateMemory(V.dev, &ai, NULL, &b->m)); vk_mem_tag = NULL;
+    VKCHK(vkBindBufferMemory(V.dev, b->b, b->m, 0));
+    void *m; VKCHK(vkMapMemory(V.dev, b->m, 0, VK_WHOLE_SIZE, 0, &m)); b->p = m;
+    a->bytes += req.size; b->used = n; *buf = b->b; *off = 0;
+    return b->p;
+}
+// END native arena lifetime
+
 // ---------------- bounded staging (vk_stage_*) ----------------
 // A scene's first texture uploads can run to gigabytes in one submission (Nintendo Switch 2 Welcome Tour's first scene after the title), each a scratch allocation
 // that lives until the submission completes: the staging alone was as much memory as the images. Past DM_VK_SCRATCH_MAX_MB (default 256; 0 = never) of scratch in
@@ -2024,25 +2384,42 @@ static imgblk *img_block_new(int c, uint32_t type) {   // a block of the class, 
 // one pool, so their images are made again every present (evict_overlaps): about one of over 2 MB a present, whose vkAllocateMemory took about 1.7 ms on the Odin 3
 // (12,467 of them in 12 minutes, 15 s). A new image is cleared before its first use (gfx_vk_tex.c), so what the memory held does not show
 enum { IMG_SPARES = 8, IMG_SPARE_MAX = 16 << 20 };
-static struct { VkDeviceMemory m; VkDeviceSize size; uint32_t type; } g_img_spare[IMG_SPARES]; static int g_img_spare_next;   // (under g_imgblk_mu)
+// DM_VK_IMG_SPARES (start-up; default 32, 8 = as before), DM_VK_IMG_SPARE_MAX_MB (default 40; 16 before) and DM_VK_IMG_SPARE_MB (default 96, the spares' bytes at most):
+// Ocarina of Time's render targets made again every present (2560x1440 at 14.8 MB, several a frame, each freed only once the GPU is done with it) outran 8 spares, and their
+// kernel allocations on the replay thread were 7.7% of its time in a Kokiri walk (1.6 s in 72 s; Odin 3, 2026-11-28). The oldest spare goes first when they are over either cap
+enum { IMG_SPARES_CAP = 64 };
+static struct { VkDeviceMemory m; VkDeviceSize size; uint32_t type; uint64_t age; } g_img_spare[IMG_SPARES_CAP]; static int g_img_spare_next; static uint64_t g_spare_age, g_spare_bytes, g_spare_hits, g_own_sync, g_own_sync_b;   // (under g_imgblk_mu)
+static int g_spares_n = -1; static VkDeviceSize g_spare_max, g_spare_cap;
+static void spare_cfg(void) { if (g_spares_n >= 0) return; const char *e = getenv("DM_VK_IMG_SPARES"); int n = e ? atoi(e) : 32; g_spares_n = n < 1 ? 1 : n > IMG_SPARES_CAP ? IMG_SPARES_CAP : n;
+    e = getenv("DM_VK_IMG_SPARE_MAX_MB"); g_spare_max = (VkDeviceSize)(e ? atol(e) : 40) << 20; e = getenv("DM_VK_IMG_SPARE_MB"); g_spare_cap = (VkDeviceSize)(e ? atol(e) : 96) << 20; }   // (96 MB: 320 raised Ocarina of Time's peak RSS by about 100 MB, 2026-11-28)
+// a memory into the spares (under g_imgblk_mu): the memories to free after the lock go to out (at most IMG_SPARES_CAP + 1), their number returned
+static int spare_put(VkDeviceMemory m, VkDeviceSize size, uint32_t type, VkDeviceMemory *out) {
+    spare_cfg(); int nout = 0, i = 0; while (i < g_spares_n && g_img_spare[i].m) i++;
+    if (i == g_spares_n) { int o = 0; for (int j = 1; j < g_spares_n; j++) if (g_img_spare[j].age < g_img_spare[o].age) o = j; out[nout++] = g_img_spare[o].m; g_spare_bytes -= g_img_spare[o].size; g_img_spare[o].m = VK_NULL_HANDLE; i = o; }
+    g_img_spare[i].m = m; g_img_spare[i].size = size; g_img_spare[i].type = type; g_img_spare[i].age = ++g_spare_age; g_spare_bytes += size;
+    while (g_spare_bytes > g_spare_cap) { int o = -1; for (int j = 0; j < g_spares_n; j++) if (g_img_spare[j].m && j != i && (o < 0 || g_img_spare[j].age < g_img_spare[o].age)) o = j;
+        if (o < 0) break; out[nout++] = g_img_spare[o].m; g_spare_bytes -= g_img_spare[o].size; g_img_spare[o].m = VK_NULL_HANDLE; }
+    return nout;
+}
 static struct { VkDeviceMemory m; VkDeviceSize size; uint32_t type; } *g_img_own; static int g_img_own_n, g_img_own_cap;   // images' memories of their own in use (under g_imgblk_mu)
 static VkDeviceMemory img_own_note(VkDeviceMemory m, VkDeviceSize size, uint32_t type) {
-    if (!m || size > IMG_SPARE_MAX) return m;
+    spare_cfg(); if (!m || size > g_spare_max) return m;
     pthread_mutex_lock(&g_imgblk_mu);
     if (g_img_own_n == g_img_own_cap) { int nc = g_img_own_cap ? g_img_own_cap * 2 : 256; void *np = realloc(g_img_own, (size_t)nc * sizeof *g_img_own); if (np) { g_img_own = np; g_img_own_cap = nc; } }
     if (g_img_own_n < g_img_own_cap) { g_img_own[g_img_own_n].m = m; g_img_own[g_img_own_n].size = size; g_img_own[g_img_own_n].type = type; g_img_own_n++; }
     pthread_mutex_unlock(&g_imgblk_mu); return m;
 }
 void img_own_free_(VkDeviceMemory m) {   // (the GPU is past its image's last use: the deferred free)
-    VkDeviceMemory old = m; pthread_mutex_lock(&g_imgblk_mu);
+    VkDeviceMemory fr[IMG_SPARES_CAP + 2]; int nfr = 1; fr[0] = m; pthread_mutex_lock(&g_imgblk_mu);
     int k = 0; while (k < g_img_own_n && g_img_own[k].m != m) k++;
-    if (k < g_img_own_n) { int i = 0; while (i < IMG_SPARES && g_img_spare[i].m) i++;
-        if (i == IMG_SPARES) { i = g_img_spare_next; g_img_spare_next = (i + 1) % IMG_SPARES; old = g_img_spare[i].m; } else old = VK_NULL_HANDLE;
-        g_img_spare[i].m = m; g_img_spare[i].size = g_img_own[k].size; g_img_spare[i].type = g_img_own[k].type; g_img_own[k] = g_img_own[--g_img_own_n];
-        static uint64_t n; n++; if (!(n & (n - 1))) VKLOG("image memory: %llu freed memories of their own kept as spares so far", (unsigned long long)n); }
-    pthread_mutex_unlock(&g_imgblk_mu); if (old) vkFreeMemory(V.dev, old, NULL);
+    if (k < g_img_own_n) { nfr = spare_put(m, g_img_own[k].size, g_img_own[k].type, fr); g_img_own[k] = g_img_own[--g_img_own_n];
+        static uint64_t n; n++; if (!(n & (n - 1))) VKLOG("image memory: %llu freed memories of their own kept as spares so far (%d spares of up to %llu MB, %llu MB in all at most; %llu MB held now; %llu taken, %llu allocated on the recording thread, %llu MB)",
+            (unsigned long long)n, g_spares_n, (unsigned long long)(g_spare_max >> 20), (unsigned long long)(g_spare_cap >> 20), (unsigned long long)(g_spare_bytes >> 20), (unsigned long long)g_spare_hits, (unsigned long long)g_own_sync, (unsigned long long)(g_own_sync_b >> 20)); }
+    pthread_mutex_unlock(&g_imgblk_mu); for (int i = 0; i < nfr; i++) if (fr[i]) vkFreeMemory(V.dev, fr[i], NULL);
 }
 static struct { int state, cls, failed, thread; uint32_t type; VkDeviceSize size; } g_ia;   // state 1: the helper has a request
+static uint64_t g_ia_done, g_ia_ahead, g_own_ahead;   // the helper's finished requests (the pool tables' soft fills try again after one); blocks it made ahead (DM_VK_IMG_AHEAD)
+uint64_t vk_image_memory_done_seq(void) { return __atomic_load_n(&g_ia_done, __ATOMIC_ACQUIRE); }
 static pthread_mutex_t g_ia_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_ia_cv = PTHREAD_COND_INITIALIZER;
 static __thread int t_img_soft, t_img_soft_failed;
 void vk_image_memory_soft(int on) { t_img_soft = on; t_img_soft_failed = 0; }
@@ -2055,14 +2432,25 @@ static void *img_alloc_main(void *arg) { (void)arg;
         if (c >= 0) { imgblk *b = img_block_new(c, type); if (b) { pthread_mutex_lock(&g_imgblk_mu); b->next = g_imgblk[c]; g_imgblk[c] = b; pthread_mutex_unlock(&g_imgblk_mu); ok = 1; } }
         else { VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, size, type}; VkDeviceMemory m;
             vk_mem_tag = "image"; VkResult r = vkAllocateMemory(V.dev, &ai, NULL, &m); vk_mem_tag = NULL;
-            if (!r) { pthread_mutex_lock(&g_imgblk_mu); int i = 0; while (i < IMG_SPARES && g_img_spare[i].m) i++;
-                if (i == IMG_SPARES) { i = g_img_spare_next; g_img_spare_next = (i + 1) % IMG_SPARES; old = g_img_spare[i].m; }
-                g_img_spare[i].m = m; g_img_spare[i].size = size; g_img_spare[i].type = type; pthread_mutex_unlock(&g_imgblk_mu); ok = 1; } }
-        if (old) vkFreeMemory(V.dev, old, NULL);   // (never bound)
+            if (!r) { VkDeviceMemory fr[IMG_SPARES_CAP + 2]; pthread_mutex_lock(&g_imgblk_mu); int nfr = spare_put(m, size, type, fr); pthread_mutex_unlock(&g_imgblk_mu);
+                for (int i = 0; i < nfr; i++) if (fr[i]) vkFreeMemory(V.dev, fr[i], NULL); ok = 1; } }   // (the ones that went: never bound)
+        if (old) vkFreeMemory(V.dev, old, NULL);
         if (!ok) VKLOG("image memory helper: an allocation failed (%s); soft requests fail from now on", c >= 0 ? "block" : "memory of its own");
         pthread_mutex_lock(&g_ia_mu); if (!ok) g_ia.failed = 1; __atomic_store_n(&g_ia.state, 0, __ATOMIC_RELEASE); pthread_mutex_unlock(&g_ia_mu);
+        __atomic_add_fetch(&g_ia_done, 1, __ATOMIC_RELEASE);
     }
     return NULL;
+}
+// DM_VK_IMG_AHEAD (start-up, default on; 0 = as before): when an image takes one of the last free slots of its size class, the helper makes the class's next block in the
+// background, so the next image of that size takes a slot instead of a kernel allocation on the replay thread (a 32 MB block took up to 16 ms there). Only while the helper is idle
+static void img_ahead_request(int c, uint32_t type) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_IMG_AHEAD"); on = !(e && *e == '0'); }
+    if (!on) return;
+    pthread_mutex_lock(&g_ia_mu);
+    if (!g_ia.thread) { pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); if (pthread_create(&t, &a, img_alloc_main, NULL)) g_ia.failed = 1; else g_ia.thread = 1; pthread_attr_destroy(&a); }
+    if (!g_ia.failed && !g_ia.state) { g_ia.cls = c; g_ia.type = type; g_ia.size = 0; __atomic_store_n(&g_ia.state, 1, __ATOMIC_RELEASE); pthread_cond_signal(&g_ia_cv); g_ia_ahead++;
+        if (!(g_ia_ahead & (g_ia_ahead - 1))) VKLOG("image memory: %llu blocks made ahead by the helper so far (DM_VK_IMG_AHEAD)", (unsigned long long)g_ia_ahead); }
+    pthread_mutex_unlock(&g_ia_mu);
 }
 static VkDeviceMemory img_soft_request(int c, uint32_t type, VkDeviceSize size) {   // the helper allocates it (when it is free); fails for now
     pthread_mutex_lock(&g_ia_mu);
@@ -2071,16 +2459,39 @@ static VkDeviceMemory img_soft_request(int c, uint32_t type, VkDeviceSize size) 
     else { t_img_soft_failed = 1; if (!g_ia.state) { g_ia.cls = c; g_ia.type = type; g_ia.size = size; __atomic_store_n(&g_ia.state, 1, __ATOMIC_RELEASE); pthread_cond_signal(&g_ia_cv); } }
     pthread_mutex_unlock(&g_ia_mu); return VK_NULL_HANDLE;
 }
+static VkDeviceMemory vk_image_memory_(const VkMemoryRequirements *req, uint32_t type, VkDeviceSize *off, void **sub);
+// DM_VK_IMG_OWN_AHEAD (start-up, default on; 0 = as before): when an image takes a memory of its own (a spare of its size, or a kernel allocation on the recording
+// thread), the helper makes one more of that size into the spares in the background, so the next image of the size (render targets made again every few presents)
+// takes a spare instead of a kernel allocation on the replay (Ocarina of Time's sword spot: 861 of them in a session, 3.9 GB, in the village's first-bind frames
+// 20-30 ms; 2026-11-30). The spares keep their cap (DM_VK_IMG_SPARE_MB): one made ahead pushes the oldest out. Only while the helper is idle, and sizes up to
+// the spares' largest (DM_VK_IMG_SPARE_MAX_MB)
+static void img_own_ahead(uint32_t type, VkDeviceSize size) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_IMG_OWN_AHEAD"); on = !(e && *e == '0'); }
+    spare_cfg(); if (!on || size > g_spare_max || t_img_soft) return;
+    pthread_mutex_lock(&g_ia_mu);
+    if (!g_ia.thread) { pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); if (pthread_create(&t, &a, img_alloc_main, NULL)) g_ia.failed = 1; else g_ia.thread = 1; pthread_attr_destroy(&a); }
+    if (!g_ia.failed && !g_ia.state) { g_ia.cls = -1; g_ia.type = type; g_ia.size = size; __atomic_store_n(&g_ia.state, 1, __ATOMIC_RELEASE); pthread_cond_signal(&g_ia_cv); g_own_ahead++;
+        if (!(g_own_ahead & (g_own_ahead - 1))) VKLOG("image memory: %llu memories of their own made ahead by the helper so far (DM_VK_IMG_OWN_AHEAD)", (unsigned long long)g_own_ahead); }
+    pthread_mutex_unlock(&g_ia_mu);
+}
+// DM_VK_PROF_SLOW: the time a submission spent getting image memory (kernel allocations made on the recording thread), prof2[5]
 VkDeviceMemory vk_image_memory(const VkMemoryRequirements *req, uint32_t type, VkDeviceSize *off, void **sub) {
+    extern int g_prof_on; extern uint64_t g_prof2_ns[8]; struct timespec a, b; if (g_prof_on) clock_gettime(CLOCK_MONOTONIC, &a);
+    VkDeviceMemory m = vk_image_memory_(req, type, off, sub);
+    if (g_prof_on) { clock_gettime(CLOCK_MONOTONIC, &b); __atomic_add_fetch(&g_prof2_ns[5], (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)), __ATOMIC_RELAXED); }
+    return m;
+}
+static VkDeviceMemory vk_image_memory_(const VkMemoryRequirements *req, uint32_t type, VkDeviceSize *off, void **sub) {
     *off = 0; *sub = NULL; t_img_soft_failed = 0;
     int c = 0; while (c < IMG_CLASSES && img_class_size(c) < req->size) c++;
     if (c == IMG_CLASSES || req->size > IMG_SLOT_MAX || req->alignment > 4096) {   // memory of its own
         VkDeviceMemory m = VK_NULL_HANDLE;
-        pthread_mutex_lock(&g_imgblk_mu); for (int i = 0; i < IMG_SPARES; i++) if (g_img_spare[i].m && g_img_spare[i].size == req->size && g_img_spare[i].type == type) { m = g_img_spare[i].m; g_img_spare[i].m = VK_NULL_HANDLE; break; }
-        pthread_mutex_unlock(&g_imgblk_mu); if (m) return img_own_note(m, req->size, type);
+        spare_cfg(); int left = 0; pthread_mutex_lock(&g_imgblk_mu); for (int i = 0; i < g_spares_n; i++) if (g_img_spare[i].m && g_img_spare[i].size == req->size && g_img_spare[i].type == type) { if (!m) { m = g_img_spare[i].m; g_img_spare[i].m = VK_NULL_HANDLE; g_spare_bytes -= req->size; g_spare_hits++; } else { left = 1; break; } }
+        if (!m && !t_img_soft) { g_own_sync++; g_own_sync_b += req->size; }
+        pthread_mutex_unlock(&g_imgblk_mu); if (m) { if (!left) img_own_ahead(type, req->size); return img_own_note(m, req->size, type); }
         if (t_img_soft) return img_soft_request(-1, type, req->size);
         VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req->size, type};
-        vk_mem_tag = "image"; VkResult r = vkAllocateMemory(V.dev, &ai, NULL, &m); vk_mem_tag = NULL; return r ? VK_NULL_HANDLE : img_own_note(m, req->size, type);
+        vk_mem_tag = "image"; VkResult r = vkAllocateMemory(V.dev, &ai, NULL, &m); vk_mem_tag = NULL; if (!r) img_own_ahead(type, req->size); return r ? VK_NULL_HANDLE : img_own_note(m, req->size, type);
     }
     pthread_mutex_lock(&g_imgblk_mu);
     imgblk *b = g_imgblk[c]; while (b && (b->type != type || !b->nfree)) b = b->next;
@@ -2091,7 +2502,9 @@ VkDeviceMemory vk_image_memory(const VkMemoryRequirements *req, uint32_t type, V
     }
     uint32_t i = 0; while (!b->bits[i >> 6]) i += 64; i += (uint32_t)__builtin_ctzll(b->bits[i >> 6]);
     b->bits[i >> 6] &= ~(1ull << (i & 63)); b->nfree--;
+    int ahead = 0; if (b->nfree < 4 && (VkDeviceSize)b->nslot * img_class_size(c) <= (8u << 20)) { uint32_t fr = 0; for (imgblk *o = g_imgblk[c]; o; o = o->next) if (o->type == type) fr += o->nfree; ahead = fr < 4; }   // (DM_VK_IMG_AHEAD)   // (blocks up to 8 MB only: a 32 MB block made ahead may stay mostly empty)
     pthread_mutex_unlock(&g_imgblk_mu);
+    if (ahead) img_ahead_request(c, type);
     imgsub *s = malloc(sizeof *s); s->b = b; s->slot = i; *sub = s; *off = (VkDeviceSize)i * img_class_size(c);
     return b->m;
 }
@@ -2199,7 +2612,41 @@ int vk_alloc_sets_owned(VkDescriptorSetLayout l, int n, VkDescriptorSet *out) {
     if (vkAllocateDescriptorSets(V.dev, &ai, out)) { vkDestroyDescriptorPool(V.dev, dp, NULL); return 0; }
     return 1;
 }
+// BEGIN native arena descriptors (also exercised by the offline lifetime harness)
+static VkDescriptorSet native_arena_alloc_set(vk_native_arena *a, VkDescriptorSetLayout l) {
+    native_dp *p = NULL;
+    for (uint32_t i = a->ndp; i > 0; i--) if (a->dp[i - 1].layout == l && a->dp[i - 1].used < a->dp[i - 1].capacity) { p = &a->dp[i - 1]; break; }
+    if (!p) {
+        uint32_t need[DP_TYPES] = {0};
+        pthread_mutex_lock(&g_dsl_mu); const uint32_t *found = nvn_hm_get(&g_dsl_need, &l);
+        if (found) memcpy(need, found, sizeof need);
+        pthread_mutex_unlock(&g_dsl_mu);
+        if (!found) die("[vk] native arena descriptor layout was not registered");
+        uint64_t count = 0; for (int t = 0; t < DP_TYPES; t++) count += need[t];
+        uint32_t capacity = count <= 256 ? 2 : 1;
+        VkDescriptorPoolSize sz[DP_TYPES]; uint32_t nz = 0;
+        for (int t = 0; t < DP_TYPES; t++) if (need[t]) sz[nz++] = (VkDescriptorPoolSize){(VkDescriptorType)t, need[t] * capacity};
+        if (a->ndp == a->capdp) {
+            uint32_t cap = a->capdp ? 2 * a->capdp : 4;
+            native_dp *dp = realloc(a->dp, (size_t)cap * sizeof *dp);
+            if (!dp) die("[vk] native descriptor pool list allocation");
+            a->bytes += (uint64_t)(cap - a->capdp) * sizeof *dp; a->dp = dp; a->capdp = cap;
+        }
+        p = &a->dp[a->ndp++];
+        VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, g_uab ? VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT : 0, capacity, nz, sz};
+        *p = (native_dp){.layout = l, .capacity = capacity};
+        VKCHK(vkCreateDescriptorPool(V.dev, &pi, NULL, &p->pool));
+        // Vulkan does not expose a pool's allocation size. Budget conservatively for Turnip:
+        // 256 bytes per descriptor, 256 per set, plus one 4 KiB backing/allocation granule.
+        a->bytes += 4096 + (count * 256 + 256) * capacity;
+    }
+    VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, p->pool, 1, &l}; VkDescriptorSet set;
+    g_desc_alloc_calls++; VKCHK(vkAllocateDescriptorSets(V.dev, &ai, &set)); g_desc_alloc_sets++; p->used++;
+    return set;
+}
+// END native arena descriptors
 VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout l) {
+    if (g_native_arena) return native_arena_alloc_set(g_native_arena, l);
     if (!g_desc_timing) return descriptor_alloc_set(cur(), l);
     uint64_t start = mem_diag_ns(); VkDescriptorSet set = descriptor_alloc_set(cur(), l);
     g_desc_alloc_ns += mem_diag_ns() - start;
@@ -2210,6 +2657,7 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout l) {
 // lease before its caller rewrites descriptors. A cached handle alone is insufficient: the driver
 // may recycle it after a pool is destroyed. Only completed-slot, unused sets can be claimed.
 uint64_t vk_descriptor_lease(VkDescriptorSet set, int rewrite) {
+    if (g_native_arena) return 0;   // slot leases never own artifact descriptors
     vksub_t *s = cur();
     for (int i = 0; i < s->ndpx && i < DPX_KEEP; i++) if (s->dpx[i].set == set && s->dpx[i].used) {
         if (rewrite) { s->dpx[i].lease = ++g_descriptor_lease; s->dpx[i].cached = 0; }
@@ -2219,6 +2667,7 @@ uint64_t vk_descriptor_lease(VkDescriptorSet set, int rewrite) {
     return 0;
 }
 int vk_descriptor_claim(VkDescriptorSet set, uint64_t lease) {
+    if (g_native_arena) return 0;
     if (!lease || !descriptor_large_reuse()) return 0;
     vksub_t *s = cur();
     for (int i = 0; i < s->ndpx && i < DPX_KEEP; i++) {
@@ -2243,12 +2692,10 @@ int vk_occ_counting(void) { return g_occ_counting; }   // query effects outlive 
 // DM_VK_OCCLUSION=0 (start-up; after droidplay-core 7b36952d3): no occlusion queries are recorded. Every stretch of draws between two samples-passed reports counts as one
 // sample, so every condition on such a report draws: what the queries themselves cost against what their culling saves (a diagnostic until measured for a game)
 static int occ_mode(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_OCCLUSION"); v = !(e && *e == '0'); if (!v) VKLOG("DM_VK_OCCLUSION=0: no occlusion queries; every draw stretch counts as one sample passed"); } return v; }
-void vk_occ_draw(void) {
-    if (!g_occ_counting) return;
-    uintptr_t site = (uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0));
-    g_occ_last_site = site;
-    if (g_occ_active != -1) { if (g_occ_draw_calls != UINT32_MAX) g_occ_draw_calls++; return; }
-    g_occ_first_site = site; g_occ_draw_calls = 1;
+int vk_occ_queries_on(void) { return occ_mode(); }
+static void occ_prepare(uintptr_t site) {
+    if (!g_occ_counting || g_occ_active != -1) return;
+    g_occ_first_site = site; g_occ_last_site = site; g_occ_draw_calls = 0;
     if (!occ_mode()) { g_occ_active = -2; return; }   // DM_VK_OCCLUSION=0: the stretch is counted with no query
     vksub_t *s = cur(); int q = s->nocc, block = q / OCC_BLOCK;
     typeof(s->occ[0]) *trace = &s->occ[s->nmain_used - 1];
@@ -2269,6 +2716,27 @@ void vk_occ_draw(void) {
     }
     g_occ_active = s->nocc++;
     vkCmdBeginQuery(s->main, s->oq[block], (uint32_t)(q % OCC_BLOCK), V.has_occ_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+}
+void vk_occ_draw(void) {
+    { extern void vk_tsg_draw(void) __attribute__((weak)); if (vk_tsg_draw) vk_tsg_draw(); }   // DM_VK_TS_GROUP (gfx_vk_exec.c)
+    if (!g_occ_counting) return;
+    uintptr_t site = (uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0));
+    occ_prepare(site);if(!g_occ_draw_calls)g_occ_first_site=site;g_occ_last_site=site;
+    if(g_occ_draw_calls!=UINT32_MAX)g_occ_draw_calls++;
+}
+void vk_occ_native_prepare(void) {
+    // In the diagnostic no-query mode, beginning a fake segment already counts
+    // one sample. Defer that until a draw actually executes, just as vk_occ_draw.
+    if(g_occ_counting&&!occ_mode())return;
+    occ_prepare((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)));
+}
+void vk_occ_native_draws(uint32_t count) {
+    if(!g_occ_counting||!count)return;
+    uintptr_t site=(uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0));
+    if(g_occ_active==-1){if(occ_mode())die("[vk] native draws without a prepared samples segment");occ_prepare(site);}
+    if(!g_occ_draw_calls)g_occ_first_site=site;
+    g_occ_last_site=site;
+    g_occ_draw_calls=count>UINT32_MAX-g_occ_draw_calls?UINT32_MAX:g_occ_draw_calls+count;
 }
 void vk_occ_end(void) {
     if (g_occ_active == -2) { post((post_op){.kind = 3, .v = (uint32_t)(cur()->nmain_used - 1), .q = -1}); g_occ_active = -1; return; }   // (one sample: occ_complete)
@@ -2358,6 +2826,8 @@ void mtl_sub_begin(void) {
     // for the one before to finish on the GPU, which kept the replay of a frame from overlapping the GPU work of the last)
     static int next; g_cur = next; next = (next + 1) % NSLOT; vksub_t *s = &g_slot[g_cur];
     slot_recycle(s);
+    s->replay_frame = vk_frame_current(); s->replay_serial = ++g_replay_serial;
+    native_arena_collect();
     vk_pool_mark_fold();   // DM_VK_POOL_MARK: the texture IDs the shaders read so far, at each submission's start
     cut_stats_begin(s);
     { const char *e = getenv("DM_VK_DESC_TIMING"); g_desc_timing = e && atoi(e); }
@@ -2441,9 +2911,9 @@ void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) {
 // before nearly every draw: NEO had about 145 passes for 148 draws a frame). NVN applies the update in command order, so a draw after it whose uniform
 // binding overlaps it reads a shadow: memory with the deferred updates applied in order (vk_ubd_shadow). The real copies are made in order when a pass
 // ends anyway, and at the end of the submission (vk_ubd_land), so later passes, copies, dispatches and the CPU see them as before.
-typedef struct { uint64_t lo, hi; VkBuffer sb; VkDeviceSize so; const uint8_t *p; } ubd_t;
+typedef struct { uint64_t lo, hi; VkBuffer sb; VkDeviceSize so; const uint8_t *p; uint8_t *own; } ubd_t;   // p: the bytes for CPU readers (own, or the scratch copy); own: their heap copy, freed with the entry
 enum { UBD_MAX = 512 };
-static ubd_t g_ubd[UBD_MAX]; static int g_nubd; uint64_t g_ubd_gen = 1, g_ubd_landed, g_ubd_shadows, g_ubd_bytes, g_ns_submit, g_ubd_superseded;
+static ubd_t g_ubd[UBD_MAX]; static int g_nubd; extern int g_ubd_heap; uint64_t g_ubd_gen = 1, g_ubd_landed, g_ubd_shadows, g_ubd_bytes, g_ns_submit, g_ubd_superseded;
 void vk_end_pass_land(void);
 void vk_sub_update(uint64_t dst, const void *data, uint64_t n) {
     VkBuffer db, sb; VkDeviceSize dof, so;
@@ -2451,10 +2921,15 @@ void vk_sub_update(uint64_t dst, const void *data, uint64_t n) {
     if (!vk_buf_at(dst, n, &db, &dof)) { VKRED_ONCE(3, "uniform update outside the memory pools"); return; }
     // an update of exactly the range of a deferred one supersedes it: the older one goes (Unity rewrites the same few constant buffers before every draw,
     // so the list keeps about one entry per buffer region, which keeps the landing to a few copies and the shadows cheap to build)
-    for (int i = g_nubd - 1; i >= 0; i--) if (g_ubd[i].lo == dst && g_ubd[i].hi == dst + n) { memmove(&g_ubd[i], &g_ubd[i + 1], sizeof *g_ubd * (size_t)(g_nubd - i - 1)); g_nubd--; g_ubd_superseded++; break; }
+    for (int i = g_nubd - 1; i >= 0; i--) if (g_ubd[i].lo == dst && g_ubd[i].hi == dst + n) { free(g_ubd[i].own); memmove(&g_ubd[i], &g_ubd[i + 1], sizeof *g_ubd * (size_t)(g_nubd - i - 1)); g_nubd--; g_ubd_superseded++; break; }
     if (g_nubd == UBD_MAX) vk_end_pass_land();   // too many distinct ranges: they land now
     uint8_t *p = vk_scratch(n, 4, &sb, &so); memcpy(p, data, n);
-    g_ubd[g_nubd++] = (ubd_t){dst, dst + n, sb, so, p}; g_ubd_gen++;
+    // The shadows read the update's bytes again (vk_ubd_read), and the scratch copy is the wrong place to read them from: it is mapped GPU memory, host-visible and
+    // coherent but on Adreno not cached (write-combined), where a read costs many times a write. Breath of the Wild rewrites the same 64 bytes of a block about 460
+    // times a frame and builds about 280 shadows from them (upstream #267, Galaxy S25 Ultra: those reads were 17-33% of the replay thread). An update of up to
+    // 4 KB keeps a copy in ordinary memory for them, freed with its entry; a larger one is read from scratch as before. DM_VK_UBD_HEAP=0 (live): none, as before
+    uint8_t *own = g_ubd_heap && n <= 4096 ? malloc(n) : NULL; if (own) memcpy(own, data, n);
+    g_ubd[g_nubd++] = (ubd_t){dst, dst + n, sb, so, own ? own : p, own}; g_ubd_gen++;
 }
 // the draw bisection (gfx_vk_exec.c draw_allowed): the outcome of this submission
 extern int g_bis_on, g_bis_lo, g_bis_hi, g_bis_trace, g_bis_var; void vk_bisect_reset_count(void);
@@ -2473,25 +2948,30 @@ static void vk_bisect_result(int ok) {
     if (g_bis_hi - g_bis_lo <= 1) { done = 1; g_bis_on = 0; g_bis_trace = g_bis_lo; VKLOG("bisection: draw %d of %d is the first the driver refuses (traced in the next submission)", g_bis_lo, draws_seen); }
     vk_bisect_reset_count();
 }
-void vk_ubd_land_drop(void) { g_nubd = 0; g_ubd_gen++; }
+void vk_ubd_land_drop(void) { for (int i = 0; i < g_nubd; i++) free(g_ubd[i].own); g_nubd = 0; g_ubd_gen++; }
 // Landed updates still in flight: their copies are queued but the GPU may not have run them, so memory may not hold them yet; a shadow built on the
 // CPU (vk_ubd_read) applies them over memory until their submission completes. Without this a shadow mixed the newest update with the frame before's
 // memory (shadows detached from moving characters, far pedestrians flickering).
-typedef struct { uint64_t lo, hi, fence; const uint8_t *data; } ubd_infl_t;   // data: the update's bytes in its submission's scratch memory, which is not reused before that submission completes
+typedef struct { uint64_t lo, hi, fence; const uint8_t *data; uint8_t *own; } ubd_infl_t;   // own: data's heap copy (freed when the entry goes), else data is in scratch   // data: the update's bytes in its submission's scratch memory, which is not reused before that submission completes
 static ubd_infl_t *g_infl; static int g_ninfl, g_capinfl;
 static void infl_prune(void) {
     uint64_t done = vk_fence_done(); int o = 0;
-    for (int i = 0; i < g_ninfl; i++) if (g_infl[i].fence > done) g_infl[o++] = g_infl[i];
+    for (int i = 0; i < g_ninfl; i++) if (g_infl[i].fence > done) g_infl[o++] = g_infl[i]; else free(g_infl[i].own);
     g_ninfl = o;
 }
 static void sub_gpu_wrote(uint64_t a, uint64_t n);
+extern int g_x_inflkeep;
 void vk_ubd_land(VkCommandBuffer cb) {   // outside a render pass
     if (!g_nubd) return;
     infl_prune();
     for (int i = 0; i < g_nubd; i++) {
         if (g_ninfl == g_capinfl) { g_capinfl = g_capinfl ? 2 * g_capinfl : 256; g_infl = realloc(g_infl, sizeof *g_infl * (size_t)g_capinfl); }
         // (the bytes used to be copied into the heap here: a malloc, memcpy and free of up to 64 KB per update, for bytes the scratch memory keeps anyway)
-        g_infl[g_ninfl++] = (ubd_infl_t){g_ubd[i].lo, g_ubd[i].hi, g_fence + 1, g_ubd[i].p};   // the fence of the submission being recorded
+        // An in-flight update of exactly this range goes: this one is applied after it, covers all of it and completes no earlier, so no reader sees the older one
+        // again (at most one such entry, as every landing does this). Breath of the Wild lands the same ranges of one 64 KB block at each pass's end, about 55 a
+        // frame, and vk_ubd_read copied every listed one over each shadow it built (upstream #267). DM_VK_UBD_KEEP=1 (live): all kept, as before
+        for (int k = g_x_inflkeep ? -1 : g_ninfl - 1; k >= 0; k--) if (g_infl[k].lo == g_ubd[i].lo && g_infl[k].hi == g_ubd[i].hi) { free(g_infl[k].own); memmove(&g_infl[k], &g_infl[k + 1], sizeof *g_infl * (size_t)(g_ninfl - k - 1)); g_ninfl--; break; }
+        g_infl[g_ninfl++] = (ubd_infl_t){g_ubd[i].lo, g_ubd[i].hi, g_fence + 1, g_ubd[i].p, g_ubd[i].own};   // the fence of the submission being recorded; the heap copy goes with it
     }
     vk_img_barrier_all(cb);
     for (int i = 0; i < g_nubd; i++) { VkBuffer db; VkDeviceSize dof; if (vk_buf_at(g_ubd[i].lo, g_ubd[i].hi - g_ubd[i].lo, &db, &dof)) {
@@ -2537,6 +3017,21 @@ void vk_ubd_read(uint64_t a, uint64_t n, uint8_t *dst) {
         if (lo < hi) memcpy(dst + (lo - a), g_ubd[i].p + (lo - g_ubd[i].lo), hi - lo); }
 }
 // a uniform binding [a, a + n) that deferred updates overlap: its shadow (0 when none overlaps). Shadows are kept per (address, size) until the next update.
+int vk_ubd_pending(void) { return g_nubd != 0; }
+// The memory the game's threads write draws' packets into at record time (gfx_vk_exec.c mtl_nat_draw): one buffer, mapped, with a GPU address; never freed
+int vk_nat_ring(uint32_t **map, uint64_t *iova, uint32_t words) {
+    if (!V.has_bda || !vkGetBufferDeviceAddress) return 0;
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, (VkDeviceSize)words * 4, POOL_USAGE, VK_SHARING_MODE_EXCLUSIVE}; VkBuffer b; VkDeviceMemory m; void *p;
+    if (vkCreateBuffer(V.dev, &bi, NULL, &b)) return 0;
+    VkMemoryRequirements req; vkGetBufferMemoryRequirements(V.dev, b, &req);
+    BDA_ALLOC_FLAGS(NULL);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, bda_next, req.size, vk_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
+    if (vkAllocateMemory(V.dev, &ai, NULL, &m) || vkBindBufferMemory(V.dev, b, m, 0) || vkMapMemory(V.dev, m, 0, VK_WHOLE_SIZE, 0, &p)) return 0;
+    VkBufferDeviceAddressInfo di = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, NULL, b};
+    *map = p; *iova = vkGetBufferDeviceAddress(V.dev, &di);
+    VKLOG("native draws: %u MB of command memory for the packets written at record time, at GPU address %#llx", words >> 18, (unsigned long long)*iova);
+    return *iova != 0;
+}
 int vk_ubd_shadow(uint64_t a, uint64_t n, VkBuffer *buf, VkDeviceSize *off) {
     if (!g_nubd || !vk_ubd_overlaps(a, n)) return 0;   // (a binding no deferred update touches reads memory on the GPU, after the in-flight copies: no shadow needed)
     enum { NC = 64 }; static struct { uint64_t a, n, gen; VkBuffer b; VkDeviceSize o; } c[NC];
@@ -2808,12 +3303,19 @@ static void *completion_main(void *a) {
             if (s->fence == c->fence) { for (int i = 0; i < s->nmain_alloc; i++) vkResetCommandBuffer(s->mains[i], 0); for (int i = 0; i < s->nup_alloc; i++) vkResetCommandBuffer(s->ups[i], 0); } }
         perf_frame_complete(c->frame, c->fence, frame_valid, frame_begin, frame_end);
         pthread_mutex_lock(&g_done_mu); if (c->fence > g_done) __atomic_store_n(&g_done, c->fence, __ATOMIC_RELEASE); pthread_cond_broadcast(&g_done_cv); pthread_mutex_unlock(&g_done_mu);
+        native_arena_collect();
         nvn_queue_gpu_progress();
         free(c->ops); free(c);
     }
     return NULL;
 }
 static void completion_start(void) { pthread_t t; if (pthread_create(&t, NULL, completion_main, NULL)) die("[vk] completion thread"); pthread_detach(t); }
+void mtl_sub_coalesce_bar(void) {
+    vksub_t *s = cur();
+    vk_end_pass_land();
+    if (g_cs_chain) g_cs_chain = 0;
+    vk_img_barrier_all(s->main);
+}
 uint64_t mtl_sub_commit(void) {
     { void vk_prof_end(void); vk_prof_end(); }
     vksub_t *s = cur();

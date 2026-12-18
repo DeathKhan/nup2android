@@ -19,7 +19,7 @@ class AsyncFrameIdentity(unittest.TestCase):
         declaration=re.search(r'typedef struct \{ int kind, n;.*?\} nvn_job;',s).group()
         replay=function(s,'static void *replay_main(')
         push=function(s,'static uint64_t job_push(')
-        submit=function(s,'static void submit_now(NVNqueue *q, int n, const NVNcommandHandle *h, uint64_t frame) {')
+        submit=function(s,'static void submit_now(NVNqueue *q, int n, const NVNcommandHandle *h, uint64_t frame, int artifacts) {')
         self.assertIn('mtl_set_frame(frame);',submit)
         self.assertIn('dm_perf_replay_work(frame, t0, end);',submit)
         self.assertTrue('if (!nvn_async() && !nvn_logical_queues_on()) mtl_set_frame(g_frame);' in s,
@@ -41,7 +41,12 @@ class AsyncFrameIdentity(unittest.TestCase):
 typedef int NVNqueue;
 typedef int tex_t;
 typedef uint64_t NVNcommandHandle;
-enum {JOB_SUBMIT,JOB_PRESENT,JOB_RING=4096};
+enum {JOB_SUBMIT,JOB_PRESENT,JOB_ARTIFACT,JOB_RING=4096};
+typedef struct nvn_cmd_artifact nvn_cmd_artifact;
+static void nvn_cmd_unref(const nvn_cmd_artifact *a){(void)a;abort();}
+// the texture registry's job pins (gfx_vk_tex.c): gfx_common.c's defaults, no registry here
+static uint64_t vk_registry_job_enqueue(uint64_t *counter){uint64_t old=__atomic_load_n(counter,__ATOMIC_RELAXED);__atomic_store_n(counter,old+1,__ATOMIC_RELEASE);return old+1;}
+static void vk_registry_job_unpin(uint64_t id){(void)id;}   // recorded command artifacts (nvn_cmd_artifact.c): none here
 DECL
 static nvn_job *g_jobs;static int g_njob,g_capjob;
 static uint64_t g_replaying,g_job_enq,g_job_done,g_job_fence[JOB_RING];
@@ -59,8 +64,8 @@ static void gfx_enter(void){}
 static void gfx_leave(void){}
 static void mtl_set_frame(uint64_t f){backend_frame=f;}
 static uint64_t mtl_last_fence(void){return (uint64_t)observed_n;}
-static void submit_now(NVNqueue*q,int n,const NVNcommandHandle*h,uint64_t frame){
- (void)q;(void)n;(void)h;mtl_set_frame(frame);
+static void submit_now(NVNqueue*q,int n,const NVNcommandHandle*h,uint64_t frame,int artifacts){
+ (void)q;(void)n;(void)h;assert(!artifacts);mtl_set_frame(frame);
  // Every command-buffer cut of this job must retain its queued frame ID.
  for(int cut=0;cut<3;cut++)assert(backend_frame==frame);
  observed[observed_n++]=frame*2;

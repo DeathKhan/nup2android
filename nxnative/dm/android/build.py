@@ -131,6 +131,8 @@ if a.lib:
     r = subprocess.run([CC] + LDFLAGS + ['-shared', '-Wl,--no-undefined', '-Wl,-soname,libdmhost.so', '-o', str(out / 'libdmhost.so')] + [str(o) for o in objs + vobjs] + LIBS, capture_output=True, text=True, errors='replace')
     print(r.stderr.strip() if r.returncode else f'linked {out / "libdmhost.so"}', file=sys.stderr if r.returncode else sys.stdout)
     if r.returncode: sys.exit(1)
+    if a.release and os.environ.get('DM_KEEP_SYMBOLS'):   # DM_KEEP_SYMBOLS=1: an unstripped copy beside it, for a CPU profile's symbols (simpleperf --symfs)
+        import shutil; shutil.copy2(out / 'libdmhost.so', out / 'libdmhost.so.debug')
     if a.release:   # the static symbol table goes too (the dynamic one stays: ANativeActivity_onCreate)
         subprocess.run([str(bin_ / ('llvm-strip.exe' if os.name == 'nt' else 'llvm-strip')), '--strip-unneeded', str(out / 'libdmhost.so')], check=True)
         print(f'stripped {out / "libdmhost.so"}: {(out / "libdmhost.so").stat().st_size // 1024} KB')

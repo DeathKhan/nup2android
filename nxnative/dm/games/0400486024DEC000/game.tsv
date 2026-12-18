@@ -49,6 +49,16 @@ fps_step	steady
 render_cond	on
 gpu_timestamps	segment
 draw_barriers	game
+# Warp reductions as native clustered subgroup reductions and shuffles from an immediate lane as broadcasts (shader_vk.py WARP_NATIVE): the port packs Turnip,
+# which has the class. Its culling kernels are full of both: the largest compute kernel reads a named lane 132 times and reduces 3 times
+android_warp_native	clustered
+# No expression propagation in the translator's AST optimizer (shader_vk.py AST_PROPAGATE): moved to their uses, the translated expressions kept their loaded
+# operands alive there. The grass mesh kernel eb021183bf9b0092, which NVIDIA's compiler gave 128 registers, had 260 words live at its peak with propagation and 130
+# without; Turnip's spills 144 -> 0 and 9,356 -> 8,306 instructions (fed302d791a4ba43: 284 -> 136 words, 201 spills -> 0), at 4 waves a core
+android_ast_propagate	off
+# Compute kernels of one warp a workgroup (LocalSize 32 1 1) without barriers or shared memory: two workgroups a 64-lane wave (shader_vk.py CS_PACK,
+# shader_cspack.py). 62 kernels, among them the culling kernels 510c344f1b4e4e55 and 92247831f700213f (0.45 ms a frame in the village view)
+android_cs_pack	1
 # As Tears of the Kingdom: the terrain's height, blend and hole maps are written by the CPU into textures after they are created. Without these keys they stay zero: holes in the ground and the wrong materials
 tex_flush_upload	on
 tex_dirty_upload	on

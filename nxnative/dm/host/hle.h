@@ -21,6 +21,14 @@ uint64_t now_ns(void);
 // A blocking native HLE wait releases the guest core. With the condition mutex
 // held, enter with 1 before waiting and balance with 0 after reacquiring it.
 void dm_thread_native_wait(int entering);
+// What a Horizon core keeps to one thread until it blocks, where the SDK takes no lock of its own (hle_fontll.c's font engines; from Peanuts Native c791dc1)
+extern __thread int dm_core_excl_held;        // the calling thread holds such a resource
+extern void (*dm_core_excl_release)(void);    // gives back what the calling thread holds: hle_thread.c calls it at the thread's SVCs and when it enters a native HLE wait
+uint64_t dm_thread_id_self(void);             // the calling guest thread's ID (never reused); 0 for a host thread
+int dm_thread_core_excl_wait(uint64_t owner); // whether the caller leaves such a resource to guest thread `owner` between two uses, as its core would
+void dm_thread_describe(uint64_t id, char *buf, size_t n);   // "'name' (priority, core, mask)" of guest thread id, for a log line
+extern void *(*dm_fontll_enter)(void *engine, const char *what);   // hle_sdk16.c's take-overs of ScalableFontEngine::Initialize and LoadFont: set by hle_fontll.c
+extern void (*dm_fontll_leave)(void *slot);
 void dm_thread_service_connect(void);   // an HLE call that stands for connecting to a service on Horizon: threads started so far get to run (hle_thread.c)
 void dm_thread_service_request(void);   // an HLE call that is a blocking service request on Horizon: the caller gives up its core (hle_thread.c)
 uint64_t guest_ns(void);              // Guest clock (hle_os.c; does not advance while frozen, guest_clock_freeze)
@@ -67,6 +75,9 @@ static inline void dm_applet_leave_(const char *const *name) { (void)name; dm_ap
 #define DM_APPLET(name) const char *const dm_applet_ __attribute__((cleanup(dm_applet_leave_))) = (name); dm_applet_enter(dm_applet_)
 // Audio pause / resume following the lifecycle (called by the front end on going to background / returning to foreground)
 extern uint8_t *dm_fps_state;   // frame step state page (loader.c install_fps_state): +0 float target fps, +4 movie flag (dm_movie_playing, written by the host at each present: Tears of the Kingdom's step stub caps its first, undecided steps by it), +0x10 float render scale, +0x18 double game seconds stepped, +0x20 the step in whole vsyncs (0 = not decided), +0x28 float the step in vsyncs (the steady fraction with fps_step steady), +0x2c float that step in seconds (0 = none: stubs keep the game's own constant; Pokémon Legends: Arceus's fixed 1/30 s steps), +0x38 a stub writes 1 on every update of a guest sequence that counts 30 fps frames (the host holds 30 fps while they arrive: hle_nvn.c guest_hold30); NULL when the build has none
+void dm_luastep_tick(void);   // hle_luastep.c: once per present, after the frame step (hle_nvn.c)
+void dm_fcount_tick(void);   // hle_fcount.c: once per present, after the frame step (hle_nvn.c)
+void dm_satchel_tick(void);   // hle_satchel.c: once per present (hle_nvn.c)
 int dm_movie_playing(void);   // hle_movie.c: a video decoder of the SDK's movie library handed out a picture in the last half second (the frame step then holds 30 fps)
 void dm_audio_suspend(int on);
 uint64_t dm_audio_render_calls(void);   // Cumulative sound card callback count (the silent sink is not counted)

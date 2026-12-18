@@ -60,6 +60,7 @@ static const vkfmt_t format = {.vk=VK_FORMAT_R8G8B8A8_UNORM, .kind=1, .bpb=4};
 static const vkfmt_t *vk_fmt(int f) { (void)f; return &format; }
 static vkimg_t *vk_tex(const tex_t *t) { (void)t; return &image; }
 static void alias_check(vkimg_t *im) { (void)im; }
+static void native_image_changed(vkimg_t *im) { (void)im; }   // native image generations (gfx_vk_tex.c): not this test's
 // symbols of this fork the cut code calls: movie zero-copy textures (movie_zc.h), the native-texture diagnostics (gfx_vk_texture_diag.h),
 // tex_desc_for's descriptor-image note and DM_VK_UP_NATIVE_TRACE; none of them is enabled here
 int zc_tex_wants(const void *mem, uint64_t len) { (void)mem; (void)len; return 0; }

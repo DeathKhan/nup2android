@@ -22,6 +22,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             bool hostSupportsShaderFloat64 = context.GpuAccessor.QueryHostSupportsShaderFloat64();
 
+            // nxnative: the record windows are the whole shader's (BindlessToArray.RecordWindows), found before any block is rewritten
+            var recordWindows = context.TargetApi != TargetApi.OpenGL && context.GpuAccessor.QueryHostRecordArrays() ? BindlessToArray.RecordWindows(context.Blocks, context.ResourceManager, context.GpuAccessor) : null;
+
             // Those passes are looking for specific patterns and only needs to run once.
             for (int blkIndex = 0; blkIndex < context.Blocks.Length; blkIndex++)
             {
@@ -31,7 +34,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 }
                 else
                 {
-                    BindlessToArray.RunPass(context.Blocks[blkIndex], context.ResourceManager, context.GpuAccessor);
+                    BindlessToArray.RunPass(context.Blocks[blkIndex], context.ResourceManager, context.GpuAccessor, recordWindows);
                 }
 
                 BindlessElimination.RunPass(context.Blocks[blkIndex], context.ResourceManager, context.GpuAccessor, deferSeveral: true);

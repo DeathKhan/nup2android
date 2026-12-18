@@ -1,0 +1,46 @@
+# Per-update timing sites converted to real time (timing inventory, 2026-11-16; patches.py "Timing fixes"). One row a site: main offset, kind, the site's instruction word, what it is.
+# Kinds: tick = the integer add/sub/subs of 1 uses the host's 30 fps tick (state page +0x214: 1 once per 1/30 s stepped) instead of 1; scale<r> = the float add/sub's step
+# operand s<r> is multiplied by the host's step in 30 fps frames (+0x218: 0.5 at 60 fps, 1 at 30); per30 = fmov s<r>,#30.0 loads 30 / that factor instead (+0x21c: 60 at 60 fps)
+# At 30 fps every row behaves exactly as on the Switch (tick 1, factor 1, 30.0).
+0xcb8b3c	tick	11000508	+0x70 counts 20 updates, then a clock check runs (a throttled poll)
+0x155fa54	tick	11000508	+0x70 counts 20 updates, then a clock check runs (the same routine's copy)
+0x1d0caec	tick	11000508	+0x90 counts 1800 updates (60 s at 30), then a periodic action runs
+0x9c05c0	tick	51000508	+0x210 countdown in a large state machine (ran in battle)
+0x1838370	tick	5100058c	per-entry lifetime (+0x18 of 0x20-byte entries, removed below 1) in the timed request manager 0x1838098
+0x1838390	tick	5100054a	the same per-entry lifetime (unrolled)
+0x183839c	tick	5100054a	the same per-entry lifetime (unrolled)
+0x18383a4	tick	5100056b	the same per-entry lifetime (unrolled)
+0x18383b4	tick	5100054a	the same per-entry lifetime (unrolled)
+0x1838474	tick	51000509	+0x208 countdown of the manager 0x1838098 (acts below 2)
+0x1838488	tick	71000508	+0x1d8 countdown of the manager 0x1838098 (b.le)
+0x1838498	tick	71000508	+0x220 countdown of the manager 0x1838098
+0x18384a8	tick	71000508	+0x1f0 countdown of the manager 0x1838098
+0x1a58128	tick	5100052a	+0x4f0 countdown while +0x310 is set; gates a virtual update
+0x7b7ea4	tick	71000508	+0x88 countdown while +0x84 is 0 (ran in battle)
+0x1747ae0	tick	7100054a	+0x278 countdown clamped at 0, acts at 0
+0x194f150	tick	71000508	+0x68c countdown, acts at 0
+0x1aaf12c	tick	71000508	+0x68c countdown, acts at 0 (sibling class)
+0x24547bc	tick	71000508	+0xb0 countdown while positive
+0x24c7268	tick	71000529	+0x250 countdown while +0x1f0 is 0
+0x193c0e4	scale1	1e213841	+0x434 loses the rate at +0x428 every update, clamped at 0 (a decay)
+0x193c12c	scale0	1e203820	+0x438 loses the rate at +0x430 every update, clamped at 0 (a decay)
+0x29c1808	scale0	1e202820	+0x5dc phase += parameter / -300 every update, wraps at 1 (sway/pulse function 0x29bfdac)
+0x29c193c	scale0	1e202820	+0x614 phase, the same step
+0x29c1fa4	per30	1e27d00b	the same function's default period divisor, 30 updates a second
+0x29c2990	per30	1e27d002	the same function: period in seconds × 30 = updates per period
+0x2518be8	tick	71000508	+0x68c countdown, acts at 0 (ride/field, function 0x251880c)
+0x2518ce4	tick	71000508	+0x68c countdown, the twin function's
+0x2537c74	tick	71000508	+0x2bc cooldown held at 0 (ride/field update 0x2537b48)
+0x2537c84	tick	71000508	+0x4a0 cooldown held at 0 (the same update)
+0x2537c94	tick	71000508	+0x2c0 cooldown held at 0 (the same update)
+0x2537ebc	tickskip:0x2537ed8:b90077f5	71000508	+0x3c0 countdown: acts when it reaches 0, skips below 0; a frame with no tick takes the skip (the str at +4 runs first)
+0x2537f08	tick	71000508	+0x2a8 cooldown held at 0; sets an active flag while running
+0x1936d8c	scale0	1e212800	+0x3ec loses 0.2 an update while riding/in the field (the -rate operand at +0x454; measured -0.2 at both caps), clamped at 0 (a decay)
+0x1d8a498	tick	11000508	charge-attack mover (fn 0x1d8a454): +0x690 counts updates; position = lerp(+0x670, +0x660, +0x690 / +0x680 frames) (field/noble ObstructionWaza charge path) (noble/frenzy attacks ran 2x at 60 fps, 2026-11-22)
+0x1d91f10	tick	11000529	ObstructionWaza attack object update (fn 0x1d909cc): +0x5e8 counts updates from phase 6 on, compared with the attack data frame fields (lifetime) (noble/frenzy attacks ran 2x at 60 fps, 2026-11-22)
+0x1d92a80	tick	11000529	ObstructionWaza attack object (fn 0x1d909cc): +0x5e4 in-phase frame count (no data limit path) (noble/frenzy attacks ran 2x at 60 fps, 2026-11-22)
+0x1d92a94	tick	1100054a	ObstructionWaza attack object (fn 0x1d909cc): +0x5e4 in-phase frame count against the data frame limit (phase ends at the limit) (noble/frenzy attacks ran 2x at 60 fps, 2026-11-22)
+0x1d95768	tick	11000508	ObstructionWaza attack object (fn 0x1d909cc): +0x5e4 in-phase frame count (progress = +0x5e4 / data field +0x3e at 0x1d952ac) (noble/frenzy attacks ran 2x at 60 fps, 2026-11-22)
+0x1d97a48	tick	11000508	ObstructionWaza attack object (fn 0x1d909cc): +0x5e4 in-phase frame count (second phase loop) (noble/frenzy attacks ran 2x at 60 fps, 2026-11-22)
+0x1db406c	tick	11000508	attack mover (fn 0x1db3834): +0x66c counts updates; progress = +0x66c / +0x660 frames drives a lerp of +0x6a0/+0x6b0 (noble/frenzy attacks ran 2x at 60 fps, 2026-11-22)
+0x1db37a0	tick	51000508	attack mover (fn 0x1db3834 lambda): +0x668 delay counts down 1 an update while > 0 (noble/frenzy attacks ran 2x at 60 fps, 2026-11-22)

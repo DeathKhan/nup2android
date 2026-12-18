@@ -103,6 +103,9 @@ void dm_input_peek(uint64_t *buttons, int32_t axes[4]) {
     *buttons = b & 0xffffull;
 }
 void dm_pad_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) { dm_pad_set_player(0, buttons, lx, ly, rx, ry); }
+uint64_t dm_input_held(void) {   // every path's buttons held now, latches untouched (hle_holdskip.c: how long + is held)
+    uint64_t b = atomic_load(&g_btn) | atomic_load(&g_sc_btn); for (int p = 0; p < DM_PLAYERS; p++) b |= atomic_load(&g_pad_btn[p]); return b & ~DM_BTN_SHAKE;
+}
 static void script_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     uint64_t old = atomic_exchange(&g_sc_btn, buttons); atomic_fetch_or(&g_sc_latch, buttons & ~old); atomic_fetch_or(&g_peek_latch, buttons & ~old); atomic_store(&g_sc_axes, pack(lx, ly, rx, ry));
     mouse_latch(buttons & ~old); shake_note();

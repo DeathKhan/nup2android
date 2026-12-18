@@ -194,8 +194,14 @@ class HostReader(unittest.TestCase):   # native bundle reader and vk_shader_q th
         set_start = src.index('static int set_of(')
         set_of = src[set_start:src.index('\n', set_start)]
         harness = r'''
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wunused-but-set-global"
+#pragma clang diagnostic ignored "-Wself-assign"
+#endif
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -227,6 +233,12 @@ typedef uint64_t VkDeviceSize;
 ''' + set_of + r'''
 static nvn_hmap g_shaders = {.klen = 16};
 static pthread_mutex_t g_sh_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local int t_warm;
+static struct { int turnip; } V;
+enum { SPV_RO_UBO_EXTRA = 64 };
+static int spv_mesh_fma_precise(const uint32_t *w, uint32_t nw, uint32_t **out, uint32_t *nout) { (void)w; (void)nw; (void)out; (void)nout; return 0; }
+static int spv_all_precise(const uint32_t *w, uint32_t nw, uint32_t **out, uint32_t *nout) { (void)w; (void)nw; (void)out; (void)nout; return 0; }
+static size_t spv_ro_ubo_rewrite(const uint32_t *w, uint32_t nw, uint64_t cm, const uint32_t *cb, int nc, uint32_t *out, size_t cap, uint64_t *promo) { (void)w; (void)nw; (void)cm; (void)cb; (void)nc; (void)out; (void)cap; (void)promo; return 0; }
 ''' + lookup + r'''
     // The production path above validates and consumes reflection. Stop before
     // Vulkan rewriting/module creation, retaining its SPIR-V for the assertions.

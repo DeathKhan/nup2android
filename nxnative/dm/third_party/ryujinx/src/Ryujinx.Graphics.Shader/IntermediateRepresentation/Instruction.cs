@@ -130,6 +130,10 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         SubgroupBarrier,
         // nxnative: Ampere LDSM in a compute shader (InstEmitAmpereTensor.ALdsm), lowered to its per-lane emulation by TensorPass once the HMMAs it feeds are known
         MatrixLoad,
+        // nxnative: Ampere REDUX as one native subgroup reduction (InstEmitAmpereTensor.ARedux; Index: the operation, and the cluster size from bit 8)
+        SubgroupReduce,
+        // nxnative: one lane's value for every lane of the subgroup (InstEmitAmpereTensor.AWarpBroadcast; Index: the lane)
+        SubgroupBroadcast,
 
         Count,
 

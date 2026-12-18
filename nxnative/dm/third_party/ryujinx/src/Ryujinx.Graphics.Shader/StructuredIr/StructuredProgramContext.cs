@@ -31,18 +31,20 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
         public ShaderDefinitions Definitions { get; }
         public ResourceManager ResourceManager { get; }
         public bool DebugMode { get; }
+        public bool Propagate { get; }
 
         public StructuredProgramContext(
             AttributeUsage attributeUsage,
             ShaderDefinitions definitions,
             ResourceManager resourceManager,
-            bool debugMode)
+            bool debugMode, bool propagate = true)
         {
             Info = new StructuredProgramInfo();
 
             Definitions = definitions;
             ResourceManager = resourceManager;
             DebugMode = debugMode;
+            Propagate = propagate;
 
             if (definitions.GpPassthrough)
             {

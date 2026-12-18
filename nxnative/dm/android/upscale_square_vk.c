@@ -4,42 +4,139 @@
 #include "gfx_vk.h"
 #include "upscale_square_vk.h"
 #include "upscale_square_comp.spv.h"
+#include "upscale_sgsr_comp.spv.h"   // DM_VK_UPSCALER_FILTER=sgsr: Snapdragon GSR 1 (BSD-3-Clause, notice in shaders/upscale_sgsr.comp)
+#include "upscale_square_vert.spv.h"
+#include "upscale_square_frag.spv.h" 
+#include "upscale_square_exact_frag.spv.h"   // DM_VK_UPSCALER_EXACT: the direct pass with the compute + blit path's roundings
+#include <stdatomic.h>
+#include <string.h>
 #include <stdlib.h>
 
 typedef struct { uint32_t w, h; } square_pc;
 typedef struct { VkImage img; VkDeviceMemory mem; VkImageView view; uint32_t w, h; } square_image;
 static struct {
-    VkShaderModule mod; VkSampler sampler; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe; int failed;
+    VkShaderModule mod[2]; VkSampler sampler; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe[2]; int failed[2]; int cs_layout_ok;
+    VkShaderModule vs, fs; VkDescriptorSetLayout gfx_dsl; VkPipelineLayout gfx_pl; VkPipeline gfx_pipe; int gfx_failed;
+    VkShaderModule xfs; VkPipelineLayout xpl; VkPipeline xpipe; int x_failed;   // the exact fragment pass (upscale_square_exact.frag)
     square_image image;
 } g_square;
+static _Atomic int g_upscaler_sgsr = -1;   // -1 unset (follows DM_VK_UPSCALER_FILTER), 0 bilinear, 1 SGSR 1
+int dm_vk_upscaler_sgsr_get(void) {
+    int v = atomic_load_explicit(&g_upscaler_sgsr, memory_order_relaxed);
+    if (v < 0) { const char *flt = getenv("DM_VK_UPSCALER_FILTER"); v = flt && !strcmp(flt, "sgsr") ? 1 : 0; atomic_store_explicit(&g_upscaler_sgsr, v, memory_order_relaxed); }
+    return v;
+}
+void dm_vk_upscaler_sgsr(int on) {
+    int v = on ? 1 : 0;
+    if (atomic_exchange_explicit(&g_upscaler_sgsr, v, memory_order_relaxed) != v)
+        VKLOG("signed-square upscaler filter switched live: %s", v ? "Snapdragon GSR 1" : "bilinear");
+}
+int dm_vk_upscaler_available(void) {
+    const char *p = getenv("DM_VK_UPSCALER_SQUARE_CS");
+    return p && *p ? 1 : 0;
+}
 
-static int square_pipeline(void) {
-    if (g_square.pipe) return 1;
-    if (g_square.failed) return 0;
-    g_square.failed = 1;
+static VkResult square_gfx_make(VkShaderModule fs, VkPipelineLayout layout, VkPipeline *out);
+static int square_gfx_pipeline(void) {
+    if (g_square.gfx_pipe) return 1;
+    if (g_square.gfx_failed) return 0;
+    g_square.gfx_failed = 1;
     VkResult r;
-    VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof upscale_square_comp_spv, upscale_square_comp_spv};
-    if ((r = vkCreateShaderModule(V.dev, &mi, NULL, &g_square.mod))) goto fail;
-    VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
-        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0.0f};
-    if ((r = vkCreateSampler(V.dev, &si, NULL, &g_square.sampler))) goto fail;
-    VkDescriptorSetLayoutBinding b[2] = {
-        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-        {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
-    VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 2, b};
-    if ((r = vkCreateDescriptorSetLayout(V.dev, &li, NULL, &g_square.dsl))) goto fail;
+    VkShaderModuleCreateInfo vmi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof upscale_square_vert_spv, upscale_square_vert_spv};
+    VkShaderModuleCreateInfo fmi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof upscale_square_frag_spv, upscale_square_frag_spv};
+    if ((r = vkCreateShaderModule(V.dev, &vmi, NULL, &g_square.vs))) goto fail;
+    if ((r = vkCreateShaderModule(V.dev, &fmi, NULL, &g_square.fs))) goto fail;
+    if (!g_square.sampler) {
+        VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
+            .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0.0f};
+        if ((r = vkCreateSampler(V.dev, &si, NULL, &g_square.sampler))) goto fail;
+    }
+    VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+    VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 1, &b};
+    if ((r = vkCreateDescriptorSetLayout(V.dev, &li, NULL, &g_square.gfx_dsl))) goto fail;
     void vk_dsl_register(VkDescriptorSetLayout l, const VkDescriptorSetLayoutBinding *bindings, uint32_t n);
-    vk_dsl_register(g_square.dsl, b, 2);
-    VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(square_pc)};
-    VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &g_square.dsl, 1, &pr};
-    if ((r = vkCreatePipelineLayout(V.dev, &pl, NULL, &g_square.pl))) goto fail;
+    vk_dsl_register(g_square.gfx_dsl, &b, 1);
+    VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &g_square.gfx_dsl, 0, NULL};
+    if ((r = vkCreatePipelineLayout(V.dev, &pl, NULL, &g_square.gfx_pl))) goto fail;
+    if ((r = square_gfx_make(g_square.fs, g_square.gfx_pl, &g_square.gfx_pipe))) { g_square.gfx_pipe = VK_NULL_HANDLE; goto fail; }
+    VKLOG("signed-square upscaler: direct-to-B10G11R11 fragment pass active (DM_VK_UPSCALER_GFX=0 uses compute+blit)");
+    g_square.gfx_failed = 0; return 1;
+fail:
+    VKLOG("signed-square upscaler direct fragment pass unavailable (%d); falling back to compute+blit", r);
+    return 0;
+}
+static VkResult square_gfx_make(VkShaderModule fs, VkPipelineLayout layout, VkPipeline *out) {
+    VkFormat cfmt = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    VkPipelineRenderingCreateInfo rci = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, NULL, 0, 1, &cfmt, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED};
+    VkPipelineShaderStageCreateInfo st[2] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, g_square.vs, "main", NULL},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs, "main", NULL}};
+    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+    VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, NULL, 1, NULL};
+    VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1.0f};
+    VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineColorBlendAttachmentState ba = {.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT};
+    VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, NULL, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &ba};
+    VkDynamicState ds[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, 2, ds};
+    VkGraphicsPipelineCreateInfo pi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rci, 0, 2, st, &vi, &ia, NULL, &vp, &rs, &ms, NULL, &cb, &dy, layout, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, -1};
+    VkResult r = vkCreateGraphicsPipelines(V.dev, V.pcache, 1, &pi, NULL, out); vk_pipeline_cache_changed();
+    return r;
+}
+// The exact fragment pass (DM_VK_UPSCALER_EXACT, DM_VK_UPSCALER_CMP): the plain pass's descriptor layout and vertex shader, push constants (w, h, mode)
+typedef struct { uint32_t w, h, mode; } square_xpc;
+static int square_exact_pipeline(void) {
+    if (g_square.xpipe) return 1;
+    if (g_square.x_failed || !square_gfx_pipeline()) return 0;
+    g_square.x_failed = 1;
+    VkShaderModuleCreateInfo fmi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof upscale_square_exact_frag_spv, upscale_square_exact_frag_spv};
+    VkPushConstantRange pr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(square_xpc)};
+    VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &g_square.gfx_dsl, 1, &pr};
+    VkResult r = vkCreateShaderModule(V.dev, &fmi, NULL, &g_square.xfs);
+    if (!r) r = vkCreatePipelineLayout(V.dev, &pl, NULL, &g_square.xpl);
+    if (!r) r = square_gfx_make(g_square.xfs, g_square.xpl, &g_square.xpipe);
+    if (r) { g_square.xpipe = VK_NULL_HANDLE; VKLOG("signed-square upscaler: exact fragment pass unavailable (%d)", r); return 0; }
+    g_square.x_failed = 0; return 1;
+}
+
+static int square_pipeline(int sgsr) {
+    sgsr = sgsr ? 1 : 0;
+    if (g_square.pipe[sgsr]) return 1;
+    if (g_square.failed[sgsr]) return 0;
+    g_square.failed[sgsr] = 1;
+    VkResult r;
+    if (!g_square.sampler) {
+        VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
+            .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0.0f};
+        if ((r = vkCreateSampler(V.dev, &si, NULL, &g_square.sampler))) goto fail;
+    }
+    if (!g_square.cs_layout_ok) {
+        VkDescriptorSetLayoutBinding b[2] = {
+            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
+        VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 2, b};
+        if ((r = vkCreateDescriptorSetLayout(V.dev, &li, NULL, &g_square.dsl))) goto fail;
+        void vk_dsl_register(VkDescriptorSetLayout l, const VkDescriptorSetLayoutBinding *bindings, uint32_t n);
+        vk_dsl_register(g_square.dsl, b, 2);
+        VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(square_pc)};
+        VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &g_square.dsl, 1, &pr};
+        if ((r = vkCreatePipelineLayout(V.dev, &pl, NULL, &g_square.pl))) goto fail;
+        g_square.cs_layout_ok = 1;
+    }
+    VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0,
+        sgsr ? sizeof upscale_sgsr_comp_spv : sizeof upscale_square_comp_spv,
+        sgsr ? upscale_sgsr_comp_spv : upscale_square_comp_spv};
+    VKLOG("signed-square upscaler filter: %s", sgsr ? "Snapdragon GSR 1" : "bilinear");
+    if ((r = vkCreateShaderModule(V.dev, &mi, NULL, &g_square.mod[sgsr]))) goto fail;
     VkComputePipelineCreateInfo pi = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
-        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, g_square.mod, "main", NULL},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, g_square.mod[sgsr], "main", NULL},
         g_square.pl, VK_NULL_HANDLE, -1};
-    r = vkCreateComputePipelines(V.dev, V.pcache, 1, &pi, NULL, &g_square.pipe); vk_pipeline_cache_changed();   // (gfx_vk_pipeline_cache.inc: a new entry to save; upstream nx2android #213)
-    if (r) { g_square.pipe = VK_NULL_HANDLE; goto fail; }
-    g_square.failed = 0; return 1;
+    r = vkCreateComputePipelines(V.dev, V.pcache, 1, &pi, NULL, &g_square.pipe[sgsr]); vk_pipeline_cache_changed();   // (gfx_vk_pipeline_cache.inc: a new entry to save; upstream nx2android #213)
+    if (r) { g_square.pipe[sgsr] = VK_NULL_HANDLE; goto fail; }
+    g_square.failed[sgsr] = 0; return 1;
 fail:
     VKRED_ONCE(342, "signed-square upscaler pipeline unavailable (%d); preserving native shader", r);
     return 0;
@@ -85,16 +182,46 @@ static int square_region(const vkimg_t *im, const VkImageSubresourceLayers *sub,
         offsets[0].x == 0 && offsets[0].y == 0 && offsets[0].z == 0 &&
         offsets[1].x == (int32_t)*w && offsets[1].y == (int32_t)*h && offsets[1].z == 1;
 }
-int vk_upscale_square(vkimg_t *src, VkImageView source_view, vkimg_t *dst, const VkImageBlit *region) {
+// DM_VK_UPSCALER_CMP=<n> (start-up, a test switch): at the n-th upscale that takes the direct fragment pass, the old compute + blit path is run as well on the same
+// input into a scratch image of the destination's format, and both results are read back; at the next upscale (after a device wait) they are compared word by
+// word and the B10G11R11 channels' largest difference (in units of their own encoding) and the number of differing pixels are logged
+enum { CMP_X = 17 };   // the exact pass's modes 0-15 drawn as well, each into its own image (x[m]), compared with compute + blit
+static struct { int n, armed, pending, nx; uint32_t w, h; VkImage scratch; VkDeviceMemory smem; VkBuffer buf; VkDeviceMemory bmem; VkImage x[CMP_X]; VkDeviceMemory xm[CMP_X]; VkImageView xv[CMP_X]; } g_cmp = {-1};
+static void cmp_report(void) {
+    vkDeviceWaitIdle(V.dev); void *m = NULL;
+    if (vkMapMemory(V.dev, g_cmp.bmem, 0, VK_WHOLE_SIZE, 0, &m) == VK_SUCCESS) {
+        const uint32_t *a = m, *b = (const uint32_t *)m + (size_t)g_cmp.w * g_cmp.h; uint64_t diff = 0; int mr = 0, mg = 0, mb = 0;
+        for (size_t i = 0; i < (size_t)g_cmp.w * g_cmp.h; i++) if (a[i] != b[i]) { diff++;
+            int dr = abs((int)(a[i] & 0x7ff) - (int)(b[i] & 0x7ff)), dg = abs((int)(a[i] >> 11 & 0x7ff) - (int)(b[i] >> 11 & 0x7ff)), db = abs((int)(a[i] >> 22) - (int)(b[i] >> 22));
+            if (dr > mr) mr = dr; if (dg > mg) mg = dg; if (db > mb) mb = db; }
+        VKLOG("upscaler compare (DM_VK_UPSCALER_CMP): %ux%u, %llu of %llu pixels differ between the direct fragment pass and compute+blit; largest difference in encoding units R %d G %d B %d",
+              g_cmp.w, g_cmp.h, (unsigned long long)diff, (unsigned long long)g_cmp.w * g_cmp.h, mr, mg, mb);
+        for (int x = 0; x < g_cmp.nx; x++) {   // the exact pass's modes against compute + blit (b)
+            const uint32_t *c = (const uint32_t *)m + (size_t)(2 + x) * g_cmp.w * g_cmp.h; uint64_t d = 0; int xr = 0, xg = 0, xb = 0;
+            for (size_t i = 0; i < (size_t)g_cmp.w * g_cmp.h; i++) if (c[i] != b[i]) { d++;
+                int dr = abs((int)(c[i] & 0x7ff) - (int)(b[i] & 0x7ff)), dg = abs((int)(c[i] >> 11 & 0x7ff) - (int)(b[i] >> 11 & 0x7ff)), db = abs((int)(c[i] >> 22) - (int)(b[i] >> 22));
+                if (dr > xr) xr = dr; if (dg > xg) xg = dg; if (db > xb) xb = db; }
+            if (x == 16) VKLOG("upscaler compare (DM_VK_UPSCALER_CMP): exact pass mode 16 (half by packHalf2x16, 11/10-bit by the attachment): %llu pixels differ from compute+blit; largest R %d G %d B %d", (unsigned long long)d, xr, xg, xb);
+            else VKLOG("upscaler compare (DM_VK_UPSCALER_CMP): exact pass mode %d (half %s%s, 11/10-bit %s%s): %llu pixels differ from compute+blit; largest R %d G %d B %d",
+                  x, x & 1 ? "toward zero" : "to nearest even", x & 4 ? ", denormals flushed" : "", x & 2 ? "toward zero" : "to nearest even", x & 8 ? ", denormals flushed" : "",
+                  (unsigned long long)d, xr, xg, xb);
+        }
+        vkUnmapMemory(V.dev, g_cmp.bmem); }
+    vkDestroyBuffer(V.dev, g_cmp.buf, NULL); vkFreeMemory(V.dev, g_cmp.bmem, NULL); vkDestroyImage(V.dev, g_cmp.scratch, NULL); vkFreeMemory(V.dev, g_cmp.smem, NULL);
+    for (int x = 0; x < g_cmp.nx; x++) { vkDestroyImageView(V.dev, g_cmp.xv[x], NULL); vkDestroyImage(V.dev, g_cmp.x[x], NULL); vkFreeMemory(V.dev, g_cmp.xm[x], NULL); }
+    g_cmp.nx = 0;
+    g_cmp.pending = 0;
+}
+static int cmp_old_path(VkCommandBuffer cb, vkimg_t *dst, const VkImageBlit *region, VkImageView source_view, uint32_t ow, uint32_t oh);
+int vk_upscale_square(vkimg_t *src, VkImageView source_view, vkimg_t *dst, VkImageView dst_view, const VkImageBlit *region) {
     uint32_t iw, ih, ow, oh;
     if (!V.dev || !source_view || !region || !square_region(src, &region->srcSubresource, region->srcOffsets, &iw, &ih) ||
         !square_region(dst, &region->dstSubresource, region->dstOffsets, &ow, &oh) || src->img == dst->img ||
-        ow < iw || oh < ih || !(src->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || !(dst->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return 0;
+        ow < iw || oh < ih || !(src->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) return 0;
     // Initial audited output is floating RGB. Alpha is deliberately ignored, and there is no implicit sRGB encoding or UNORM clamp.
     if ((src->fmt != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 && src->fmt != VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
          src->fmt != VK_FORMAT_R16G16B16A16_SFLOAT) || dst->fmt != VK_FORMAT_B10G11R11_UFLOAT_PACK32) return 0;
-    if ((ow + 15u) / 16u > V.props.limits.maxComputeWorkGroupCount[0] || (oh + 7u) / 8u > V.props.limits.maxComputeWorkGroupCount[1]) return 0;
-    static VkFormat last_src, last_dst; static int formats_ok;
+    static VkFormat last_src, last_dst; static int formats_ok, gfx_ok;
     if (last_src != src->fmt || last_dst != dst->fmt) {
         VkFormatProperties a, b, c; last_src = src->fmt; last_dst = dst->fmt;
         vkGetPhysicalDeviceFormatProperties(V.pd, src->fmt, &a);
@@ -104,8 +231,50 @@ int vk_upscale_square(vkimg_t *src, VkImageView source_view, vkimg_t *dst, const
         VkFormatFeatureFlags intermediate = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT;
         formats_ok = (a.optimalTilingFeatures & sample) == sample &&
             (b.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) && (c.optimalTilingFeatures & intermediate) == intermediate;
+        gfx_ok = (a.optimalTilingFeatures & sample) == sample &&
+            (b.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
     }
-    if (!formats_ok || !square_pipeline()) return 0;
+    static int gfx_on = -1;
+    if (gfx_on < 0) { const char *e = getenv("DM_VK_UPSCALER_GFX");
+        gfx_on = V.has_dynrender && !(e && *e == '0'); }
+    int sgsr = dm_vk_upscaler_sgsr_get();
+    if (g_cmp.n < 0) { const char *e = getenv("DM_VK_UPSCALER_CMP"); g_cmp.n = e ? atoi(e) : 0; }
+    if (g_cmp.pending) cmp_report();
+    // DM_VK_UPSCALER_EXACT=<mode 1-16, 32 = mode 0> (start-up): the direct pass with the compute + blit path's roundings done in the shader (upscale_square_exact.frag; mode
+    // bits: half rounding toward zero, 11/10-bit rounding toward zero, half denormals flushed, 11/10-bit denormals flushed; 16: half rounding by packHalf2x16 only). 0 (default): the plain direct pass
+    static int xmode = -1; if (xmode < 0) { const char *e = getenv("DM_VK_UPSCALER_EXACT"); xmode = e ? atoi(e) & 63 : 0; if (xmode) VKLOG("signed-square upscaler: exact direct pass, mode %d (DM_VK_UPSCALER_EXACT)", xmode); }
+    if (!sgsr && gfx_on && gfx_ok && dst_view && (dst->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && square_gfx_pipeline() && (!xmode || square_exact_pipeline())) {
+        vk_end_pass_land(); VkCommandBuffer cb = vk_cmd();
+        vk_tex_prepare(cb, src); vk_tex_prepare(cb, dst); vk_img_barrier_all(cb);
+        VkDescriptorSet set = vk_alloc_set(g_square.gfx_dsl); if (!set) return 0;
+        VkDescriptorImageInfo img = {g_square.sampler, source_view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &img, NULL, NULL};
+        vkUpdateDescriptorSets(V.dev, 1, &w, 0, NULL);
+        VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, NULL, dst_view, VK_IMAGE_LAYOUT_GENERAL, 0, VK_NULL_HANDLE, 0, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE, {0}};
+        VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, {{0, 0}, {ow, oh}}, 1, 0, 1, &ca, NULL, NULL};
+        VkViewport vp = {0.0f, 0.0f, (float)ow, (float)oh, 0.0f, 1.0f};
+        VkRect2D sc = {{0, 0}, {ow, oh}};
+        vkCmdBeginRendering(cb, &ri);
+        vkCmdSetViewport(cb, 0, 1, &vp);
+        vkCmdSetScissor(cb, 0, 1, &sc);
+        if (xmode) { square_xpc xp = {ow, oh, (uint32_t)xmode == 32u ? 0u : (uint32_t)xmode};
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_square.xpipe);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_square.xpl, 0, 1, &set, 0, NULL);
+            vkCmdPushConstants(cb, g_square.xpl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof xp, &xp); }
+        else { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_square.gfx_pipe);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_square.gfx_pl, 0, 1, &set, 0, NULL); }
+        vkCmdDraw(cb, 3, 1, 0, 0);
+        vkCmdEndRendering(cb);
+        dst->gpu_w = 1; vk_img_barrier_all(cb);
+        if (g_cmp.n > 0 && --g_cmp.n == 0 && formats_ok && square_pipeline(0)) {
+            // A failed comparison can leave scratch-image transitions after the barrier above.
+            if (!cmp_old_path(cb, dst, region, source_view, ow, oh)) vk_img_barrier_all(cb);
+        }
+        return 1;
+    }
+    if (!(dst->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return 0;
+    if ((ow + 15u) / 16u > V.props.limits.maxComputeWorkGroupCount[0] || (oh + 7u) / 8u > V.props.limits.maxComputeWorkGroupCount[1]) return 0;
+    if (!formats_ok || !square_pipeline(sgsr)) return 0;
     vk_end_pass_land(); VkCommandBuffer cb = vk_cmd();
     vk_tex_prepare(cb, src); vk_tex_prepare(cb, dst); vk_img_barrier_all(cb);
     if (!square_image_get(cb, ow, oh)) return 0;
@@ -119,7 +288,7 @@ int vk_upscale_square(vkimg_t *src, VkImageView source_view, vkimg_t *dst, const
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &images[1], NULL, NULL}};
     vkUpdateDescriptorSets(V.dev, 2, ws, 0, NULL);
     square_pc pc = {ow, oh};
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_square.pipe);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_square.pipe[sgsr]);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_square.pl, 0, 1, &set, 0, NULL);
     vkCmdPushConstants(cb, g_square.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
     vkCmdDispatch(cb, (ow + 15) / 16, (oh + 7) / 8, 1);
@@ -155,4 +324,74 @@ int vk_upscale_square_key(uint64_t key) {
     }
     for (int i = 0; i < g_square_count; i++) if (g_square_keys[i] == key) return 1;
     return 0;
+}
+
+// (DM_VK_UPSCALER_CMP) the old path into a scratch B10G11R11 image, then the destination and the scratch copied to a host-visible buffer, in this command buffer
+static int cmp_old_path(VkCommandBuffer cb, vkimg_t *dst, const VkImageBlit *region, VkImageView source_view, uint32_t ow, uint32_t oh) {
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_B10G11R11_UFLOAT_PACK32, {ow, oh, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+        VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
+    if (vkCreateImage(V.dev, &ci, NULL, &g_cmp.scratch)) return 0;
+    VkMemoryRequirements rq; vkGetImageMemoryRequirements(V.dev, g_cmp.scratch, &rq);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, rq.size, vk_mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)};
+    if (vkAllocateMemory(V.dev, &ai, NULL, &g_cmp.smem) || vkBindImageMemory(V.dev, g_cmp.scratch, g_cmp.smem, 0)) return 0;
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, (VkDeviceSize)ow * oh * 4 * (2 + CMP_X), VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL};
+    if (vkCreateBuffer(V.dev, &bi, NULL, &g_cmp.buf)) return 0;
+    VkMemoryRequirements br; vkGetBufferMemoryRequirements(V.dev, g_cmp.buf, &br);
+    VkMemoryAllocateInfo bai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, br.size, vk_mem_type(br.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
+    if (vkAllocateMemory(V.dev, &bai, NULL, &g_cmp.bmem) || vkBindBufferMemory(V.dev, g_cmp.buf, g_cmp.bmem, 0)) return 0;
+    VkImageMemoryBarrier ib = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+        g_cmp.scratch, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
+    if (!square_image_get(cb, ow, oh)) return 0;
+    VkDescriptorSet set = vk_alloc_set(g_square.dsl); if (!set) return 0;
+    VkDescriptorImageInfo images[2] = {{g_square.sampler, source_view, VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, g_square.image.view, VK_IMAGE_LAYOUT_GENERAL}};
+    VkWriteDescriptorSet ws[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &images[0], NULL, NULL},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &images[1], NULL, NULL}};
+    vkUpdateDescriptorSets(V.dev, 2, ws, 0, NULL);
+    square_pc pc = {ow, oh};
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_square.pipe[0]);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_square.pl, 0, 1, &set, 0, NULL);
+    vkCmdPushConstants(cb, g_square.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    vkCmdDispatch(cb, (ow + 15) / 16, (oh + 7) / 8, 1);
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    VkImageBlit bl = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)ow, (int32_t)oh, 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)ow, (int32_t)oh, 1}}};
+    vkCmdBlitImage(cb, g_square.image.img, VK_IMAGE_LAYOUT_GENERAL, g_cmp.scratch, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST);
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    VkBufferImageCopy c0 = {0, 0, 0, region->dstSubresource, {0, 0, 0}, {ow, oh, 1}}, c1 = {(VkDeviceSize)ow * oh * 4, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {ow, oh, 1}};
+    vkCmdCopyImageToBuffer(cb, dst->img, VK_IMAGE_LAYOUT_GENERAL, g_cmp.buf, 1, &c0);
+    vkCmdCopyImageToBuffer(cb, g_cmp.scratch, VK_IMAGE_LAYOUT_GENERAL, g_cmp.buf, 1, &c1);
+    for (int x = 0; x < CMP_X && square_exact_pipeline(); x++) {   // each mode of the exact pass into its own image, then into the buffer after the two above
+        VkImageCreateInfo xi = ci; xi.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        if (vkCreateImage(V.dev, &xi, NULL, &g_cmp.x[x])) break;
+        VkMemoryRequirements xr; vkGetImageMemoryRequirements(V.dev, g_cmp.x[x], &xr);
+        VkMemoryAllocateInfo xa = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, xr.size, vk_mem_type(xr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)};
+        if (vkAllocateMemory(V.dev, &xa, NULL, &g_cmp.xm[x])) { vkDestroyImage(V.dev, g_cmp.x[x], NULL); break; }
+        vkBindImageMemory(V.dev, g_cmp.x[x], g_cmp.xm[x], 0);
+        VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, g_cmp.x[x], VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_B10G11R11_UFLOAT_PACK32, {0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        if (vkCreateImageView(V.dev, &vi, NULL, &g_cmp.xv[x])) { vkFreeMemory(V.dev, g_cmp.xm[x], NULL); vkDestroyImage(V.dev, g_cmp.x[x], NULL); break; }
+        g_cmp.nx = x + 1;
+        VkImageMemoryBarrier xb = ib; xb.image = g_cmp.x[x]; xb.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &xb);
+        VkDescriptorSet xs = vk_alloc_set(g_square.gfx_dsl); if (!xs) break;
+        VkDescriptorImageInfo xii = {g_square.sampler, source_view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet xw = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, xs, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &xii, NULL, NULL};
+        vkUpdateDescriptorSets(V.dev, 1, &xw, 0, NULL);
+        VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, NULL, g_cmp.xv[x], VK_IMAGE_LAYOUT_GENERAL, 0, VK_NULL_HANDLE, 0, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE, {0}};
+        VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, {{0, 0}, {ow, oh}}, 1, 0, 1, &ca, NULL, NULL};
+        VkViewport vp = {0.0f, 0.0f, (float)ow, (float)oh, 0.0f, 1.0f}; VkRect2D sc = {{0, 0}, {ow, oh}};
+        square_xpc xp = {ow, oh, (uint32_t)x};
+        vkCmdBeginRendering(cb, &ri); vkCmdSetViewport(cb, 0, 1, &vp); vkCmdSetScissor(cb, 0, 1, &sc);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_square.xpipe);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_square.xpl, 0, 1, &xs, 0, NULL);
+        vkCmdPushConstants(cb, g_square.xpl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof xp, &xp);
+        vkCmdDraw(cb, 3, 1, 0, 0); vkCmdEndRendering(cb);
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        VkBufferImageCopy cx = {(VkDeviceSize)ow * oh * 4 * (2 + x), 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {ow, oh, 1}};
+        vkCmdCopyImageToBuffer(cb, g_cmp.x[x], VK_IMAGE_LAYOUT_GENERAL, g_cmp.buf, 1, &cx);
+    }
+    vk_img_barrier_all(cb);
+    g_cmp.w = ow; g_cmp.h = oh; g_cmp.pending = 1;
+    VKLOG("upscaler compare (DM_VK_UPSCALER_CMP): both paths recorded for %ux%u", ow, oh);
+    return 1;
 }

@@ -7,6 +7,8 @@
 # A config that uses anything else (asm_a64, DECLARATIONS, VARIABLE / HEAP / ALIAS addresses, refresh_rate) is refused whole: its entries work together, and half of them
 # can leave the game worse off than at 30 fps. Of the 1,462 configs on 2026-10-28, 1,160 convert.
 # The warehouse has no license: its configs are fetched for the player's own build at port time and never kept in the repository.
+# AMEND: entries this host must write differently for a build, found here (not the warehouse's): the entry, as the porter converts it, is replaced by the rows given, and
+# left as it is (with a red line) when the config changed. A config written for a Switch can rely on what FPSLocker does there and the host does not (its own frame delay).
 import ast, math, re, struct, urllib.error, urllib.request
 from pathlib import Path
 
@@ -18,6 +20,32 @@ OPS = ('<', '<=', '>', '>=', '==', '!=')
 
 
 class Refused(Exception): pass
+
+
+# Kirby and the Forgotten Land 1.0.0 (main d9ba7db7…): the game's frame-rate controller, [main+0xa72628] (its scripts reach it as App frame-rate bindings, main+0x69bb98..0x69bd90).
+# Its mode, +0x50: 2 is the game's own (main+0x53278c): it waits +0x2c vsyncs a frame (2) and steps the game by the vsyncs that really passed, averaged over 4 frames and
+# clamped to +0x24 (3.0), a float at +0x5c that every system multiplies its 1/60 s step by. Mode 0, which the config's interval entry writes ("unlocks framerate and sets
+# dynamic game speed"), is a fixed 60 fps mode: it waits one vsync and steps by a constant 1 (+0x04), whatever the frame took. On the Switch FPSLocker paces it; here every
+# frame shown later than 1/60 s slows the game by as much: the pause menu's 30 fps cap ran all of it at half speed, and the host's adaptive 40 fps steps (perf_android.c) at
+# two thirds; the talking (text typed at a fixed count per step, 15 characters a second as on the Switch) is where it showed. So mode 2 stays and its own setting is lifted:
+# +0x28 the frame rate (30 → 60) and +0x2c the vsyncs per frame (2 → 1); 30 / 2 under the pause menu's cap, the game's own values. Written only while the mode is 2
+AMEND = {
+    'd9ba7db72ffafecd07f5f5535dec0573': {
+        'ALL_FPS entry 1': (('int32', '0xa72628,0x50', '0', '0', '-'), [
+            ('frame-rate setting: rate', 'int32', '0xa72628,0x28', '30', '60', 'int32 0xa72628,0x50 == 2'),
+            ('frame-rate setting: vsyncs', 'int32', '0xa72628,0x2c', '2', '1', 'int32 0xa72628,0x50 == 2')]),
+    },
+}
+
+
+def amend(build_id, what, row):
+    """The rows to write for converted entry what (row: its fields after the name) of this build: AMEND's, or the entry itself"""
+    a = AMEND.get(build_id, {}).get(what)
+    if not a: return [(what,) + tuple(row)]
+    if tuple(row) != a[0]:
+        print(f'[RED] fpslocker: {what} of build {build_id} is not the entry AMEND replaces ({row} != {a[0]}); written as the config has it')
+        return [(what,) + tuple(row)]
+    return a[1]
 
 
 def url(title_id, build_id): return RAW.format(tid=title_id.upper(), bid=build_id[:16].upper())
@@ -130,7 +158,7 @@ def convert(text, image, build_id, source=''):
             cv = values(e.get('compare_value'), ck, 60, False)
             if len(cv) != 1: raise Refused(f'{what}: compare value {e.get("compare_value")!r}')
             cmp = f'{ck} {chain(e.get("compare_address"), what)} {op} {fmt(cv, ck)}'
-        rows.append(f'{what}\t{kind}\t{chain(e.get("address"), what)}\t{v[30]}\t{v[60]}\t{cmp}')
+        rows += ['\t'.join(r) for r in amend(build_id, what, (kind, chain(e.get('address'), what), v[30], v[60], cmp))]
     for i, e in enumerate(y.get('MASTER_WRITE') or []):
         what = f'MASTER_WRITE entry {i + 1}'
         if not isinstance(e, dict) or e.get('type') != 'bytes': raise Refused(f'{what}: type {e.get("type") if isinstance(e, dict) else e!r} (only bytes)')

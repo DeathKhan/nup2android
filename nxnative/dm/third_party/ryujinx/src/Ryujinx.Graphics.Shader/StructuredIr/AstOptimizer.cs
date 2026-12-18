@@ -35,7 +35,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                         // Raw vector helpers overwrite gmem_vec: keep each caller's component snapshots at their original position.
                         // (upstream nx2android 2ca10690d, the same bug: Final Fantasy Resonance's radix sort scatter 98dee7b8a8eb9f9f and scan 5854663e6002c250 read the
                         // last count back from the word just stored; moved to its use, the load read it after the store, and the fog boxes blinked on both Adreno drivers)
-                        if (propVar.Defs.Count == 1 && isWorthPropagating && !UsedByCall(propVar) &&
+                        if (context.Propagate && propVar.Defs.Count == 1 && isWorthPropagating && !UsedByCall(propVar) &&
                             !HasSideEffects(assignment.Source) && !ReadsMutableMemory(assignment.Source))
                         {
                             PropagateExpression(propVar, assignment.Source);

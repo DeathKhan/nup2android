@@ -359,7 +359,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                 definitions,
                 resourceManager,
                 Options.TargetLanguage,
-                Options.Flags.HasFlag(TranslationFlags.DebugMode));
+                Options.Flags.HasFlag(TranslationFlags.DebugMode),
+                GpuAccessor.QueryHostPropagateExpressions());
 
             int geometryVerticesPerPrimitive = Definitions.OutputTopology switch
             {

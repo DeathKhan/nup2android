@@ -420,6 +420,17 @@ class FpsLocker(unittest.TestCase):   # porter/fpslocker.py: FPSLocker-Warehouse
         from porter import fpslocker
         ns = {}; exec(fpslocker.patches_py(self.BID, cuts), ns); self.assertEqual(ns['CUTS'][self.BID][0][:3], (0x10, '101112', '1f2003'))
 
+    def test_amend_kirby_interval(self):   # Kirby 1.0.0's interval entry (mode 0, fixed step) → the game's own drop-frame mode at 60; another build's entry is untouched
+        text = ('ALL_FPS:\n  -\n    type: write\n    address: [MAIN, 0xA72628, 0x50]\n    value_type: int32\n    value: 0\n'
+                '  -\n    type: evaluate_write\n    address: [MAIN, 0xA726B0, 0x140]\n    value_type: float\n    value: ["(30 / FPS_TARGET) * 1.95"]\n')
+        from porter import fpslocker
+        tsv, _ = fpslocker.convert(text, b'', 'd9ba7db72ffafecd07f5f5535dec0573', 'test')
+        rows = [l.split('\t') for l in tsv.splitlines() if not l.startswith('#')]
+        self.assertEqual(rows[1], ['frame-rate setting: rate', 'int32', '0xa72628,0x28', '30', '60', 'int32 0xa72628,0x50 == 2'])
+        self.assertEqual(rows[2], ['frame-rate setting: vsyncs', 'int32', '0xa72628,0x2c', '2', '1', 'int32 0xa72628,0x50 == 2'])
+        self.assertEqual(rows[3][0], 'ALL_FPS entry 2'); self.assertEqual(len(rows), 4)
+        self.assertEqual(self.rows(text)[0][1], ['ALL_FPS entry 1', 'int32', '0xa72628,0x50', '0', '0', '-'])
+
     def test_url(self):
         from porter import fpslocker
         self.assertTrue(fpslocker.url('0100fd501f95a000', self.BID).endswith('/patches/0100FD501F95A000/D49165C05EAD8AE1.yaml'))

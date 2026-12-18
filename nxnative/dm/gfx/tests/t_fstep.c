@@ -44,8 +44,153 @@ static void asis_cases(void) {
         check(m.s.k == 2 && probes >= 2 && probes <= 4 && at1 <= 200, b);
     }
 }
+// Fine mode (nvn_fstep.fine with per_vsync 2): the unit is a tick of 1/120 s
+static unsigned rnd_s;
+static double rnd(void) { rnd_s = rnd_s * 1664525u + 1013904223u; return (rnd_s >> 8) / 16777216.0; }
+// n frames of work between lo and hi (the GPU's time the same); at: the frames held at each hold
+static void runj(sim *m, int n, double lo, double hi, int kmin, int kmax, int *at) {
+    for (int i = 0; i < n; i++) {
+        int k = m->s.k ? m->s.k : kmin, step = m->next ? m->next : kmin; double w = lo + (hi - lo) * rnd(), shown = w > k ? w : k;
+        if (at && k < 8) at[k]++;
+        m->real += shown; m->game += step; m->s.gpu = w;
+        m->next = nvn_fstep_next(&m->s, shown, w, kmin, kmax, 0, 0);
+    }
+}
+static void fine_cases(void) {
+    char b[240];
+    {   // stride 2 decides as whole vsyncs do: the same frames in ticks give twice the hold and twice the step, frame for frame (scenes of 0.5-3.3 vsyncs, hitches, both caps, the
+        // game's own step, GPU times and the GPU-slowed probes)
+        nvn_fstep a = {0}, f = {0}; nvn_fgpu ga = {0}, gf = {0}; f.fine = 1; f.per_vsync = 2; f.stride = 2; gf.stride = 2; a.probe_near = f.probe_near = 1;
+        rnd_s = 7; int diff = 0, kmin = 1, kmax = 3, left = 0, fixed = 0; double base = 0.6;
+        for (int i = 0; i < 200000; i++) {
+            if (!left--) {
+                static const double bases[] = {0.5, 0.8, 0.95, 1.05, 1.2, 1.6, 1.75, 1.95, 2.1, 2.4, 2.9, 3.3};
+                base = bases[(int)(rnd() * 12)]; left = 30 + (int)(rnd() * 900); kmin = rnd() < 0.3 ? 2 : 1; kmax = kmin == 2 && rnd() < 0.5 ? 2 : 3; fixed = rnd() < 0.05 ? 1 + (int)(rnd() * 3) : 0;
+            }
+            double w = base * (0.92 + 0.16 * rnd()) + (rnd() < 0.01 ? 4 * rnd() : 0), gpu = rnd() < 0.9 ? w * (0.6 + 0.4 * rnd()) : 0;
+            int ka = a.k ? a.k : kmin; double shown = (w > ka ? w : ka) + (rnd() < 0.05 ? 0.3 * rnd() : 0);
+            int slow = nvn_fstep_gpu_slowed(&ga, gpu, ka, kmin, nvn_fstep_probe_phase(&a)), slowf = nvn_fstep_gpu_slowed(&gf, 2 * gpu, f.k ? f.k : 2 * kmin, 2 * kmin, nvn_fstep_probe_phase(&f));
+            a.gpu = gpu; f.gpu = 2 * gpu;
+            int sa = nvn_fstep_next(&a, shown, w, kmin, kmax, fixed, slow), sf = nvn_fstep_next(&f, 2 * shown, 2 * w, 2 * kmin, 2 * kmax, 2 * fixed, slowf);
+            diff += sf != 2 * sa || f.k != 2 * a.k || slow != slowf;
+        }
+        snprintf(b, sizeof b, "ticks, stride 2: twice the hold and step of whole vsyncs on 200,000 frames (%d differ; %llu ups, %llu downs, %llu probes)", diff, (unsigned long long)a.ups, (unsigned long long)a.downs, (unsigned long long)a.probes);
+        check(!diff && a.ups > 100 && a.downs > 100 && a.probes > 10 && f.ups == a.ups && f.probes == a.probes && f.paid == a.paid, b);
+    }
+    {   // Ocarina of Time's heaviest Kokiri view on the Odin 3 (GPU 35.5-40 ms: 2.13-2.4 vsyncs, 4.26-4.8 ticks) after the world's loading hitch: 20 fps in whole vsyncs, 24 fps in ticks
+        sim v = {0}; v.s.probe_near = 1; rnd_s = 11; int atv[8] = {0};
+        runj(&v, 600, 0.55, 0.75, 1, 3, 0); runj(&v, 8, 3.0, 3.5, 1, 3, 0); runj(&v, 1800, 2.13, 2.4, 1, 3, atv);
+        snprintf(b, sizeof b, "whole vsyncs: a view of 2.13-2.4 vsyncs holds 3 (20 fps; k %d, %d of 1800 frames)", v.s.k, atv[3]);
+        check(v.s.k == 3 && atv[3] == 1800, b);
+        sim m = {0}; m.s.probe_near = 1; m.s.fine = 1; m.s.per_vsync = 2; m.s.stride = 1; rnd_s = 11; int at[8] = {0};
+        runj(&m, 600, 1.1, 1.5, 2, 6, 0); runj(&m, 8, 6.0, 7.0, 2, 6, 0);
+        check(m.s.k == 6, "ticks: the loading hitch steps to hold 6");
+        runj(&m, 1800, 4.26, 4.8, 2, 6, at);
+        snprintf(b, sizeof b, "ticks: the same view (4.26-4.8 ticks) comes back to hold 5 and stays (24 fps; k %d, %d of 1800 frames at 5, %d at 4)", m.s.k, at[5], at[4]);
+        check(m.s.k == 5 && at[5] >= 1500 && !at[4] && !at[3], b);
+        // a hitch of 9 ticks every 200 frames: paid back a tick a frame at hold 5 (step 6), and the view keeps hold 5
+        double r0 = m.real, g0 = m.game; uint64_t p0 = m.s.paid; int ath[8] = {0};
+        for (int i = 0; i < 10; i++) { runj(&m, 199, 4.26, 4.8, 2, 6, ath); runj(&m, 1, 9, 9, 2, 6, ath); }
+        runj(&m, 100, 4.26, 4.8, 2, 6, ath);
+        snprintf(b, sizeof b, "ticks: hitches at hold 5 are paid back (real %.0f, game %.0f ticks, %llu paid; %d of 2100 frames at 5)", m.real - r0, m.game - g0, (unsigned long long)(m.s.paid - p0), ath[5]);
+        check(fabs((m.real - r0) - (m.game - g0)) <= 4 && m.s.paid - p0 >= 30 && ath[5] == 2100, b);
+        // the screen leaves 120 Hz (stride 2): the hold goes to whole vsyncs at once and stays there; back at 120 Hz the hold that held (5) is tried again
+        m.s.stride = 2; runj(&m, 1, 4.26, 4.8, 2, 6, 0);
+        int k1 = m.s.k, odd = 0; for (int i = 0; i < 600; i++) { runj(&m, 1, 4.26, 4.8, 2, 6, 0); odd += m.s.k & 1; }
+        snprintf(b, sizeof b, "ticks: stride 2 moves hold 5 to 6 at once and keeps whole vsyncs (k %d then %d, %d odd holds)", k1, m.s.k, odd);
+        check(k1 == 6 && m.s.k == 6 && !odd, b);
+        int atb[8] = {0}; m.s.stride = 1; runj(&m, 900, 4.26, 4.8, 2, 6, atb);
+        snprintf(b, sizeof b, "ticks: back at stride 1 hold 5 returns (k %d, %d of 900 frames at 5)", m.s.k, atb[5]);
+        check(m.s.k == 5 && atb[5] >= 600, b);
+    }
+    {   // the same view as measured on the Odin 3 with the tick build (cost 4.38-4.87 ticks at hold 6, GPU 38.8-40.4 ms): hold 5 (24 fps), and it stays there
+        sim m = {0}; m.s.probe_near = 1; m.s.fine = 1; m.s.per_vsync = 2; m.s.stride = 1; rnd_s = 17; int at[8] = {0};
+        runj(&m, 600, 1.1, 1.5, 2, 6, 0); runj(&m, 8, 6.0, 7.0, 2, 6, 0); runj(&m, 1800, 4.38, 4.87, 2, 6, at);
+        snprintf(b, sizeof b, "ticks: the measured view (4.38-4.87 ticks) holds 5 (24 fps; k %d, %d of 1800 frames at 5, %d at 6, %d at 4)", m.s.k, at[5], at[6], at[4]);
+        check(m.s.k == 5 && at[5] >= 1600 && !at[4], b);
+        // hot (4.6-5.16 ticks, the later samples of the same run): 5 or 6, never shorter, and few hold changes
+        uint64_t c0 = m.s.ups + m.s.downs; int ah[8] = {0}; runj(&m, 3600, 4.6, 5.16, 2, 6, ah);
+        snprintf(b, sizeof b, "ticks: the view hot (4.6-5.16 ticks) holds 5 or 6 (%d and %d of 3600 frames, %llu hold changes)", ah[5], ah[6], (unsigned long long)(m.s.ups + m.s.downs - c0));
+        check(ah[5] + ah[6] == 3600 && m.s.ups + m.s.downs - c0 <= 12, b);
+    }
+    {   // views between the whole-vsync holds: 19-24 ms (2.3-2.9 ticks) holds 3 ticks (40 fps) where whole vsyncs hold 30
+        sim m = {0}; m.s.probe_near = 1; m.s.fine = 1; m.s.per_vsync = 2; m.s.stride = 1; rnd_s = 13; int at[8] = {0};
+        runj(&m, 600, 1.1, 1.5, 2, 6, 0); runj(&m, 1800, 2.3, 2.9, 2, 6, at);
+        snprintf(b, sizeof b, "ticks: a view of 2.3-2.9 ticks holds 3 (40 fps; k %d, %d of 1800 frames at 3, %d at 4)", m.s.k, at[3], at[4]);
+        check(m.s.k == 3 && at[3] >= 1700 && !at[5] && !at[6], b);
+        // and each lighter view steps down one hold: 5 -> 4 at 27.5-30 ms, 4 -> 3 at 18-21.5 ms, 3 -> 2 at 10-13 ms; none at a cost just under the hold (4.93-5.0 ticks at hold 6)
+        sim d = {0}; d.s.probe_near = 1; d.s.fine = 1; d.s.per_vsync = 2; d.s.stride = 1;
+        runj(&d, 300, 1.1, 1.5, 2, 6, 0); runj(&d, 8, 6.0, 7.0, 2, 6, 0); runj(&d, 900, 4.93, 5.0, 2, 6, 0); int k6 = d.s.k;
+        runj(&d, 600, 4.3, 4.6, 2, 6, 0); int k5 = d.s.k;
+        runj(&d, 600, 3.3, 3.6, 2, 6, 0); int k4 = d.s.k;
+        runj(&d, 600, 2.15, 2.6, 2, 6, 0); int k3 = d.s.k;
+        runj(&d, 600, 1.2, 1.6, 2, 6, 0);
+        snprintf(b, sizeof b, "ticks: lighter views step down a hold at a time (holds %d %d %d %d %d, want 6 5 4 3 2)", k6, k5, k4, k3, d.s.k);
+        check(k6 == 6 && k5 == 5 && k4 == 4 && k3 == 3 && d.s.k == 2, b);
+    }
+    {   // Ocarina of Time on the Odin 3, a hitch at the title before the world: the light scene walks 6 -> 5 -> 4 -> 3 -> 2 and each hold keeps its cost (kheld); the heaviest
+        // view (4.3-4.9 ticks) then holds 5 with no trial to 4, which a cost of 1.1-1.5 ticks at hold 4 does not speak for
+        sim m = {0}; m.s.probe_near = 1; m.s.fine = 1; m.s.per_vsync = 2; m.s.stride = 1; rnd_s = 17; int at[8] = {0};
+        runj(&m, 300, 1.1, 1.5, 2, 6, 0); runj(&m, 8, 6.0, 7.0, 2, 6, 0); int k6 = m.s.k;
+        runj(&m, 1500, 1.1, 1.5, 2, 6, 0); int k2 = m.s.k, learned = m.s.kheld[4] > 0 && m.s.kheld[5] > 0;
+        runj(&m, 3000, 4.3, 4.9, 2, 6, at);
+        snprintf(b, sizeof b, "ticks: costs held in a light scene start no trial in a heavy one (holds %d %d then %d; %d of 3000 frames at 5, %d at 4, %llu failed)", k6, k2, m.s.k, at[5], at[4], (unsigned long long)m.s.failed);
+        check(k6 == 6 && k2 == 2 && learned && m.s.k == 5 && at[5] >= 2900 && !at[4] && !m.s.failed, b);
+    }
+    {   // Ocarina of Time's village view on the Odin 3 (2026-11-28): GPU 2.6-2.9 ticks, while the game's CPU time takes the whole hold (its waits are not the pacing wait,
+        // so the cost is the hold). The loading hitch steps 2 -> 6 with the GPU reported slowed, a probe goes 6 -> 5 and holds; from there the GPU-fit trials walk to 3 (40 fps)
+        sim m = {0}; m.s.probe_near = 1; m.s.fine = 1; m.s.per_vsync = 2; m.s.stride = 1; rnd_s = 29; int at[8] = {0}, k5 = 0;
+        runj(&m, 600, 1.1, 1.5, 2, 6, 0); runj(&m, 8, 6.0, 7.0, 2, 6, 0); int k6 = m.s.k;
+        for (int i = 0; i < 1800; i++) {
+            int k = m.s.k ? m.s.k : 2, step = m.next ? m.next : 2; double g = 2.6 + 0.3 * rnd(), cost = k - 0.05 > g ? k - 0.05 : g, shown = cost > k ? cost : k;
+            if (i >= 600 && k < 8) at[k]++;
+            m.real += shown; m.game += step; m.s.gpu = g;
+            m.next = nvn_fstep_next(&m.s, shown, cost, 2, 6, 0, i < 120);   // (the GPU counts as slowed against hold 2's reference until the probe)
+            if (m.s.k == 5) k5 = 1;
+        }
+        snprintf(b, sizeof b, "ticks: a probe that holds above kmin lets the GPU-fit trials go on (hold %d, then %d; %d of the last 1200 frames at 3, %d at 5)", k6, m.s.k, at[3], at[5]);
+        check(k6 == 6 && k5 && m.s.k == 3 && at[3] >= 1100 && !at[2], b);
+    }
+    {   // a view that held 4 (3.7-3.8 ticks), then one of 4.5-4.65 at hold 5 that a stretched clock could explain: the trials to 4 fail with late frames of 5.3 ticks, a step
+        // to 6 and a trial back to 5 that holds. Three trials to 4, then none (before, the trial that held at 5 cleared the count and they went on for good)
+        sim m = {0}; m.s.probe_near = 1; m.s.fine = 1; m.s.per_vsync = 2; m.s.stride = 1; rnd_s = 19;
+        runj(&m, 300, 1.1, 1.5, 2, 6, 0); runj(&m, 300, 3.7, 3.8, 2, 6, 0); int k4 = m.s.k, to4 = 0, at6 = 0, last4 = 0;
+        for (int i = 0; i < 9000; i++) {
+            int k0 = m.s.k; double lo = k0 <= 4 ? 5.3 : 4.5, hi = k0 <= 4 ? 5.3 : 4.65;
+            runj(&m, 1, lo, hi, 2, 6, 0);
+            if (k0 == 5 && m.s.k == 4) { to4++; last4 = i; }
+            at6 += m.s.k == 6;
+        }
+        snprintf(b, sizeof b, "ticks: trials back to a hold that no longer holds end after three (hold %d then %d; %d trials to 4, the last at frame %d, %d frames at 6)", k4, m.s.k, to4, last4, at6);
+        check(k4 == 4 && m.s.k == 5 && to4 == 3 && last4 < 3000, b);
+    }
+    {   // Ocarina of Time on the Odin 3 over 30 minutes (the GPU at 967 MHz): 4.42-4.88 ticks at hold 6, which fits hold 5 by the fine margin; at hold 5 the frames hold
+        // 7-320 frames and then run late (5.3 ticks). Each run cut short doubles the wait before the next trial (1 s to 64 s): the view stays at 6 but for a trial a minute
+        sim m = {0}; m.s.probe_near = 1; m.s.fine = 1; m.s.per_vsync = 2; m.s.stride = 1; rnd_s = 23;
+        runj(&m, 300, 1.1, 1.5, 2, 6, 0); runj(&m, 8, 6.0, 7.0, 2, 6, 0);
+        int to5 = 0, at6 = 0, left = 0, n = 36000;
+        for (int i = 0; i < n; i++) {
+            int k0 = m.s.k; double lo = k0 >= 6 ? 4.42 : left > 0 ? 4.6 : 5.3, hi = k0 >= 6 ? 4.88 : left > 0 ? 5.1 : 5.3;
+            if (k0 == 5 && left > 0) left--;
+            runj(&m, 1, lo, hi, 2, 6, 0);
+            if (k0 == 6 && m.s.k == 5) { to5++; left = 7 + (int)(313 * rnd()); }
+            at6 += m.s.k == 6;
+        }
+        snprintf(b, sizeof b, "ticks: a hold that keeps failing after it held is tried once a minute (%d trials to 5 in 30 min, %d of %d frames at 6, %d runs cut short)", to5, at6, n, m.s.nfail[5]);
+        check(to5 <= 40 && at6 >= n * 85 / 100 && m.s.nfail[5] == FSTEP_NEAR_MAX, b);
+        // a lighter view (4.0-4.2 ticks, within FSTEP_FIT's share of hold 5) does not wait for that: hold 5 within the 8 s hold-off
+        sim l = m; int at[8] = {0}; runj(&l, 240, 4.0, 4.2, 2, 6, at);
+        snprintf(b, sizeof b, "ticks: a lighter view goes to the hold at once all the same (hold %d, %d of 240 frames at 6)", l.s.k, at[6]);
+        check(l.s.k == 5 && at[6] <= 200, b);
+        // the same view once hold 5 holds (the clock back at 1050 MHz: 4.42-4.88 ticks at either hold): there within the 64 s, and a run of 32 s clears the count
+        int a2[8] = {0}; runj(&m, 1500, 4.42, 4.88, 2, 6, a2); int k5 = m.s.k, nf = m.s.nfail[5]; runj(&m, 900, 4.42, 4.88, 2, 6, 0);
+        snprintf(b, sizeof b, "ticks: and the hold is taken again when it holds (hold %d after %d frames at 6, runs cut short %d then %d)", k5, a2[6], nf, m.s.nfail[5]);
+        check(k5 == 5 && m.s.k == 5 && a2[6] <= 1400 && m.s.nfail[5] == 0, b);
+    }
+}
 int main(void) {
     asis_cases();
+    fine_cases();
     {   // 120 fps (hle_nvn.c fps_high): kmin 1, kmax 2, in ticks of 1/120 s. The target follows the hold, so a hold above what frames take is the game at the right speed
         sim m = {0}; m.s.per_vsync = 2;
         run(&m, 120, 0.7, 1, 2, 0); check(m.s.k == 1, "120 fps: frames of 5.8 ms hold 120");
@@ -434,16 +579,19 @@ int main(void) {
         }
     }
     {   // A hold that held, then a longer one where the GPU's clock stretches the work (nvn_fstep.h kheld): Ocarina of Time on the Odin 3, 20-22 ms at hold 2, 26-31 ms at hold 3
-        // after one heavy moment. The frames come back to hold 2; a scene that really got heavier tries it three times, then stays at hold 3
-        for (int heavier = 0; heavier < 2; heavier++) {
+        // after one heavy moment. The frames come back to hold 2; a scene whose cost at hold 3 a stretched clock could explain, but which does not fit hold 2, tries it three
+        // times, then stays at hold 3; one that costs more at hold 3 than the clock could stretch what held hold 2 (1.5 x 1.25) is not tried at all
+        for (int heavier = 0; heavier < 3; heavier++) {
             sim m = {0}; run(&m, 60, 0.5, 1, 3, 0);
             for (int i = 0; i < 400; i++) run(&m, 1, m.s.k == 1 ? 1.25 : 1.25, 1, 3, 0);   // the scene: 21 ms, so hold 2
             int at2 = m.s.k == 2; run(&m, 3, 3.5, 1, 3, 0); int at3 = m.s.k == 3;          // one heavy moment
-            for (int i = 0; i < 3000; i++) { double w = heavier ? 2.3 : m.s.k == 3 ? 1.75 : 1.25; run(&m, 1, w, 1, 3, 0); }
+            for (int i = 0; i < 3000; i++) { double w = heavier == 1 ? (m.s.k == 3 ? 1.8 : 2.3) : heavier ? 2.3 : m.s.k == 3 ? 1.75 : 1.25; run(&m, 1, w, 1, 3, 0); }
             if (!heavier) { snprintf(b, sizeof b, "a stretched GPU at hold 3 comes back to the hold 2 that held (k %d, failed %llu)", m.s.k, (unsigned long long)m.s.failed);
                             check(at2 && at3 && m.s.k == 2 && m.s.failed == 0, b); }
-            else { snprintf(b, sizeof b, "  a scene that got heavier: three trials, then hold 3 stays (k %d, failed %llu)", m.s.k, (unsigned long long)m.s.failed);
+            else if (heavier == 1) { snprintf(b, sizeof b, "  a scene that got heavier within the stretch: three trials, then hold 3 stays (k %d, failed %llu)", m.s.k, (unsigned long long)m.s.failed);
                    check(at2 && at3 && m.s.k == 3 && m.s.failed == 3, b); }
+            else { snprintf(b, sizeof b, "  a scene heavier than the stretch: no trial, hold 3 stays (k %d, failed %llu)", m.s.k, (unsigned long long)m.s.failed);
+                   check(at2 && at3 && m.s.k == 3 && m.s.failed == 0, b); }
         }
     }
     {   // The Odin 3 at hold 3 (FSTEP_MISS, FSTEP_SETTLE): frames of 1.2 vsyncs with a 1.86 every 12th, and a trial's first three frames shown at the old pace (3 vsyncs)
@@ -561,6 +709,16 @@ int main(void) {
         snprintf(b, sizeof b, "  frames of 2.7 with a GPU of 1.3: three GPU-fit trials fail, then no more (downs %llu, failed %llu, k %d)", (unsigned long long)f.s.downs, (unsigned long long)f.s.failed, f.s.k);
         check(f.s.k == 3 && f.s.downs == 3 && f.s.failed == 3 && f.s.gfail == 3, b);
         unsigned long long l0 = f.s.late; run(&f, 3000, 2.7, 1, 3, 0); check(f.s.downs == 3 && f.s.late == l0, "    and 3,000 more such frames bring no trial and no late frame");
+    }
+    {   // DM_FSTEP_UP_ROBUST: a burst at hold 1 (frames of 1.2) whose 20th late frame is a 5-vsync hitch steps to the burst's own cost (2), not to the hitch's (3 with kmax 3)
+        sim m = {0}; run(&m, 120, 0.5, 1, 3, 0); run(&m, 19, 1.2, 1, 3, 0); run(&m, 1, 5.0, 1, 3, 0);
+        check(m.s.k == 3 && m.s.up_by == 3, "burst ending in a hitch, as before: steps to the hitch's cost (3)");
+        sim r = {0}; r.s.robust = 1; run(&r, 120, 0.5, 1, 3, 0); run(&r, 19, 1.2, 1, 3, 0); run(&r, 1, 5.0, 1, 3, 0);
+        check(r.s.k == 2 && r.s.up_by == 3, "  robust: the same burst steps to its frames' mean (2)");
+        sim h = {0}; h.s.robust = 1; run(&h, 120, 0.5, 1, 3, 0); run(&h, 2, 2.6, 1, 3, 0); run(&h, 1, 6.0, 1, 3, 0);
+        check(h.s.k == 3 && h.s.up_by == 2, "  robust: three heavy late frames (2.6, 2.6, 6) step to the shortest (3)");
+        sim l = {0}; l.s.robust = 1; run(&l, 120, 0.5, 1, 3, 0); run(&l, 3, 6.0, 1, 3, 0);
+        check(l.s.k == 3, "  robust: a load (three frames of 6) still steps to the longest hold");
     }
     printf("== %d checks, %d failed ==\n", checks, fail);
     return fail != 0;

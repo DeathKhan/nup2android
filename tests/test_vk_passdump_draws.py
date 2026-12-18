@@ -90,11 +90,11 @@ int main(void){
 
     def test_only_emitted_guest_draws_hook_and_preserve_readback_order(self):
         s=(ROOT/"nxnative/dm/android/gfx_vk_exec.c").read_text(encoding='utf-8')
-        for name,count in [("static void draw(const p_draw *d) {",4),
-                           ("static void draw_idx(",3),("static void mesh_draw_one(const p_draw *d, uint32_t batch) {",1)]:
+        for name,pd_count,occ_count in [("static void draw(const p_draw *d) {",4,4),
+                           ("static void draw_idx(",3,3),("static void mesh_draw_one(const p_draw *d, uint32_t batch) {",1,3)]:
             f=extract(s,name)
-            self.assertEqual(f.count("pass_dump_draw_checkpoint("),count)
-            self.assertEqual(f.count("vk_occ_draw();"),count)
+            self.assertEqual(f.count("pass_dump_draw_checkpoint("),pd_count)
+            self.assertEqual(f.count("vk_occ_draw();"),occ_count)
             self.assertIn("pass_dump_draw_geometry(",f)
         prepare=extract(s,"static int prepare_draw(")
         self.assertLess(prepare.index("pass_dump_draw_initial("),prepare.index("vkCmdBindPipeline("))

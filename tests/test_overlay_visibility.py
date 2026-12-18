@@ -39,7 +39,7 @@ static _Atomic int g_set_overlay, g_overlay, g_pads, g_edit;
 static _Atomic int g_menu_tab, g_sv_st, g_menu_hi = -1;
 static int layout, saves;
 // the menu button's hiding (front_android.c g_pad_menukey, pad_watch's answer), declared before dm_overlay_visible as there
-static int g_pad_used; static _Atomic int g_menu, g_pad_menukey;
+static int g_pad_used; static _Atomic int g_menu, g_pad_menukey, g_warm_ui;
 static int64_t mono_ns(void) { return 1; }
 int dm_overlay_layout(void) { return layout; }
 float dm_overlay_scale(void) { return 1; }
@@ -76,6 +76,8 @@ enum { AMOTION_EVENT_AXIS_X, AMOTION_EVENT_AXIS_Y, AMOTION_EVENT_AXIS_Z, AMOTION
        AMOTION_EVENT_AXIS_LTRIGGER, AMOTION_EVENT_AXIS_RTRIGGER, AMOTION_EVENT_AXIS_HAT_X,
        AMOTION_EVENT_AXIS_HAT_Y, AMOTION_EVENT_AXIS_BRAKE, AMOTION_EVENT_AXIS_GAS };
 typedef struct { int source, type, action, key, device; float x, y, axis[10]; } AInputEvent;
+static void warm_press(void) {}
+static void warm_touch(AInputEvent *e, float W, float H) { (void)e; (void)W; (void)H; }
 typedef int ANativeWindow;
 static int width, height, window, vibration = -1, touches, menu_opens, pad_publications;
 static uint64_t g_btn, touch_buttons; static _Atomic uint64_t g_touch_btn;

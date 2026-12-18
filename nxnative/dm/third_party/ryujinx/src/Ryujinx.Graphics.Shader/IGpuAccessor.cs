@@ -314,6 +314,57 @@ namespace Ryujinx.Graphics.Shader
         }
 
         /// <summary>
+        /// nxnative: warp operations in the host's own subgroup forms. The host has subgroup arithmetic reductions, clustered ones too when its
+        /// subgroups are wider than 32 lanes (Vulkan's arithmetic and clustered classes): Ampere REDUX then becomes one reduction instead of a
+        /// ballot and 32 shuffles, SHFL of an immediate lane a broadcast of that lane instead of a shuffle, and MATCH two reductions a word (.ALL)
+        /// or 32 broadcasts (.ANY) instead of 32 shuffles.
+        /// </summary>
+        bool QueryHostUseWarpNative()
+        {
+            return false;
+        }
+
+        /// <summary>
+        /// nxnative: a storage buffer access that the global-to-storage pass makes inline, at a global address x + k (k a constant multiple of 4),
+        /// takes the word index ((x - base) >> 2, arithmetic) + k / 4 instead of ((x + k - base) >> 2, logical): the same word for every access inside
+        /// a buffer under 2 GiB. The guest's loads off one pointer (a struct's fields, the words of a 64- or 128-bit load) then share one index, and the
+        /// host compiler can merge them into vector loads with immediate offsets (Turnip: isam.v).
+        /// </summary>
+        bool QueryHostStorageWordFold()
+        {
+            return false;
+        }
+
+        /// <summary>
+        /// nxnative: whether the AST optimizer moves a single-use expression to its use (expression propagation). On by default. Off for a host
+        /// whose compiler reschedules anyway (the Android chain, Mesa): moved to its use, an expression keeps its operands alive to that point, so a
+        /// run of loads whose results feed a later sum of products held every loaded word at once (Ocarina of Time's grass mesh kernel: 260 words
+        /// live at its peak with propagation, 130 without, against the 128 registers NVIDIA's compiler gave it).
+        /// </summary>
+        bool QueryHostPropagateExpressions()
+        {
+            return true;
+        }
+
+        /// <summary>
+        /// nxnative: arrays of handles read by record (BindlessToArray.RecordWindows) are indexed by record and handle within a window of the record, not by the handle's byte offset / 8.
+        /// </summary>
+        bool QueryHostRecordArrays()
+        {
+            return false;
+        }
+
+        /// <summary>
+        /// nxnative: the game's window of handles read by record from buffer slot <paramref name="slot"/> with records of 1 &lt;&lt; <paramref name="shift"/> bytes (the profile's
+        /// android_record_window): every shader whose own window lies in it takes it, so all of them index one table layout and share the host's texture table.
+        /// </summary>
+        bool QueryHostRecordWindow(int slot, int shift, out int min, out int max)
+        {
+            min = max = 0;
+            return false;
+        }
+
+        /// <summary>
         /// Queries host support for readable images without a explicit format declaration on the shader.
         /// </summary>
         /// <returns>True if formatted image load is supported, false otherwise</returns>

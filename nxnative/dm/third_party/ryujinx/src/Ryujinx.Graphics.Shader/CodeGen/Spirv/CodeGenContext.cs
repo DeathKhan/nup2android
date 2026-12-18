@@ -83,6 +83,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         public bool IsMainFunction { get; private set; }
         public bool MayHaveReturned { get; set; }
         public bool WasNonUniformAccessDeclared { get; set; }
+        // nxnative: the capabilities of a module's subgroup reductions (Instructions.GenerateSubgroupReduce), declared by its first one
+        public bool WasSubgroupArithmeticDeclared { get; set; }
+        public bool WasSubgroupClusteredDeclared { get; set; }
 
         public CodeGenContext(
             StructuredProgramInfo info,

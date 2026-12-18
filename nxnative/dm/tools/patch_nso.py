@@ -6,6 +6,7 @@
 #   mrs tpidrro_el0     → read thread slot KTLR (Horizon ThreadLocalRegion pointer)
 #   svc #n, mrs cntpct_el0 → host gate (gate address taken from thread slot KGATE; once in C, gates.tsv is looked up by return point)
 #   sub sp, sp, xN      → xN rounded up to 16 first (Apple's kernel faults on a misaligned sp, Horizon does not; site_sp_align)
+#   exclusive retry loops with an ordinary store between load and store → one LSE atomic (swpal / ldaddal / ldsetal / ldeoral / casal) when exact, else kept and printed (excl_lse.py)
 #   ldxr* / ldxp → ldaxr* / ldaxp, stxr* / stxp → stlxr* / stlxp: every exclusive access gets acquire or release ordering (exclusive_order_sites; the games ran on the Switch's Cortex-A57 without it, Apple cores need it)
 #   DM_TARGET=android: every A-key pointer authentication instruction → its B-key twin (pac_b_key_sites; Android gives each thread its own A key, the B key is the process's)
 #   the completer of Trinity's per-frame rendezvous: dmb ish between its flag store and its load of the state word (trinity_completer_sites; exactly one such function in a module, or no change)
@@ -709,6 +710,15 @@ def exclusive_order_sites(img, ranges):
                     or w & 0x3FE0FC00 == 0x08007C00 or w & 0xBFE08000 == 0x88200000):   # stxr* (Rt2 all ones), stxp
                 out.append(o)
     return out
+# ---- Exclusive retry loops with an ordinary store inside: one LSE atomic instead (excl_lse.py; Arceus 1.1.1's save load spun 3 to 6 minutes on one on the Odin 3) ----
+# Before the ordering pass, which then finds no exclusive access there. Each rewrite is listed with the cuts; a loop of that kind the module keeps is printed with its reason
+import excl_lse
+LSE_CUTS, LSE_LEFT = excl_lse.sites(IMG, CODE_RANGES)
+for off, ob, nb, why in LSE_CUTS:
+    assert IMG[off:off + len(ob) // 2] == bytes.fromhex(ob), f'exclusive loop {off:#x}: bytes changed before the rewrite'
+    IMG[off:off + len(nb) // 2] = bytes.fromhex(nb); cuts.append((off, ob, nb, why)); print(f'{NAME}: {why}')
+for off, why in LSE_LEFT: print(f'{NAME}: exclusive loop with a store inside at {off:#x} kept: {why} (excl_lse.py)')
+if LSE_CUTS: stats['exclusive_lse'] = len(LSE_CUTS)
 ORDERED = set(exclusive_order_sites(IMG, CODE_RANGES))   # changed_runs leaves these out: a cheat that writes over one runs its own instruction, which no site depends on
 for o in ORDERED:
     struct.pack_into('<I', IMG, o, struct.unpack_from('<I', IMG, o)[0] | 0x8000)   # ldxr → ldaxr, stxr → stlxr, ldxp → ldaxp, stxp → stlxp

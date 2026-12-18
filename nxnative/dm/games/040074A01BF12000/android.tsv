@@ -23,6 +23,10 @@ env	DM_GPU_MIN_FREQ=967000000
 # Outdoors (2026-11-08, handheld, Ingotis gate, 12,200 draws a frame): the backend now paces its 32 command-buffer parts over the frame (DM_VK_PART_PACE, on by default),
 # 46.2 -> 34.2 ms frames standing still and 30 -> ~56 fps on the smash route. With it PASS_SPLIT 128 and 512 measure the same, PASS_SPLIT_DEPTH=0 is worse (40.3 ms), CB_DRAWS 2048 no better
 env	DM_NVN_ASYNC=1
+# Queue fences cover every preceding submission and its GPU completion. Earlier FENCE_LAG
+# substituted a prior frame and allowed guest buffer reuse before the protected work finished.
+# Keep asynchronous replay and no extra acquire replay wait; explicit syncs retain their real target.
+env	DM_NVN_ACQ_REPLAYED=0
 env	DM_VK_DYN_SSBO=1
 env	DM_ADPF_TARGET_FPS=90
 env	DM_ADPF_COMPLETE=0
@@ -35,3 +39,12 @@ env	DM_VK_UPSCALER_CUBIC=1
 # The host's adaptive frame rate (60 → 40 → 30 fps steps, perf_android.c) is off: the game paces itself by whole 60 Hz vsyncs (present interval 1, 2, 3) and steps its clock by them, so a
 # 40 fps presentation it cannot name ran it in slow motion. With it off the frames stay on screen exactly the interval the game set
 env	DM_ADAPTIVE_FPS=0
+# Uniform buffers by GPU address through nx2android's Turnip (tu_x_dyn_ubos; no effect on another driver): replay 2.50 -> 2.31 us a draw in the hub on the Odin 3
+env	DM_VK_XUBO=1
+# Shaders without a preamble on nx2android's Turnip (TU_X_PREAMBLE=0; no effect on another driver): on the Adreno 830 the GPU runs a shader's preamble for every draw
+# whose state changed, and this game is ~7,650 small draws a frame in the hub: GPU work 17.2 -> 14.75 ms a frame there on the Odin 3
+env	TU_X_PREAMBLE=0
+# Uniform buffers as each stage's own state in nx2android's Turnip (TU_X_UBO_STATE=1; no effect on another driver), which is what lets a draw's GPU packets be written by the
+# thread that records it (gfx_vk_exec.c "draws written when they are recorded"; DM_VK_NATIVE_REC=0: at replay as before)
+# (off until the record-time draws are fixed: a run with it drew a black screen from broken records, and older recordings drew fur and foliage black)
+#env	TU_X_UBO_STATE=1

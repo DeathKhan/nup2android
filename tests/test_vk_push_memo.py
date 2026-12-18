@@ -33,19 +33,34 @@ class PushMemo(unittest.TestCase):
         start = source.index("        case OP_PUSH_CONST:")
         dispatch = source[start:source.index("        case OP_MULTI_DRAW:", start)]
         code = r"""
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wunused-but-set-global"
+#pragma clang diagnostic ignored "-Wself-assign"
+#endif
 #include <vulkan/vulkan_core.h>
 #include <assert.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 DECLARATIONS
-typedef struct { int nbind, ndyn, setmemo; const dmsv_bind *b; uint8_t dyn[96]; } vkshader_t;
-enum { MEMO_CB = 16, OP_PUSH_CONST = 17 };
+typedef struct { uint64_t pool; int64_t off, size; } stimg_t;
+typedef struct { int stage, nbind, ndyn, setmemo; uint64_t ro_ubo_mask; const dmsv_bind *b; uint8_t dyn[96]; } vkshader_t;
+enum { MEMO_CB = 16, MEMO_N = 1024, OP_PUSH_CONST = 17 };
 MEMO_TYPE
-static struct { uint8_t push[2][256]; vkshader_t *sh[3]; } S;
-static set_memo_t g_smemo[3];
-static uint64_t g_set_epoch=9, g_bind_gen[6], g_ssbo_gen[6], g_ubo_gen[6], g_tex_gen, g_samp_gen, g_ubd_gen, g_num_um, g_num_im;
+static struct { uint8_t push[2][256]; vkshader_t *sh[3]; uint64_t bind_sig[6]; } S;
+static set_memo_t g_smt[3][MEMO_N], *g_smcur[3];
+static uint64_t g_memo_push=1, g_memo_why[10];
+int g_memo_log=0;
+static uint64_t g_set_epoch=9, g_ssbo_gen[6], g_ubo_gen[6], g_tex_gen, g_samp_gen, g_ubd_gen, g_num_um, g_num_im;
 static uint32_t g_draw_binst; static int g_buffer_memo=1;
-static struct { struct { VkPhysicalDeviceLimits limits; } props; } V;
+static struct { struct { VkPhysicalDeviceLimits limits; } props; int turnip; } V;
+static inline set_memo_t *set_memo_slot(int st, const vkshader_t *s) {
+ uint64_t x = (uint64_t)(uintptr_t)s * 0x9E3779B97F4A7C15ull ^ S.bind_sig[st] ^ (uint64_t)g_draw_binst * 0xC2B2AE3D27D4EB4Full;
+ x ^= x >> 29; return &g_smt[st][(x * 0xD6E8FEB86659FD93ull >> 40) % MEMO_N]; }
+static inline int xubo_dyn(const vkshader_t *s, int i) { (void)s; (void)i; return 0; }
+static inline void ro_ubo_clamp_range(VkDescriptorBufferInfo *d) { (void)d; }
+#define VKLOG(...) ((void)0)
 static VkDescriptorBufferInfo g_draw_claim;
 static VkBuffer vk_zero_buffer(void) { return (VkBuffer)(uintptr_t)1; }
 static uint32_t vk_pool_gen(void) { return 0; }
@@ -58,7 +73,9 @@ HELPERS
 static void replay_push(const void *a) { switch(OP_PUSH_CONST) {
 DISPATCH
 } }
-static void cache(int st, vkshader_t *s) { g_smemo[st]=(set_memo_t){.s=s,.epoch=g_set_epoch}; }
+static void cache(int st, vkshader_t *s) {
+ int up=0; for(int i=0;i<s->nbind;i++) if(s->b[i].kind==RK_DRV && s->b[i].reg==DMSH_PUSH_BANK) up=1;
+ *set_memo_slot(st,s)=(set_memo_t){.s=s,.epoch=g_set_epoch,.sig=S.bind_sig[st],.push=g_memo_push,.uses_push=up}; }
 static int hit(int st, vkshader_t *s) { uint32_t offsets[96]; return set_memo_get(st,s,offsets); }
 int main(void) {
     const dmsv_bind push_binding={.kind=RK_DRV,.reg=DMSH_PUSH_BANK};

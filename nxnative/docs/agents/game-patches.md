@@ -50,6 +50,8 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `build` → `game` | 60 fps frame step (112 sites) | frame rate | kept: 1.0.1 (2019) is the last update; a function match would serve no other build of this game | checked: nso_fnmap of its 112 sites into those four mains (2026-11-09) | 1 | [ASTRAL CHAIN](../../dm/games/01007300020FA000/README.md) | the game's own clock and timers (a community 60 fps mod on the host's frame step). PlatinumGames' other games do not share them: none of its 15 functions has an exact match in Bayonetta, Bayonetta 2, Bayonetta 3 or NieR:Automata |
 | `build` → `game` | 60 fps frame step and render scale (ksys::VFR) | frame rate | kept: 44 sites in 34 functions to fingerprint for an update that may not come (1.9.0, the Switch 2 Edition release); convert when a new build appears | checked: nso_fnmap of its 44 sites into those 13 mains (2026-11-09) | 1 | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | the game's own frame code; the frame-step state page is general. No engine sibling shares it: none of its 34 functions has an exact match in Tears of the Kingdom, SMO, MK8D, ACNH, Splatoon 2 / 3, Kirby, Mario Party, Ocarina, Smash, Metroid Dread or Origami King (only the widescreen stubs' sead::PerspectiveProjection functions recur) |
 | `build` → `game` | Hagi coroutine stack region 1 GB → 64 MB | memory | kept: 1.1.4 is the last update; a match over Hagi would serve no other build of this game | checked: the final build 1.1.4 (the only one the profile packs), 2026-11-04 | 1 | [Super Mario 3D All-Stars: Super Mario Sunshine](../../dm/games/010049900F546002/README.md) | a size inside Hagi's own code: nothing the host sees tells a 1 GB reservation it can shrink from one it cannot |
+| `build` → `game` | present interval 2 → 1 with a target fps, and the frame period from the host's frame step | frame rate | gap | judgement | 1 | [Pokémon Legends: Arceus](../../dm/games/01001F5010DFA000/README.md) | the game's own display settings word and frame-time object; MATCH_FRAME_STEP could carry the three stubs (the start-up function, the period getter and the scene update), not tried: 1.1.1 is the only build on hand |
+| `build` → `game` | Definitive Edition scene/evolution/credits skipping, favorites, research, pasture tools, confirmed field travel and mount/sprint controls | runtime | blocked: Only 1.1.1 is mapped; another build needs disassembly, source-signature validation and lifecycle/device checks before these addresses or layouts can be reused | checked: Unicorn executes emitted hooks and selected stock routines, including full-record pasture swaps, research child activation, and scoped map lifecycle/unlock/confirmed-departure paths; Lua 5.3 checks script composition, required choices and fade recovery. Representative Odin checks cover scene/evolution/favorites behavior, party and pasture research, pasture operations, sprint/mount controls and direct field travel. See the game note's release matrix for exact tested compositions, evidence and current limits | 1 | [Pokémon Legends: Arceus](../../dm/games/01001F5010DFA000/README.md) | These change Arceus gameplay deliberately and use guarded 1.1.1 instruction sites, object layouts, menu action IDs and native lifecycles; no generic host rule supplies those semantics |
 
 ## Summary
 
@@ -73,7 +75,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [NieR:Automata The End of YoRHa Edition (0100B8E016F76000)](#nierautomata-the-end-of-yorha-edition-0100b8e016f76000) | 8 | 0 | 0 | 0 | 1 | `build` → `game` ×2 |
 | [Ori and the Will of the Wisps](#ori-and-the-will-of-the-wisps) | 0 | 0 | 10 | 0 | 0 | `build` → `engine` |
 | [Paper Mario: The Thousand-Year Door](#paper-mario-the-thousand-year-door) | 1 | 0 | 1 | 0 | 0 | `build` → `game` |
-| [Pokémon Legends: Arceus](#pokémon-legends-arceus) | 0 | 0 | 0 | 1 | 0 | `game` |
+| [Pokémon Legends: Arceus](#pokémon-legends-arceus) | 0 | 0 | 165 | 1 | 0 | `build` → `game` ×2, `game` |
 | [Super Mario 3D All-Stars: Super Mario Sunshine](#super-mario-3d-all-stars-super-mario-sunshine) | 2 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [Super Smash Bros. Ultimate](#super-smash-bros-ultimate) | 11 | 0 | 0 | 1 | 0 | `game` |
 | [Taiko Risshiden V DX](#taiko-risshiden-v-dx) | 1 | 0 | 0 | 2 | 0 | `game` |
@@ -442,7 +444,180 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 [Pokémon Legends: Arceus](../../dm/games/01001F5010DFA000/README.md), `01001F5010DFA000`, [patches.py](../../dm/games/01001F5010DFA000/patches.py).
 
+- **`build` → `game`**, runtime, blocked: Only 1.1.1 is mapped; another build needs disassembly, source-signature validation and lifecycle/device checks before these addresses or layouts can be reused, checked: Unicorn executes emitted hooks and selected stock routines, including full-record pasture swaps, research child activation, and scoped map lifecycle/unlock/confirmed-departure paths; Lua 5.3 checks script composition, required choices and fade recovery. Representative Odin checks cover scene/evolution/favorites behavior, party and pasture research, pasture operations, sprint/mount controls and direct field travel. See the game note's release matrix for exact tested compositions, evidence and current limits: Definitive Edition scene/evolution/credits skipping, favorites, research, pasture tools, confirmed field travel and mount/sprint controls. These change Arceus gameplay deliberately and use guarded 1.1.1 instruction sites, object layouts, menu action IDs and native lifecycles; no generic host rule supplies those semantics
 - **`game`**, runtime, at goal, checked: function-matched on 1.1.1, the only build on hand: exactly one match, a boot to the field setup, and the patched function run on the module's own bytes in a small interpreter for both null paths. Issue #712's reporters ran the earlier cuts for about 7 hours with no crash; the path itself has not been reached with these cuts: capture demo: the empty result when the weak reference at +0x88 is unset or dead. The game's own function dereferences its own weak reference; no host service is on the path, so no host or engine rule can hold it. Whether another Game Freak game shares the function is unchecked
+- **`build` → `game`**, frame rate, gap, judgement: present interval 2 → 1 with a target fps, and the frame period from the host's frame step. The game's own display settings word and frame-time object; MATCH_FRAME_STEP could carry the three stubs (the start-up function, the period getter and the scene update), not tried: 1.1.1 is the only build on hand
+
+- **1.1.1 `main`** `aee8f150…` ([patches.py:423](../../dm/games/01001F5010DFA000/patches.py#L423))
+  <details><summary>165 frame-step sites</summary>
+
+  - frame step `+0x7b7ea4`: frame step: +0x88 countdown while +0x84 is 0 (ran in battle)
+  - frame step `+0x9c05c0`: frame step: +0x210 countdown in a large state machine (ran in battle)
+  - frame step `+0x9dc3e0`: frame step: a battle effect sequence steps by the host's step in 30 fps frames (state page +0x2c)
+  - frame step `+0xafbbc4`: frame step: a constant −1/30 s step is the host's step in seconds with that sign and factor (state page +0x2c; 0 = the constant)
+  - frame step `+0xcb8b3c`: frame step: +0x70 counts 20 updates, then a clock check runs (a throttled poll)
+  - frame step `+0xd9e928`: definitive controls: exact named sprint-mode Lua config bridge
+  - frame step `+0x105cb64`: cutscene skip: resume event skip across the report decision task
+  - frame step `+0x105d410`: cutscene skip: suspend event skip across the report decision task
+  - frame step `+0x107e438`: definitive travel: scoped created
+  - frame step `+0x107e614`: definitive travel: scoped request
+  - frame step `+0x107e82c`: definitive travel: scoped finished
+  - frame step `+0x1085d7c`: definitive edition: research shortcut launch
+  - frame step `+0x1092d68`: definitive edition: research shortcut bag_dispatch
+  - frame step `+0x1092f04`: definitive edition: research shortcut bag_request
+  - frame step `+0x109c5d0`: definitive edition: research shortcut bag_menu
+  - frame step `+0x10f28fc`: definitive edition: research shortcut launch
+  - frame step `+0x11053a0`: definitive edition: research shortcut dispatch
+  - frame step `+0x110569c`: definitive edition: stable scoped pasture sort, compact and next match
+  - frame step `+0x1105768`: definitive edition: research shortcut request
+  - frame step `+0x111593c`: definitive edition: selected pasture tools in All Pastures A-menu
+  - frame step `+0x1115d78`: definitive edition: research shortcut menu
+  - frame step `+0x112100c`: definitive edition: restore next-match cursor once after overview close
+  - frame step `+0x115e264`: evolution skip: mark only the native evolution demo instance
+  - frame step `+0x11996e4`: cutscene skip: resume event skip across the language decision task
+  - frame step `+0x1199ffc`: cutscene skip: suspend event skip across the language decision task
+  - frame step `+0x120f440`: frame step: a map cursor hold counter counts 30 fps frames (state page +0x214)
+  - frame step `+0x120f464`: frame step: the map cursor moves by the host's step in 30 fps frames (state page +0x2c)
+  - frame step `+0x120f504`: frame step: a map cursor hold counter counts 30 fps frames (state page +0x214)
+  - frame step `+0x1221324`: definitive travel: scoped opened
+  - frame step `+0x1228eb4`: definitive travel: scoped departure
+  - frame step `+0x124a5b4`: definitive travel: scoped query
+  - frame step `+0x124ccdc`: definitive travel: private world-map camp eligibility
+  - frame step `+0x1282758`: cutscene skip: resume event skip across the mission notification decision task
+  - frame step `+0x1282f94`: cutscene skip: suspend event skip across the mission notification decision task
+  - frame step `+0x12911cc`: cutscene skip: resume event skip across the name decision task
+  - frame step `+0x12918dc`: cutscene skip: suspend event skip across the name decision task
+  - frame step `+0x134543c`: cutscene skip: resume event skip across the appearance decision task
+  - frame step `+0x1345b2c`: cutscene skip: suspend event skip across the appearance decision task
+  - frame step `+0x1349c18`: cutscene skip: resume event skip across the appearance confirmation decision task
+  - frame step `+0x134a38c`: cutscene skip: suspend event skip across the appearance confirmation decision task
+  - frame step `+0x135dca4`: definitive controls: use configured glyph for the on-foot Dash guide
+  - frame step `+0x1363ed4`: definitive controls: refresh only mounted Dash glyphs for sprint binding
+  - frame step `+0x13689a4`: own lost satchel: picking up the player's own satchel puts its items back in the satchel, the rest in storage (hle_satchel.c)
+  - frame step `+0x139aac8`: cutscene skip: resume event skip across the serial input decision task
+  - frame step `+0x139b200`: cutscene skip: suspend event skip across the serial input decision task
+  - frame step `+0x13a846c`: cutscene skip: resume event skip across the tip decision task
+  - frame step `+0x13a8f10`: cutscene skip: suspend event skip across the tip decision task
+  - frame step `+0x13a93c8`: cutscene skip: suspend event skip across the tip decision task
+  - frame step `+0x13b339c`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x13b352c`: cutscene skip: Plus closes credits using the original exit animation and task completion
+  - frame step `+0x13b3ce8`: cutscene skip: Plus ends the final credits image through its normal close and fade
+  - frame step `+0x13e5ccc`: cutscene skip: resume event skip across the rank decision task
+  - frame step `+0x13e6498`: cutscene skip: suspend event skip across the rank decision task
+  - frame step `+0x1458424`: frame step: the demo timeline advances by the host's step in sixtieths of a second (state page +0x2c)
+  - frame step `+0x14585d8`: cutscene skip: accept skip input regardless of the demo's authored permission
+  - frame step `+0x14588c4`: evolution skip: retain the stock evolved-form result and acknowledgement
+  - frame step `+0x1459e0c`: cutscene skip: create the existing Plus/X skip prompt for every demo
+  - frame step `+0x145e234`: frame step: the demo timeline advances by the host's step in sixtieths of a second (state page +0x2c)
+  - frame step `+0x145e580`: frame step: the demo timeline advances by the host's step in sixtieths of a second (state page +0x2c)
+  - frame step `+0x155fa54`: frame step: +0x70 counts 20 updates, then a clock check runs (the same routine's copy)
+  - frame step `+0x158d05c`: definitive travel: scoped marker
+  - frame step `+0x158d0b4`: definitive travel: scoped returned
+  - frame step `+0x15b2f5c`: cutscene skip: wait for the player's answer before accepting Plus
+  - frame step `+0x167ff0c`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x16832c0`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x16832e4`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x16836d0`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x17177b4`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x1728054`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x1747ae0`: frame step: +0x278 countdown clamped at 0, acts at 0
+  - frame step `+0x1838370`: frame step: per-entry lifetime (+0x18 of 0x20-byte entries, removed below 1) in the timed request manager 0x1838098
+  - frame step `+0x1838390`: frame step: the same per-entry lifetime (unrolled)
+  - frame step `+0x183839c`: frame step: the same per-entry lifetime (unrolled)
+  - frame step `+0x18383a4`: frame step: the same per-entry lifetime (unrolled)
+  - frame step `+0x18383b4`: frame step: the same per-entry lifetime (unrolled)
+  - frame step `+0x1838474`: frame step: +0x208 countdown of the manager 0x1838098 (acts below 2)
+  - frame step `+0x1838488`: frame step: +0x1d8 countdown of the manager 0x1838098 (b.le)
+  - frame step `+0x1838498`: frame step: +0x220 countdown of the manager 0x1838098
+  - frame step `+0x18384a8`: frame step: +0x1f0 countdown of the manager 0x1838098
+  - frame step `+0x18791d0`: own lost satchel: keeps the field's satchel spawner object (state page +0x230)
+  - frame step `+0x18e0500`: frame step: a camera interpolation steps by the host's step in 30 fps frames (state page +0x2c)
+  - frame step `+0x1936d8c`: frame step: +0x3ec loses 0.2 an update while riding/in the field (the -rate operand at +0x454; measured -0.2 at both caps), clamped at 0 (a decay)
+  - frame step `+0x193c0e4`: frame step: +0x434 loses the rate at +0x428 every update, clamped at 0 (a decay)
+  - frame step `+0x193c12c`: frame step: +0x438 loses the rate at +0x430 every update, clamped at 0 (a decay)
+  - frame step `+0x194f150`: frame step: +0x68c countdown, acts at 0
+  - frame step `+0x1982930`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x1983760`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x1984a70`: frame step: a constant −1/30 s step is the host's step in seconds with that sign and factor (state page +0x2c; 0 = the constant)
+  - frame step `+0x198da8c`: frame step: a constant −1/30 s step is the host's step in seconds with that sign and factor (state page +0x2c; 0 = the constant)
+  - frame step `+0x198e020`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x198ec6c`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x19b2184`: frame step: an event camera move steps by the host's step in 30 fps frames (state page +0x2c)
+  - frame step `+0x1a0b3ac`: frame step: a constant −1/30 s step is the host's step in seconds with that sign and factor (state page +0x2c; 0 = the constant)
+  - frame step `+0x1a0baf0`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x1a0bee4`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x1a0da20`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x1a0eea0`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x1a0f304`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x1a0f498`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x1a0f55c`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x1a158c8`: frame step: a constant −1/30 s step is the host's step in seconds with that sign and factor (state page +0x2c; 0 = the constant)
+  - frame step `+0x1a17b10`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x1a17f3c`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x1a19104`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x1a196c4`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x1a58128`: frame step: +0x4f0 countdown while +0x310 is set; gates a virtual update
+  - frame step `+0x1aab5a4`: frame step: a constant −1/30 s step is the host's step in seconds with that sign and factor (state page +0x2c; 0 = the constant)
+  - frame step `+0x1aab5d4`: frame step: a constant −1/30 s step is the host's step in seconds with that sign and factor (state page +0x2c; 0 = the constant)
+  - frame step `+0x1aaf12c`: frame step: +0x68c countdown, acts at 0 (sibling class)
+  - frame step `+0x1b47f5c`: frame step: a constant −1/30 s step is the host's step in seconds with that sign and factor (state page +0x2c; 0 = the constant)
+  - frame step `+0x1b47f94`: frame step: a constant −1/30 s step is the host's step in seconds with that sign and factor (state page +0x2c; 0 = the constant)
+  - frame step `+0x1b47fcc`: frame step: a constant −1/30 s step is the host's step in seconds with that sign and factor (state page +0x2c; 0 = the constant)
+  - frame step `+0x1b48a48`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x1b48a94`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x1b49004`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x1b493f4`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x1d0caec`: frame step: +0x90 counts 1800 updates (60 s at 30), then a periodic action runs
+  - frame step `+0x1d1b7cc`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x1d49838`: frame step: a constant 1/60 s step is the host's step in seconds with that sign and factor (state page +0x2c; 0 = the constant)
+  - frame step `+0x1d5d684`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x1e3e074`: frame step: the minigame script is resumed once per 1/30 s of the host's steps (its clock is a script constant of 1/30 s a resume; state page +0x2c, +0x210)
+  - frame step `+0x1e5c530`: frame step: a constant −1/15 s step is the host's step in seconds with that sign and factor (state page +0x2c; 0 = the constant)
+  - frame step `+0x1e5c588`: frame step: a constant 1/15 s step is the host's step in seconds with that sign and factor (state page +0x2c; 0 = the constant)
+  - frame step `+0x1e5c624`: frame step: a constant 1/15 s step is the host's step in seconds with that sign and factor (state page +0x2c; 0 = the constant)
+  - frame step `+0x1e78bd0`: own lost satchel: a spawner run asked for by the host places only the satchel asked for (state page +0x238, +0x23c)
+  - frame step `+0x24547bc`: frame step: +0xb0 countdown while positive
+  - frame step `+0x247b9e0`: definitive edition: field throw selector shows eligible favorites; all eligible items when none are favorited
+  - frame step `+0x24c7268`: frame step: +0x250 countdown while +0x1f0 is 0
+  - frame step `+0x25087f0`: definitive controls: clear sprint latch across all mount contexts and original mode
+  - frame step `+0x25089b0`: definitive controls: visible sprint binding and hold/toggle mode
+  - frame step `+0x2508b80`: definitive controls: visible sprint binding and hold/toggle mode
+  - frame step `+0x25090b8`: definitive controls: visible sprint binding and hold/toggle mode
+  - frame step `+0x250935c`: definitive controls: visible sprint binding and hold/toggle mode
+  - frame step `+0x2518be8`: frame step: +0x68c countdown, acts at 0 (ride/field, function 0x251880c)
+  - frame step `+0x2518ce4`: frame step: +0x68c countdown, the twin function's
+  - frame step `+0x251a668`: ride throw: Wyrdeer rider uses stationary move_front while the real throwing stance is enabled
+  - frame step `+0x251a770`: ride throw: Wyrdeer rider uses stationary move_left while the real throwing stance is enabled
+  - frame step `+0x2537c74`: frame step: +0x2bc cooldown held at 0 (ride/field update 0x2537b48)
+  - frame step `+0x2537c84`: frame step: +0x4a0 cooldown held at 0 (the same update)
+  - frame step `+0x2537c94`: frame step: +0x2c0 cooldown held at 0 (the same update)
+  - frame step `+0x2537ebc`: frame step: +0x3c0 countdown: acts when it reaches 0, skips below 0; a frame with no tick takes the skip (the str at +4 runs first)
+  - frame step `+0x2537f08`: frame step: +0x2a8 cooldown held at 0; sets an active flag while running
+  - frame step `+0x257ac30`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x257c9f4`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x257ce38`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x25ac3d8`: frame step: a constant −1/30 s step is the host's step in seconds with that sign and factor (state page +0x2c; 0 = the constant)
+  - frame step `+0x25bdc80`: definitive controls: remember successful ground mount
+  - frame step `+0x25bddfc`: ride throw: Wyrdeer keeps the item bar and the held throwable, as Basculegion does
+  - frame step `+0x25bfa2c`: definitive controls: check remembered mount unlock after climb/flight
+  - frame step `+0x25bfae8`: definitive controls: restore preferred ground mount in HUD
+  - frame step `+0x277d838`: frame step: display settings, present interval 1 with a target fps (state page; 0 = the game's interval 2)
+  - frame step `+0x278303c`: frame step: the frame period read is the host's vsyncs × 16,666,667 ns (state page target fps; 0 = the stored period)
+  - frame step `+0x2795230`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x279a6f4`: frame step: counts the vsyncs the scene update steps; hands the host the save's lost-and-found and player status blocks (state page +0x200, +0x208)
+  - frame step `+0x29c1808`: frame step: +0x5dc phase += parameter / -300 every update, wraps at 1 (sway/pulse function 0x29bfdac)
+  - frame step `+0x29c193c`: frame step: +0x614 phase, the same step
+  - frame step `+0x29c1fa4`: frame step: the same function's default period divisor, 30 updates a second
+  - frame step `+0x29c2990`: frame step: the same function: period in seconds × 30 = updates per period
+  - frame step `+0x29faf8c`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x2af25f4`: frame step: a constant 1/30 s step is the host's step in seconds (state page +0x2c; 0 = the constant)
+  - frame step `+0x3978410`: definitive edition: pasture-only action label msg_ui_inventory_pasture_open
+  - frame step `+0x3978420`: definitive edition: pasture-only action label msg_ui_inventory_pasture_dex
+  - frame step `+0x3978430`: definitive edition: pasture-only action label msg_ui_inventory_pasture_name
+  - frame step `+0x3978440`: definitive edition: pasture-only action label msg_ui_inventory_pasture_compact
+  - frame step `+0x3978450`: definitive edition: pasture-only action label msg_ui_inventory_pasture_next
+
+  </details>
 
 - **function-matched** (`main` of builds without CUTS): capture demo: the empty result when the weak reference at +0x88 is unset or dead: 1 function, 5 cuts
 

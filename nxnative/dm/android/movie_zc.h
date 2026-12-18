@@ -34,6 +34,7 @@ void zc_tsmap_push(zc_tsmap *m, int64_t codec_us, int64_t game_us);   // full: t
 int zc_tsmap_take(zc_tsmap *m, int64_t codec_us, int64_t *game_us);   // 1 and the game's time for a rendered picture's codec time, 0 when unknown (an image from before a flush)
 
 // ---- Android / Vulkan side (movie_zc_vk.c) ----
+int zc_import_failed(void);   // the driver refused a codec buffer (movie_zc_vk.c import_frame): zero copy cannot show pictures, the decoders take the CPU path
 int zc_gpu_ok(void);   // the device can take zero-copy pictures (the Vulkan device is up with Y'CbCr sampler conversion and the AHardwareBuffer import)
 zc_reader *zc_reader_new(int w, int h, int max_images);   // NULL when it could not be made
 void zc_reader_free(zc_reader *r);     // the decoder is done with it: it goes once its frames out are given back

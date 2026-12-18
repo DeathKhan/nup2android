@@ -28,8 +28,9 @@ class OverlayKeyRelease(unittest.TestCase):
 #include <stdatomic.h>
 #include <stdlib.h>
 enum { AINPUT_EVENT_TYPE_KEY = 1, AKEY_EVENT_ACTION_DOWN = 0,
-       AKEY_EVENT_ACTION_UP = 1, AINPUT_SOURCE_GAMEPAD = 2,
+       AKEY_EVENT_ACTION_UP = 1, AINPUT_SOURCE_GAMEPAD = 2, AINPUT_SOURCE_JOYSTICK = 4,
        AKEYCODE_BACK = 1, AKEYCODE_BUTTON_MODE, AKEYCODE_MENU, TEST_A };
+enum { DM_BTN_A = 1, DM_BTN_PLUS = 1024 };
 typedef struct { int source, type, key, action, device; } AInputEvent;
 #define AInputEvent_getSource(e) ((e)->source)
 #define AInputEvent_getType(e) ((e)->type)
@@ -53,8 +54,9 @@ static void pad_publish(void) { publications++; }
 #define NAV_DIRS 0xf0ull
 static struct { uint64_t keys; } g_nav;
 static void nav_update(void) {}
-static _Atomic int g_edit, g_sp_on, g_pad_menukey;
+static _Atomic int g_edit, g_sp_on, g_pad_menukey, g_warm_ui;
 static void sp_close_all(void) {}
+static void warm_press(void) {}
 ''' + visible + mark + keys + r'''
     return 0;
 }

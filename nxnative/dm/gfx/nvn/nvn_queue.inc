@@ -98,6 +98,11 @@ enum { NQ_COMMANDS, NQ_EVENT, NQ_SYNC, NQ_FENCE, NQ_PRESENT };
 // Live, bounded replay evidence; set the budget to0 then N to rearm after boot.
 // The default path performs no clocks or logging. A parked queue is never bypassed on timeout.
 static void nq_trace(const char *what,const nq_queue *q,const nq_job *j,const nq_node *n,uint64_t fence) {
+#ifdef SEQ
+    SEQ("queue %s q %llu job %llu kind %u event %p mode %u target %u current %u fence %llu", what,
+        (unsigned long long)q->serial, (unsigned long long)j->id, n->kind, (const void *)n->event, n->mode, n->value,
+        n->event ? atomic_load_explicit((_Atomic uint32_t *)n->event,memory_order_acquire) : 0, (unsigned long long)fence);
+#endif
 #ifdef __ANDROID__
     static int previous=-1,left;
     const char *e=getenv("DM_NVN_QUEUE_DIAG"); int budget=e?atoi(e):0;
@@ -121,7 +126,12 @@ static nq_queue *nq_get(queue_t *q) {
     if(!p) { p=calloc(1,sizeof *p); if(!p) die("queue state allocation failed"); p->serial=q->serial; p->origin=q->origin_ll; p->next=nq_queues; nq_queues=p; }
     return p;
 }
-static void nq_publish(nq_receipt *r,uint64_t fence) { r->fence=fence; r->published=1; pthread_cond_broadcast(&nq_cv); }
+static void nq_publish(nq_receipt *r,uint64_t fence) {
+    r->fence=fence; r->published=1; pthread_cond_broadcast(&nq_cv);
+#ifdef SEQ
+    SEQ("receipt %p published GPU fence %llu", (void *)r, (unsigned long long)fence);
+#endif
+}
 static int nq_predicate(uint32_t current,unsigned mode,uint32_t target) { return mode==0 ? current==target : (uint32_t)(current-target)<0x80000000u; }
 static int nq_sync_encoded(const sync_t *s,uint64_t *fence) {
     if(s->fenced==3) { nq_receipt *r=(nq_receipt *)(uintptr_t)s->fence; if(!r->published) return 0; *fence=r->fence; return 1; }
@@ -211,6 +221,9 @@ static void *nq_worker(void *unused) {
         }
         if(n->waiting) nq_trace("resume",q,j,n,n->receipt?n->receipt->fence:n->wait_fence);
         j->first=n->next; if(!j->first) j->last=NULL;
+#ifdef SEQ
+        SEQ("replay pick queue %llu job %llu frame %llu kind %u", (unsigned long long)q->serial, (unsigned long long)j->id, (unsigned long long)j->frame, n->kind);
+#endif
         // Round-robin ready queues: a continually fed independent producer cannot starve another queue.
         if(q->next) { nq_queue **link=&nq_queues; while(*link!=q) link=&(*link)->next; *link=q->next; nq_queue *tail=nq_queues; while(tail->next) tail=tail->next; tail->next=q; q->next=NULL; }
         if(n->kind==NQ_SYNC || n->kind==NQ_EVENT) { uint64_t f=n->receipt?n->receipt->fence:n->wait_fence; if(f>q->physical) q->physical=f; }
@@ -219,18 +232,110 @@ static void *nq_worker(void *unused) {
         uint64_t fence=0, present=0;
         if(n->kind==NQ_COMMANDS || n->kind==NQ_PRESENT) {
             dm_host_mutex_lock(&g_sub_mu); void *pool=nq_pool_push();
+#ifdef SEQ
+            SEQ("replay locked queue %llu job %llu", (unsigned long long)q->serial, (unsigned long long)j->id);
+#endif
             dm_host_work++; mtl_prepare(); dm_host_work--;
             gfx_enter(); nq_cost cost=nq_cost_begin();
+#ifdef SEQ
+            SEQ("replay start queue %llu job %llu frame %llu kind %u bytes %zu", (unsigned long long)q->serial, (unsigned long long)j->id, (unsigned long long)j->frame, n->kind, n->length);
+#endif
 #ifdef __ANDROID__
             __atomic_store_n(&g_replaying,j->id,__ATOMIC_RELAXED);
 #endif
             if(frame!=j->frame) { frame=j->frame; mtl_set_frame(frame); }
             mtl_queue_activate(q->serial); mtl_set_queue_origin_lower_left(q->origin);
             if(n->kind==NQ_COMMANDS) {
+                static int x_coal=-1;
+                if(x_coal<0) { const char *e=getenv("DM_NVN_NQ_COALESCE"); x_coal=e?atoi(e):0; if(x_coal>64) x_coal=64; }
+                nq_node *coal[64]; unsigned ncoal=0; coal[ncoal++]=n;
+                nq_receipt *pfence[64]; unsigned npfence=0;
+                nq_job *djobs[64]; unsigned ndjobs=0;
                 uint64_t handle=(uintptr_t)n->bytes;
                 nvn_cap_submit(1,&handle);
                 mtl_sub_begin(); ft_del_drain(); nvn_ft_poll(); mtl_sub_index(&handle,1);
-                mtl_exec_rest(NULL,0); mtl_exec(n->bytes); fence=mtl_sub_commit();
+                mtl_exec_rest(NULL,0); mtl_exec(n->bytes);
+                while(x_coal>1 && ncoal<(unsigned)x_coal && npfence<64 && ndjobs<64) {
+                    pthread_mutex_lock(&nq_mu);
+                    nq_job *j2=q->first;
+                    if(j2==j && !j2->first) j2=j->next;
+                    if(!j2 || j2->frame!=j->frame) { pthread_mutex_unlock(&nq_mu); break; }
+                    if(!j2->first) {
+                        /* j2 is a subsequent empty job; unlink it from j (or predecessor) */
+                        nq_job **lp=&q->first; while(*lp && *lp!=j2) lp=&(*lp)->next;
+                        if(*lp==j2) { *lp=j2->next; if(q->last==j2) q->last=(lp==&q->first)?NULL:(nq_job *)((char *)lp - offsetof(nq_job, next)); }
+                        djobs[ndjobs++]=j2;
+                        pthread_mutex_unlock(&nq_mu);
+                        continue;
+                    }
+                    nq_node *n2=j2->first;
+                    if(n2->kind==NQ_EVENT && n2->event) {
+                        int sat=0;
+                        for(unsigned ci=0; ci<ncoal; ci++)
+                            for(unsigned si=0; si<coal[ci]->signal_count; si++)
+                                if(coal[ci]->signals[si].event==n2->event && nq_predicate(coal[ci]->signals[si].value,n2->mode,n2->value)) sat=1;
+                        if(!sat) {
+                            uint64_t pred=nq_event_pending(n2->event);
+                            nq_event_write *queued=pred>mtl_completed_fence() ? nq_event_write_of(n2->event) : NULL;
+                            if(queued && queued->exact && nq_predicate(queued->value,n2->mode,n2->value)) sat=1;
+                            else if(pred<=mtl_completed_fence() && nq_predicate(atomic_load_explicit((_Atomic uint32_t *)n2->event,memory_order_acquire),n2->mode,n2->value)) sat=1;
+                        }
+                        if(!sat) { pthread_mutex_unlock(&nq_mu); break; }
+                        j2->first=n2->next; if(!j2->first) j2->last=NULL;
+                        pthread_mutex_unlock(&nq_mu);
+                        free(n2); continue;
+                    }
+                    if(n2->kind==NQ_SYNC) {
+                        if(n2->receipt && !n2->receipt->published) { pthread_mutex_unlock(&nq_mu); break; }
+                        j2->first=n2->next; if(!j2->first) j2->last=NULL;
+                        if(n2->receipt) nq_put(n2->receipt);
+                        pthread_mutex_unlock(&nq_mu);
+                        free(n2); continue;
+                    }
+                    if(n2->kind==NQ_FENCE) {
+                        j2->first=n2->next; if(!j2->first) j2->last=NULL;
+                        pfence[npfence++]=n2->receipt;
+                        pthread_mutex_unlock(&nq_mu);
+                        free(n2); continue;
+                    }
+                    if(n2->kind==NQ_COMMANDS) {
+                        j2->first=n2->next; if(!j2->first) j2->last=NULL;
+                        coal[ncoal++]=n2;
+                        pthread_mutex_unlock(&nq_mu);
+                        uint64_t h2=(uintptr_t)n2->bytes;
+                        nvn_cap_submit(1,&h2);
+                        mtl_sub_coalesce_bar();
+                        mtl_sub_index(&h2,1);
+                        mtl_exec_rest(NULL,0); mtl_exec(n2->bytes);
+                        continue;
+                    }
+                    pthread_mutex_unlock(&nq_mu);
+                    break;
+                }
+                #ifdef SEQ
+                SEQ("commit start queue %llu job %llu nodes %u", (unsigned long long)q->serial, (unsigned long long)j->id, ncoal);
+#endif
+                fence=mtl_sub_commit();
+#ifdef SEQ
+                SEQ("coalesced queue %llu job %llu frame %llu nodes %u jobtails %u fences %u -> GPU fence %llu",
+                    (unsigned long long)q->serial, (unsigned long long)j->id, (unsigned long long)j->frame,
+                    ncoal, ndjobs, npfence, (unsigned long long)fence);
+#endif
+                if(ncoal>1 || npfence || ndjobs) {
+                    pthread_mutex_lock(&nq_mu);
+                    q->physical=fence;
+                    for(unsigned ci=1; ci<ncoal; ci++) {
+                        for(unsigned si=0; si<coal[ci]->signal_count; si++)
+                            nq_event_issued(coal[ci]->signals[si].event,fence,coal[ci]->signals[si].mode,coal[ci]->signals[si].value);
+                        if(coal[ci]->receipt) nq_put(coal[ci]->receipt);
+                        free(coal[ci]->signals); free(coal[ci]->bytes); free(coal[ci]);
+                    }
+                    for(unsigned fi=0; fi<npfence; fi++) { nq_publish(pfence[fi],fence); nq_put(pfence[fi]); }
+                    for(unsigned di=0; di<ndjobs; di++) { nq_publish(djobs[di]->receipt,fence); nq_put(djobs[di]->receipt); }
+                    pthread_cond_broadcast(&nq_cv);
+                    pthread_mutex_unlock(&nq_mu);
+                    for(unsigned di=0; di<ndjobs; di++) nq_job_free(djobs[di]);
+                }
             } else {
                 nvn_cap_present(&n->texture,n->crop);
                 present=mtl_present(&n->texture,n->period,n->crop); mtl_tex_unpin(n->texture.serial);
@@ -254,7 +359,11 @@ static void nq_start(void) {
     pthread_attr_destroy(&attr); pthread_detach(t);
 }
 static nq_node *nq_append(nq_job *j,unsigned kind) { nq_node *n=calloc(1,sizeof *n); if(!n) die("queue continuation allocation failed"); n->kind=kind; if(j->last) j->last->next=n; else j->first=n; j->last=n; return n; }
-static void nq_bytes(nq_node *n,const void *bytes,size_t length) { if(n->length+length>n->capacity) { n->capacity=(n->length+length+4095)&~(size_t)4095; n->bytes=realloc(n->bytes,n->capacity); if(!n->bytes) die("queue commands allocation failed"); } memcpy(n->bytes+n->length,bytes,length); n->length+=length; } // NOLINT(bugprone-suspicious-realloc-usage): allocation failure aborts, so the old buffer cannot leak into a continuing process
+// Geometric growth: rounding the capacity up to the next 4 KB made every page of a node a realloc that copied the whole node (scudo moves a block past its size class), so a
+// 300 KB OoT village node cost about 75 copies, ~11 MB of memcpy, on the game's presentation thread while it held g_sub_mu (simpleperf P1 2026-12-02: 63% of that thread,
+// ~2 ms a frame). Doubling copies each byte at most about twice. DM_NVN_NQ_GROW=1 (start-up; off by default): doubling; otherwise the page rounding as before
+static int nq_grow_geometric(void) { static int on=-1; if(on<0) { const char *e=getenv("DM_NVN_NQ_GROW"); on=e && atoi(e); } return on; }
+static void nq_bytes(nq_node *n,const void *bytes,size_t length) { if(n->length+length>n->capacity) { size_t want=n->length+length; if(nq_grow_geometric()) { size_t c=n->capacity<4096?4096:n->capacity; while(c<want) c*=2; n->capacity=c; } else n->capacity=(want+4095)&~(size_t)4095; n->bytes=realloc(n->bytes,n->capacity); if(!n->bytes) die("queue commands allocation failed"); } memcpy(n->bytes+n->length,bytes,length); n->length+=length; } // NOLINT(bugprone-suspicious-realloc-usage): allocation failure aborts, so the old buffer cannot leak into a continuing process
 static void nq_signal_add(nq_node *n,nq_signal s) {
     if(!(n->signal_count&(n->signal_count-1))) { n->signals=realloc(n->signals,(n->signal_count?2*n->signal_count:1)*sizeof *n->signals); if(!n->signals) die("queue signals allocation failed"); } // NOLINT(bugprone-suspicious-realloc-usage): allocation failure aborts
     n->signals[n->signal_count++]=s;
@@ -299,10 +408,23 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
         if(v&CTL_LAST) return;
     }
 }
-static void nq_enqueue(nq_queue *q,nq_job *j) { if(q->last) q->last->next=j; else q->first=j; q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++; pthread_cond_broadcast(&nq_cv); }
+static void nq_enqueue(nq_queue *q,nq_job *j) {
+    if(q->last) q->last->next=j; else q->first=j; q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++; pthread_cond_broadcast(&nq_cv);
+#ifdef SEQ_ACTIVE
+    if(SEQ_ACTIVE()) {
+        unsigned nodes=0, commands=0; size_t bytes=0;
+        for(nq_node *n=j->first;n;n=n->next) { nodes++; commands+=n->kind==NQ_COMMANDS; bytes+=n->length; }
+        SEQ("enqueue queue %llu job %llu frame %llu receipt %p nodes %u commands %u bytes %zu", (unsigned long long)q->serial,
+            (unsigned long long)j->id, (unsigned long long)j->frame, (void *)j->receipt, nodes, commands, bytes);
+    }
+#endif
+}
 void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     pthread_once(&nq_once,nq_start); nq_job *j=calloc(1,sizeof *j); if(!j) die("queue job allocation failed"); j->receipt=nq_new();
     j->objects.klen=16; j->frame=dm_nvn_frame_count();
+#ifdef SEQ
+    SEQ("submit enter queue %llu frame %llu receipt %p handles %d", (unsigned long long)q->serial, (unsigned long long)j->frame, (void *)j->receipt, count);
+#endif
     // No scheduler lock while copying descriptors or resolving shader libraries.
     dm_host_mutex_lock(&g_sub_mu); void *pool=nq_pool_push(); dm_host_work++; mtl_prepare(); dm_host_work--; nq_cost cost=nq_cost_begin();
 #ifdef __ANDROID__
@@ -341,10 +463,13 @@ void nvn_queue_test_hold(int on) { pthread_mutex_lock(&nq_mu); nq_test_held=on; 
 void nvn_queue_present_release(uint64_t ticket) {
     if(!nvn_logical_queues_on() || !ticket) return; pthread_mutex_lock(&nq_mu); nq_put((nq_receipt *)(uintptr_t)ticket); pthread_mutex_unlock(&nq_mu);
 }
-void nvn_queue_present_wait(uint64_t ticket) {
-    if(!ticket) return; nq_receipt *r=(nq_receipt *)(uintptr_t)ticket;
-    pthread_mutex_lock(&nq_mu); while(!r->published) pthread_cond_wait(&nq_cv,&nq_mu); uint64_t physical=r->present; pthread_mutex_unlock(&nq_mu);
+uint64_t nvn_queue_present_wait(uint64_t ticket) {
+    if(!ticket) return 0; nq_receipt *r=(nq_receipt *)(uintptr_t)ticket;
+    // The window owns the receipt through this call. Capture its published fence
+    // before releasing it: a later queue submission must not retarget this image.
+    pthread_mutex_lock(&nq_mu); while(!r->published) pthread_cond_wait(&nq_cv,&nq_mu); uint64_t physical=r->present, fence=r->fence; pthread_mutex_unlock(&nq_mu);
     if(physical) mtl_present_wait(physical);
+    return fence;
 }
 void nvn_queue_fence(queue_t *q,sync_t *s) {
     pthread_mutex_lock(&nq_mu); nq_queue *p=nq_get(q);
@@ -353,13 +478,22 @@ void nvn_queue_fence(queue_t *q,sync_t *s) {
 }
 int nvn_sync_wait(const sync_t *s,uint64_t timeout) {
     uint64_t start=now_ns(),fence=0; pthread_mutex_lock(&nq_mu);
+#ifdef SEQ
+    uint64_t receipt=s->fenced==3?s->fence:0;
+    unsigned was_published=s->fenced==3?((nq_receipt *)(uintptr_t)s->fence)->published:1;
+#endif
     while(!nq_sync_encoded(s,&fence)) {
         uint64_t elapsed=now_ns()-start; if(timeout!=UINT64_MAX && elapsed>=timeout) { pthread_mutex_unlock(&nq_mu); return 0; }
         if(timeout==UINT64_MAX) pthread_cond_wait(&nq_cv,&nq_mu);
         else { uint64_t left=timeout-elapsed; struct timespec ts={(time_t)(left/1000000000ull),(long)(left%1000000000ull)}; pthread_cond_timedwait_relative_np(&nq_cv,&nq_mu,&ts); }
     }
     pthread_mutex_unlock(&nq_mu); uint64_t elapsed=now_ns()-start;
-    return mtl_wait(fence,timeout==UINT64_MAX?timeout:elapsed>=timeout?0:timeout-elapsed);
+    int ok=mtl_wait(fence,timeout==UINT64_MAX?timeout:elapsed>=timeout?0:timeout-elapsed);
+#ifdef SEQ
+    if(timeout) SEQ("logical wait receipt %p published-at-entry %u GPU fence %llu publication %.3f ms GPU %.3f ms -> %d",
+        (void *)(uintptr_t)receipt, was_published, (unsigned long long)fence, elapsed / 1e6, (now_ns()-start-elapsed) / 1e6, ok);
+#endif
+    return ok;
 }
 void nvn_queue_wait_sync(queue_t *q,const sync_t *s) {
     nvn_cap_queue(q->serial,1);

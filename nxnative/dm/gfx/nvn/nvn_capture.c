@@ -38,7 +38,8 @@ CAP_OFF(p_multi_draw, stride, 24); CAP_OFF(p_multi_draw, max, 32); CAP_OFF(p_mul
 _Static_assert(OP_MULTI_DRAW == 55, "keep existing capture op numbers stable");
 CAP_SIZE(p_draw_tf, 16); CAP_OFF(p_draw_tf, ctl, 8);
 _Static_assert(OP_DRAW_TF == 56, "keep the Android capture op number stable");
-_Static_assert(OP_COUNT_ == 59, "nvn_capture.c: a record op was added or removed: give it a case in cap_rec_fields");
+_Static_assert(OP_NATIVE_HINT == 59, "the Android record-time draw hint follows upstream's queue waits");
+_Static_assert(OP_COUNT_ == 60, "nvn_capture.c: a record op was added or removed: give it a case in cap_rec_fields");
 _Static_assert(OP_WAIT_EVENT == 57 && OP_WAIT_SYNC == 58, "upstream's queue waits (56 and 57 upstream) follow the Android OP_DRAW_TF; format 1 captures never hold them (cap_record_unsupported)");
 
 #define MULTI_DRAW_LAYOUT "op 55 p_multi_draw 48 ind 0 cnt 8 ibuf 16 stride 24 max 32 prim 36 itype 40\n"
@@ -105,6 +106,7 @@ int cap_rec_fields(uint32_t op, uint8_t *payload, uint32_t size, const cap_ops *
     switch (op) {
         case OP_END: case OP_BEGIN: case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_VIEWPORTS: case OP_SCISSOR: case OP_DEPTH_RANGE: case OP_BIND_STATE: case OP_BIND_VATTR:
         case OP_BIND_VSTREAM: case OP_BIND_TEX1: case OP_STENCIL: case OP_POLY_OFFSET: case OP_BARRIER: case OP_COPY_STRIDE: case OP_BLEND_COLOR: case OP_RESET_COUNTER:
+        case OP_NATIVE_HINT:   // (a GPU address and a ring position of the session that recorded it: nothing to capture, and a replay finds it stale)
         case OP_DEPTH_CLAMP: case OP_RAST_DISCARD: case OP_VP_SWIZZLE: case OP_PRIM_RESTART: case OP_ALPHA_REF: case OP_PUSH_CONST: case OP_DRAW_TEX:   // OP_DRAW_TEX: a texture handle, read through the pools at replay
             return 1;
         case OP_JUMP: case OP_CALL: return HAS(0) && ops->obj(ctx, CAP_K_SEG, F(0), payload, (uint32_t)plen);

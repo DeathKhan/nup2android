@@ -1,12 +1,11 @@
 """Check the Android layout editor's geometry without a device."""
-from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 from porter.upstream import android_profile
-
 
 DM = Path(__file__).resolve().parents[1] / 'nxnative/dm'
 
@@ -19,7 +18,8 @@ class OverlayLayout(unittest.TestCase):
         harness = r'''
 #include <assert.h>
 #include "overlay_layout.h"
-static int custom_faces, custom_a, custom_x, hidden_ctl = -1;
+static int custom_faces, custom_a, custom_x, hidden_ctl = -1, sprint_supported;
+int dm_menu_value(int item) { return item == OVM_SPRINT && !sprint_supported ? OVM_NA : 0; }
 float dm_overlay_scale(void) { return 1; }
 int dm_overlay_off(int l, int c) { return l == 1 && c == hidden_ctl; }
 int dm_overlay_custom(int layout, int ctl, float *x, float *y, float *s) {
@@ -89,8 +89,9 @@ int main(void) {
 
     // the Controls tab's last row is the face buttons' (front_android.c pad_labels); the Performance tab holds the frame cap, the resolution, the GPU clock floor and the
     // thermal throttle; a tab with fewer rows has none at its end
-    assert(ov_menu_item(2, OVM_ROWS - 2) == OVM_PADLABEL && ov_menu_item(0, 4) == OVM_MOUSE && ov_menu_item(0, OVM_ROWS - 2) == -1 && ov_menu_item(0, OVM_ROWS - 1) == OVM_RESUME);
-    assert(ov_menu_item(1, 1) == OVM_FRAMECAP && ov_menu_item(1, 2) == OVM_MODE && ov_menu_item(1, 3) == OVM_GPUFLOOR && ov_menu_item(1, 4) == OVM_THERMAL && ov_menu_item(3, 3) == OVM_IMPORT);
+    assert(ov_menu_item(2, 5) == OVM_PADLABEL && ov_menu_item(2, OVM_ROWS - 2) == -1 && ov_menu_item(0, 4) == OVM_MOUSE && ov_menu_item(0, 5) == -1 && ov_menu_item(0, OVM_ROWS - 2) == -1 && ov_menu_item(0, OVM_ROWS - 1) == OVM_RESUME);
+    assert(ov_menu_item(1, 1) == OVM_FRAMECAP && ov_menu_item(1, 2) == OVM_MODE && ov_menu_item(1, 3) == OVM_OOT_RES && ov_menu_item(1, 4) == OVM_GPUFLOOR && ov_menu_item(1, 5) == OVM_GPUCEIL && ov_menu_item(1, 6) == OVM_THERMAL && ov_menu_item(3, 3) == OVM_IMPORT);
+    sprint_supported = 1; assert(ov_menu_item(0, 5) == OVM_SPRINT);
     { int seen[OVM_N] = {0}; for (int t = 0; t < OVM_TABS; t++) for (int r = 1; r < OVM_ROWS - 1; r++) { int it = ov_menu_item(t, r); if (it >= 0) seen[it]++; }   // every row in one tab
       for (int i = 0; i < OVM_N; i++) assert(seen[i] == (i != OVM_RESUME && i != OVM_TAB)); }
     assert(OVM_FLOORS[0] == 0 && OVM_FLOORS[OVM_FLOOR_DEFAULT] == 75 && OVM_FLOORS[OVM_NFLOORS - 1] == 100);
@@ -135,15 +136,16 @@ int main(void) {
     return 0;
 }
 '''
-        with tempfile.TemporaryDirectory(prefix='nx2a_overlay_') as tmp:
+        (DM.parents[1] / 'dist').mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='nx2a_overlay_', dir=DM.parents[1] / 'dist') as tmp:
             tmp = Path(tmp)
             (tmp / 'android_profile.h').write_text(android_profile.header(None), encoding='utf-8')
             c, exe = tmp / 'check.c', tmp / 'check'
             c.write_text(harness, encoding='utf-8')
             result = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-missing-field-initializers', f'-I{tmp}',   # (clang: the menu rows leave trailing fields 0)
-                                     f'-I{DM / "android"}', f'-I{DM / "host"}', str(c), '-lm', '-o', str(exe)], capture_output=True, text=True)
+                                     f'-I{DM / "android"}', f'-I{DM / "host"}', str(c), '-lm', '-o', str(exe)], capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            result = subprocess.run([str(exe)], capture_output=True, text=True)
+            result = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
@@ -190,15 +192,16 @@ int main(void) {
     return 0;
 }
 """
-        with tempfile.TemporaryDirectory(prefix='nx2a_overlay_') as tmp:
+        (DM.parents[1] / 'dist').mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='nx2a_overlay_', dir=DM.parents[1] / 'dist') as tmp:
             tmp = Path(tmp)
             (tmp / 'android_profile.h').write_text(android_profile.header(None), encoding='utf-8')
             c, exe = tmp / 'check.c', tmp / 'check'
             c.write_text(harness, encoding='utf-8')
             result = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-missing-field-initializers', f'-I{tmp}',
-                                     f'-I{DM / "android"}', f'-I{DM / "host"}', str(c), '-lm', '-o', str(exe)], capture_output=True, text=True)
+                                     f'-I{DM / "android"}', f'-I{DM / "host"}', str(c), '-lm', '-o', str(exe)], capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            result = subprocess.run([str(exe)], capture_output=True, text=True)
+            result = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 if __name__ == '__main__':

@@ -38,26 +38,41 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
 
             Operand src = AGpr(x.Ra);
-            Operand active = EmitBallot(context, Const(IrConsts.True));
-            Operand acc = null;
+            Operand acc;
 
-            for (int lane = 0; lane < 32; lane++)
+            if (context.TranslatorContext.GpuAccessor.QueryHostUseWarpNative())
             {
-                Operand v = AWarpShuffle(context, src, Const(lane));
-                Operand r = acc == null ? v : op switch
-                {
-                    0 => context.BitwiseAnd(acc, v),
-                    1 => context.BitwiseOr(acc, v),
-                    2 => context.BitwiseExclusiveOr(acc, v),
-                    3 => context.IAdd(acc, v),
-                    4 => signed ? context.IMinimumS32(acc, v) : context.IMinimumU32(acc, v),
-                    _ => signed ? context.IMaximumS32(acc, v) : context.IMaximumU32(acc, v),
-                };
-                Operand on = context.ICompareNotEqual(context.BitwiseAnd(context.ShiftRightU32(active, Const(lane)), Const(1)), Const(0));
+                // One native reduction over the warp's active lanes: the subgroup's when it is 32 lanes, else those of the lane's own aligned 32 (a clustered
+                // reduction, which like REDUX leaves out the lanes that are not active; the lane that runs this is one of them, so there is always a value).
+                // The emulation below costs a ballot and 32 shuffles: Turnip compiles each shuffle with a non-uniform index into a loop over the warps.
+                int kind = op < 4 ? op : op + (signed ? 2 : 0);
 
-                // The first active lane starts the reduction; lanes that are not active leave it as it is
-                acc = acc == null ? context.ConditionalSelect(on, v, Const(op == 0 ? -1 : op == 4 ? (signed ? int.MaxValue : -1) : op == 5 ? (signed ? int.MinValue : 0) : 0))
-                                  : context.ConditionalSelect(on, r, acc);
+                acc = context.SubgroupReduce(src, kind, context.TranslatorContext.GpuAccessor.QueryHostSubgroupSize() > 32 ? 32 : 0);
+            }
+            else
+            {
+                Operand active = EmitBallot(context, Const(IrConsts.True));
+
+                acc = null;
+
+                for (int lane = 0; lane < 32; lane++)
+                {
+                    Operand v = AWarpShuffle(context, src, Const(lane));
+                    Operand r = acc == null ? v : op switch
+                    {
+                        0 => context.BitwiseAnd(acc, v),
+                        1 => context.BitwiseOr(acc, v),
+                        2 => context.BitwiseExclusiveOr(acc, v),
+                        3 => context.IAdd(acc, v),
+                        4 => signed ? context.IMinimumS32(acc, v) : context.IMinimumU32(acc, v),
+                        _ => signed ? context.IMaximumS32(acc, v) : context.IMaximumU32(acc, v),
+                    };
+                    Operand on = context.ICompareNotEqual(context.BitwiseAnd(context.ShiftRightU32(active, Const(lane)), Const(1)), Const(0));
+
+                    // The first active lane starts the reduction; lanes that are not active leave it as it is
+                    acc = acc == null ? context.ConditionalSelect(on, v, Const(op == 0 ? -1 : op == 4 ? (signed ? int.MaxValue : -1) : op == 5 ? (signed ? int.MinValue : 0) : 0))
+                                      : context.ConditionalSelect(on, r, acc);
+                }
             }
 
             if (x.Rd != RegisterConsts.UniformZeroIndex)
@@ -74,22 +89,42 @@ namespace Ryujinx.Graphics.Shader.Instructions
             bool u64 = x.Bit(73), any = x.Bit(79);
             Operand lo = AGpr(x.Ra), hi = u64 ? AGpr(x.Ra + 1) : null;
             Operand active = EmitBallot(context, Const(IrConsts.True));
-            Operand same = Const(0);
+            bool native = context.TranslatorContext.GpuAccessor.QueryHostUseWarpNative();
+            Operand same = Const(0), all;
 
-            for (int lane = 0; lane < 32; lane++)
+            if (native && !any)
             {
-                Operand eq = context.ICompareEqual(AWarpShuffle(context, lo, Const(lane)), lo);
+                // .ALL only asks whether the warp's active lanes agree, and they do when the smallest value among them is the largest (each word of a
+                // pair by itself): two native reductions a word (see ARedux) in place of 32 shuffles
+                int cluster = context.TranslatorContext.GpuAccessor.QueryHostSubgroupSize() > 32 ? 32 : 0;
+
+                all = context.ICompareEqual(context.SubgroupReduce(lo, 4, cluster), context.SubgroupReduce(lo, 5, cluster));
 
                 if (u64)
                 {
-                    eq = context.BitwiseAnd(eq, context.ICompareEqual(AWarpShuffle(context, hi, Const(lane)), hi));
+                    all = context.BitwiseAnd(all, context.ICompareEqual(context.SubgroupReduce(hi, 4, cluster), context.SubgroupReduce(hi, 5, cluster)));
+                }
+            }
+            else
+            {
+                // Each lane of the warp in turn, with native warp operations as a broadcast (AWarpBroadcast: no loop in Turnip). A lane that is not
+                // active gives an undefined value, in either form; the active mask takes its bit out
+                for (int lane = 0; lane < 32; lane++)
+                {
+                    Operand eq = context.ICompareEqual(native ? AWarpBroadcast(context, lo, lane) : AWarpShuffle(context, lo, Const(lane)), lo);
+
+                    if (u64)
+                    {
+                        eq = context.BitwiseAnd(eq, context.ICompareEqual(native ? AWarpBroadcast(context, hi, lane) : AWarpShuffle(context, hi, Const(lane)), hi));
+                    }
+
+                    same = context.BitwiseOr(same, context.ConditionalSelect(eq, Const(1 << lane), Const(0)));
                 }
 
-                same = context.BitwiseOr(same, context.ConditionalSelect(eq, Const(1 << lane), Const(0)));
+                same = context.BitwiseAnd(same, active);
+                all = context.ICompareEqual(same, active);
             }
 
-            same = context.BitwiseAnd(same, active);
-            Operand all = context.ICompareEqual(same, active);
             Operand res = any ? same : context.ConditionalSelect(all, active, Const(0));
 
             if (x.Rd < RegisterConsts.RegisterZeroIndex)
@@ -124,6 +159,29 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
 
             return context.Shuffle(value, sourceLane);
+        }
+
+        // value of the caller's warp's given lane (0..31), as subgroup broadcasts: one in a 32-lane subgroup, else one per warp of the subgroup, with the
+        // caller's picked by its lane id >> 5 (a broadcast names its lane by a constant). Against AWarpShuffle this has no index that differs between lanes,
+        // which Turnip compiles into a loop over the wave's warps; a broadcast is one branch. A subgroup narrower than it was translated for has no lanes
+        // in the upper warps: their broadcasts are undefined values that no lane picks
+        private static Operand AWarpBroadcast(EmitterContext context, Operand value, int sourceLane)
+        {
+            int size = context.TranslatorContext.GpuAccessor.QueryHostSubgroupSize();
+            int warps = size > 32 ? size / 32 : 1;
+            Operand res = context.SubgroupBroadcast(value, sourceLane);
+
+            if (warps > 1)
+            {
+                Operand warp = context.ShiftRightU32(context.Load(StorageKind.Input, IoVariable.SubgroupLaneId), Const(5));
+
+                for (int w = 1; w < warps; w++)
+                {
+                    res = context.ConditionalSelect(context.ICompareEqual(warp, Const(w)), context.SubgroupBroadcast(value, w * 32 + sourceLane), res);
+                }
+            }
+
+            return res;
         }
 
         private static Operand AGpr(int r) => r >= RegisterConsts.RegisterZeroIndex ? Const(0) : Register(r, RegisterType.Gpr);

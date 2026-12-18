@@ -412,7 +412,7 @@ static int root_path(const char *root, const char *rest, char *out, size_t n) {
     }
     return 1;
 }
-static int rom_overlay_path(const mount_t *m, const char *rest, char *out, size_t n) {
+static int rom_overlay_path_(const mount_t *m, const char *rest, char *out, size_t n) {
     char *roots = strdup(m->overlay);
     if (!roots) die("rom overlay path allocation failed");
     char *save = NULL;
@@ -427,6 +427,8 @@ static int rom_overlay_path(const mount_t *m, const char *rest, char *out, size_
     if (found) return 1;
     errno = ENOENT; return 0;
 }
+__attribute__((weak)) void dm_overlay_hit(const char *rest) { (void)rest; }   // hle_luastep.c: a file the overlay has was looked up (a script's load asks for a look for its constants)
+static int rom_overlay_path(const mount_t *m, const char *rest, char *out, size_t n) { int r = rom_overlay_path_(m, rest, out, n); if (r) dm_overlay_hit(rest); return r; }
 // The path after the mount name is normalized lexically as Horizon's PathNormalizer does: "." is dropped, ".." goes up one level, and going above the root is an error (ResultDirectoryUnobtainable on hardware, reported here as not found).
 // Metroid Dread's stream sound paths are "rom:/system/snd/../../sounds/streams/...": ".." used to be reported as not found, and Atk's stream load task got an unexpected error code and aborted (main+0x1225a8c)
 static int norm_rest(const char *rest, char *out, size_t n) {
@@ -460,6 +462,7 @@ static int host_path_ex(const char *p, char *out, size_t n, int *ro, int create)
         char normed[1024]; const char *rest = c + 1;
         if (strstr(rest, "/.")) { if (!norm_rest(rest, normed, sizeof normed)) return 0; rest = normed; }   // only paths with "." components are normalized; the rest walk component by component as before
         if (g_mnt[i].overlay[0] && !create) return rom_overlay_path(&g_mnt[i], rest, out, n);
+        const char *lookup_rest = rest;
         strlcpy(out, g_mnt[i].dir, n);
         while (*rest) {
             while (*rest == '/') rest++;
@@ -473,6 +476,9 @@ static int host_path_ex(const char *p, char *out, size_t n, int *ro, int create)
             if (strcmp(part, ".") && !path_component(out, n, part, create && !*next, g_mnt[i].ro)) return 0;
             rest = end;
         }
+        // Merged RomFS packages load the same patched Lua scripts without an
+        // overlay. Notify only after successful read-only path resolution.
+        if (g_mnt[i].ro && !create) dm_overlay_hit(lookup_rest);
         return 1;
     }
     errno = ENOENT; return 0;

@@ -20,3 +20,11 @@ orientation	landscape
 # 60 fps on the Odin 3 (2026-11-11) needs a GPU clock floor of 734 MHz or more: at the 160 MHz floor the Adreno governor lowers the clock while the game holds 30, and every
 # trial back to 60 fails (1.2-2.0 vsyncs a frame). 832 MHz held it; set without root through the firmware PServerBinder service, else su (front_android.c gpu_floor_apply)
 # (no env row for it any more: 832 MHz is the default floor's clock on the Odin 3, three quarters of the top one, and the pause menu's GPU clock floor row changes it)
+# Power on the Odin 3 (2026-11-16, battery current x voltage over 45 s, standing at the Fieldlands Camp, 1080p, brightness at full; the README's "Power" has the table):
+# a fixed floor high enough for 60 fps everywhere costs 11-12 W on the device's own driver; the floor that follows the load holds the same 60 fps for 7.1-8.9 W on our Turnip
+# (porter port --vulkan-driver; the device's driver needs the top clock for this scene: 14.4 ms a frame at 832 MHz, and it fell off 60)
+env	DM_GPU_FLOOR_AUTO=1
+
+# Definitive controls: visible Sprint setting, same binding on foot and sprinting mounts.
+env	DM_SPRINT_MODE=hold
+env	DM_SPRINT_BUTTON=stick

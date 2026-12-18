@@ -56,6 +56,7 @@ uint64_t g_tex_frame;
 PAR
 static pthread_mutex_t g_rmu=PTHREAD_MUTEX_INITIALIZER;
 static int logical,g_sid_max,g_vk_samp_log;
+static int g_registry_logical;   // the registry's own logical mode (gfx_vk_tex.c registry_start): off, logical queues stand for it
 static uint64_t g_samp_gen=1;
 static int nvn_logical_queues_on(void){return logical;}
 static uint64_t mock_job,mock_seq;

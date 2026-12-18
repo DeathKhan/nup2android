@@ -29,7 +29,7 @@ class DynamicStorage(unittest.TestCase):
         offset = execute[start:execute.index('\n}\n', start) + 3]
         start = shader.index('    uint32_t sdmax = storage_dynamic_limit(')
         layout = shader[start:shader.index('    s->dsl = shader_layout(', start)]
-        start = execute.index('        wr->pBufferInfo = &bi[nw]; wr->descriptorType = b->desc == RD_SSBO')
+        start = execute.index('        wr->pBufferInfo = &bi[nw]; wr->descriptorType = ')
         bind = execute[start:execute.index('        nw++;', start) + len('        nw++;')]
         start = execute.index('static int memo_buffer(')
         memo_buffer = execute[start:execute.index('\n}\n', start) + 3]
@@ -38,25 +38,40 @@ class DynamicStorage(unittest.TestCase):
         memo_type = next(x for x in execute.splitlines() if x.startswith('typedef struct ') and x.endswith(' set_memo_t;'))
         memo_pos = next(x for x in execute.splitlines() if x.strip().startswith('for (int c = 0; c < ncb; c++) { m->cpos[c]')).rstrip()[:-2]
         code = r'''
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wunused-but-set-global"
+#pragma clang diagnostic ignored "-Wself-assign"
+#endif
 #include <vulkan/vulkan_core.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <assert.h>
 #include <string.h>
 DECLARATIONS
-typedef struct { int nbind,ndyn,setmemo;const dmsv_bind *b;uint8_t dyn[96],tbl[96]; } vkshader_t;
-static struct { int dyn_ssbo;struct {VkPhysicalDeviceLimits limits;} props; } V;
+typedef struct { uint64_t pool; int64_t off, size; } stimg_t;
+typedef struct { int stage,nbind,ndyn,setmemo;uint64_t ro_ubo_mask;const dmsv_bind *b;uint8_t dyn[96],tbl[96]; } vkshader_t;
+static struct { uint64_t bind_sig[6]; } S;
+static struct { int dyn_ssbo,turnip,nat_on;uint32_t tu_dyn_slot;struct {VkPhysicalDeviceLimits limits;} props; } V;
 static VkDescriptorType desc_type(int d) {assert(d==RD_UBO || d==RD_SSBO);return d==RD_SSBO?VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;}
 static VkShaderStageFlags stage_flag(int stage) {(void)stage;return VK_SHADER_STAGE_VERTEX_BIT;}
 #define VKRED_ONCE(...) ((void)0)
 #define VKLOG(...) ((void)0)
 HELPERS
 OFFSET
-enum { MEMO_CB = 16 };
+enum { MEMO_CB = 16, MEMO_N = 1024 };
 MEMO_TYPE
 MEMO_BUFFER
-static set_memo_t g_smemo[3];
-static uint64_t g_set_epoch,g_bind_gen[6],g_ssbo_gen[6],g_ubo_gen[6],g_tex_gen,g_samp_gen,g_ubd_gen,g_num_um,g_num_im;
+static set_memo_t g_smt[3][MEMO_N], *g_smcur[3];
+static uint64_t g_memo_push=1,g_memo_why[10];
+int g_memo_log=0;
+static uint64_t g_set_epoch,g_ssbo_gen[6],g_ubo_gen[6],g_tex_gen,g_samp_gen,g_ubd_gen,g_num_um,g_num_im;
 static uint32_t g_draw_binst;static int g_buffer_memo=1;
+static inline set_memo_t *set_memo_slot(int st, const vkshader_t *s) {
+ uint64_t x = (uint64_t)(uintptr_t)s * 0x9E3779B97F4A7C15ull ^ S.bind_sig[st] ^ (uint64_t)g_draw_binst * 0xC2B2AE3D27D4EB4Full;
+ x ^= x >> 29; return &g_smt[st][(x * 0xD6E8FEB86659FD93ull >> 40) % MEMO_N]; }
+static inline int xubo_dyn(const vkshader_t *s, int i) { (void)s; (void)i; return 0; }
+static inline void ro_ubo_clamp_range(VkDescriptorBufferInfo *d) { (void)d; }
 static VkDescriptorBufferInfo g_draw_claim;
 static VkBuffer vk_zero_buffer(void){return (VkBuffer)(uintptr_t)1;}
 static void sbuf_desc(int st,const dmsv_bind *b,VkDescriptorBufferInfo *d){(void)st;(void)b;(void)d;assert(0&&"fixture has no storage refresh");}
@@ -67,11 +82,11 @@ static void cbuf_desc(int st,vkshader_t *s,const dmsv_bind *b,VkDescriptorBuffer
 MEMO_GET
 static uint32_t select_layout(vkshader_t *s,int stage,uint32_t dynmax,VkDescriptorSetLayoutBinding *result) {
 LAYOUT
- memcpy(result,lb,nl*sizeof *lb);return nl;
+ (void)lr;memcpy(result,lb,nl*sizeof *lb);return nl;
 }
 static int bind_offsets(vkshader_t *s,VkDescriptorBufferInfo *bi,VkWriteDescriptorSet *w,uint32_t *dofs,uint32_t *bindings,uint8_t *positions) {
  struct {uint32_t b,o;int i;} dp[96];int nd=0;uint32_t nw=0;int ncb=0;uint8_t mci[MEMO_CB];VkDescriptorBufferInfo mcd[MEMO_CB];
- for(int i=0;i<s->nbind;i++) {const dmsv_bind *b=&s->b[i];VkWriteDescriptorSet *wr=&w[nw];
+ for(int i=0;i<s->nbind;i++) {const dmsv_bind *b=&s->b[i];VkWriteDescriptorSet *wr=&w[nw];int ro_ubo=0;
 BIND
  }
  for(int j=0;j<nd;j++){dofs[j]=dp[j].o;bindings[j]=dp[j].b;}
@@ -127,12 +142,12 @@ int main(void) {
   assert(info[i].offset==(i==4?offsets[i]:0));
  }
  assert(positions[0]==0&&positions[1]==2); // SSBO binding 3 precedes the second CBUF.
- set_memo_t *memo=&g_smemo[0];memo->s=&s;memo->ncb=2;memo->ci[0]=1;memo->ci[1]=3;
+ set_memo_t *memo=set_memo_slot(0,&s);memo->s=&s;memo->ncb=2;memo->ci[0]=1;memo->ci[1]=3;
  memcpy(memo->cpos,positions,2);memcpy(memo->dofs,dofs,sizeof(uint32_t)*4);
  memo->cd[0]=info[1];memo->cd[1]=info[3];cbuf_values[0]=info[1];cbuf_values[1]=info[3];
  cbuf_values[0].offset=1280;cbuf_values[1].offset=2816;g_ubo_gen[0]++;
  assert(set_memo_get(0,&s,dofs)&&dofs[0]==1280&&dofs[1]==8192&&dofs[2]==2816&&dofs[3]==4096);
- g_bind_gen[0]++; // A changed storage binding must not reuse cached dynamic offsets.
+ S.bind_sig[0]^=1; // A changed handle binding must not reuse cached dynamic offsets.
  assert(!set_memo_get(0,&s,dofs));
  // A dynamic storage layout can keep a large base offset and bind dynamic zero.
  info[0].offset=UINT64_C(1)<<32;assert(bind_offsets(&s,info,writes,dofs,bindings,positions)==4);

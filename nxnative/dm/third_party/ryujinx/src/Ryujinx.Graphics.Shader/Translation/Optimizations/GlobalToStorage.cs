@@ -328,6 +328,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 // Otherwise, we generate a function call (and the function if necessary).
 
                 Operand offset = result.Offset;
+                int foldWords = 0;
+                bool foldSigned = false;
 
                 bool storageUnaligned = gpuAccessor.QueryHasUnalignedStorageBuffer();
 
@@ -340,8 +342,19 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                     int alignment = gpuAccessor.QueryHostStorageBufferOffsetAlignment();
 
+                    // nxnative (IGpuAccessor.QueryHostStorageWordFold): for an inline access at x + k the constant k moves past the shift (GenerateInlineStorageOp)
+                    Operand subAddress = globalAddress;
+
+                    if (gpuAccessor.QueryHostStorageWordFold() && CanUseInlineStorageOp(operation, targetLanguage) &&
+                        TrySplitConstantAdd(Utils.FindLastOperation(globalAddress, block), out Operand addressBase, out int addressConst))
+                    {
+                        subAddress = addressBase;
+                        foldWords = addressConst >> 2;
+                        foldSigned = true;
+                    }
+
                     Operation maskOp = new(Instruction.BitwiseAnd, baseAddressMasked, baseAddress, Const(-alignment));
-                    Operation subOp = new(Instruction.Subtract, hostOffset, globalAddress, baseAddressMasked);
+                    Operation subOp = new(Instruction.Subtract, hostOffset, subAddress, baseAddressMasked);
 
                     node.List.AddBefore(node, maskOp);
                     node.List.AddBefore(node, subOp);
@@ -361,7 +374,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                 if (CanUseInlineStorageOp(operation, targetLanguage))
                 {
-                    return GenerateInlineStorageOp(resourceManager, node, operation, offset, result);
+                    return GenerateInlineStorageOp(resourceManager, node, operation, offset, result, foldWords, foldSigned);
                 }
                 else
                 {
@@ -501,12 +514,41 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     operation.Inst != Instruction.AtomicMinS32) || targetLanguage == TargetLanguage.Spirv;
         }
 
+        // nxnative: x + k with k a constant multiple of 4 (|k| < 1 MiB), for QueryHostStorageWordFold. The word of x + k - b is then ((x - b) >> 2) + k / 4 with an
+        // arithmetic shift: equal to ((x + k - b) >> 2) whenever 0 <= x + k - b < 2^31 - 2^20, i.e. for every access inside the buffer
+        private static bool TrySplitConstantAdd(Operand address, out Operand addressBase, out int addressConst)
+        {
+            addressBase = null;
+            addressConst = 0;
+
+            if (address.AsgOp is not Operation add || add.Inst != Instruction.Add || add.SourcesCount != 2)
+            {
+                return false;
+            }
+
+            Operand a = add.GetSource(0);
+            Operand b = add.GetSource(1);
+            Operand c = b.Type == OperandType.Constant ? b : a.Type == OperandType.Constant ? a : null;
+            Operand x = c == b ? a : b;
+
+            if (c == null || x.Type != OperandType.LocalVariable || (c.Value & 3) != 0 || c.Value <= -(1 << 20) || c.Value >= (1 << 20) || c.Value == 0)
+            {
+                return false;
+            }
+
+            addressBase = x;
+            addressConst = c.Value;
+            return true;
+        }
+
         private static LinkedListNode<INode> GenerateInlineStorageOp(
             ResourceManager resourceManager,
             LinkedListNode<INode> node,
             Operation operation,
             Operand offset,
-            SearchResult result)
+            SearchResult result,
+            int foldWords = 0,
+            bool foldSigned = false)
         {
             bool isStore = operation.Inst == Instruction.Store || operation.Inst.IsAtomic();
             if (!resourceManager.TryGetStorageBufferBinding(result.SbCbSlot, result.SbCbOffset, isStore, out int binding))
@@ -538,10 +580,16 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 sources = [Const(binding), Const(0), wordOffset];
             }
 
-            Operation shiftOp = new(Instruction.ShiftRightU32, wordOffset, offset, Const(2));
+            Operand shifted = foldWords != 0 ? Local() : wordOffset;
+            Operation shiftOp = new(foldSigned ? Instruction.ShiftRightS32 : Instruction.ShiftRightU32, shifted, offset, Const(2));
             Operation storageOp = new(operation.Inst, StorageKind.StorageBuffer, operation.Dest, sources);
 
             node.List.AddBefore(node, shiftOp);
+
+            if (foldWords != 0)
+            {
+                node.List.AddBefore(node, new Operation(Instruction.Add, wordOffset, shifted, Const(foldWords)));
+            }
             LinkedListNode<INode> newNode = node.List.AddBefore(node, storageOp);
 
             Utils.DeleteNode(node, operation);

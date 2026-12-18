@@ -1620,6 +1620,23 @@ namespace Ryujinx.Graphics.Shader.Instructions
             bool cImm = x.Opcode is 0x589 or 0xf89;
 
             Operand srcA = Register(x.Ra, RegisterType.Gpr);
+
+            // SHFL.IDX with an immediate lane and an immediate mask without segment bits (the usual form: one named lane of the warp, clamp 31): every lane of
+            // the warp reads the same lane, so with native warp operations (IGpuAccessor.QueryHostUseWarpNative) it is a broadcast of that lane and not the
+            // helper's shuffle (ShufflePass). As in the helper (HelperFunctionManager.GenerateShuffle): the lane's value and true when the lane is at most
+            // the clamp, else the caller's own value and false
+            if (laneImm && cImm && (ShflMode)x.Bits(58, 60) == ShflMode.Idx && (x.Bits(40, 53) >> 8 & 0x1f) == 0 &&
+                context.TranslatorContext.GpuAccessor.QueryHostUseWarpNative())
+            {
+                int source = x.Bits(53, 58);
+                bool inRange = source <= (x.Bits(40, 53) & 0x1f);
+
+                ASet(context, x, inRange ? AWarpBroadcast(context, srcA, source) : srcA);
+                ASetPred(context, x.Bits(81, 84), Const(inRange ? IrConsts.True : IrConsts.False));
+
+                return;
+            }
+
             Operand lane = laneImm ? Const(x.Bits(53, 58)) : Register(x.Rb, RegisterType.Gpr);
             Operand c = cImm ? Const(x.Bits(40, 53)) : Register(x.Rc, RegisterType.Gpr);
 

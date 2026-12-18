@@ -14,3 +14,19 @@ orientation	landscape
 # CalculateSpanBetween returned Result 0 where the SDK returns a bool (fixed in the core, hle_time.c; checked 2026-11-06: two restarts after a save, no notice).
 # The steady clock follows the host's real time, as a Switch's runs on its battery-backed clock, so spans hold across device reboots
 env	DM_STEADY_REALTIME=1
+# DM_VK_LRZ_TOUCH=18: the depth reads only (before a pass that loads depth, and at a command-buffer cut), not the write-backs (bits 4 and 8). The write-back of one depth
+# texel, at a pass that switches depth buffers or at a cut, made Qualcomm's driver (512.800.72, Odin 3, 2026-11-20) show the top row of bins (about 96 rows across the
+# whole width, in 384-pixel blocks) as red and black stripes for one or two frames while the camera zoomed out on the island: in the game's own frame (DM_VK_SHOTS),
+# under its UI. Zoom recordings (12 s each): 5, 5, 12, 8 (bit 4 alone) and 11 (bit 8 alone) striped frames with the write-backs; 0 in each of 7 without them (0, 2, 18).
+# The same cause as Animal Crossing: New Horizons' dark band at cuts (its android.tsv)
+env	DM_VK_LRZ_TOUCH=18
+# Driver: our Turnip (porter port --vulkan-driver; mesa 751d22b4027 on claude/tomo-turnip, 80f553d8345 plus the ir3 fix below). On the Odin 3, 200 s of zooming in
+# and out over the island (2026-11-20, warm pass still running): 1,800 of 1,800 frames at 60 fps in every 30 s window, 65-78 late, 3 dropped on screen in 11,400;
+# GPU p50 9.7 ms (p95 10.6-13.6), submit+present 8.4 ms, no hang, no heat cap. The device's own driver: 1,655 of 1,800 at 60, 291 late, GPU 10.8 ms, submit 9.1 ms.
+# Earlier Turnip builds crashed at start-up (SIGSEGV in set_rehash from vk_pipeline_cache_lookup_object, the compute prewarm thread): compute shader 95bdbb5704dd6050
+# (45k words of SPIR-V) took ir3_merge_regs 20 s on a desktop CPU (ir3_def_live_after walked the block for each query), long enough on the phone for the host to
+# retire the pipeline cache the compile was using. With the fix the game's 193 compute shaders compile to the same ir3 in 2.0 s instead of 22.9 (all made ahead in 2.8 s
+# on the device). The red bar of DM_VK_LRZ_TOUCH above does not occur on Turnip (its work-arounds for Qualcomm's driver are off): 0 striped frames in 2 recordings.
+# Not set: DM_VK_MT_REPLAY=1 (two-stage replay). On the device's own driver it cut the island's late frames while zooming from 291 to 101 of 1,800 (host at 8d4edede7),
+# but with 7af0a70b9 its drain waited over 1 s eight times in 60 s (game time 0.786 of real time; 30c6514fa addresses that, not measured here yet).
+# DM_NVN_ASYNC=1 was worse (368 frames at 30 fps, 75 dropped)

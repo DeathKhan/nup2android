@@ -25,7 +25,10 @@ class PipelineCache(unittest.TestCase):
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#define VK_NO_PROTOTYPES
 #include <vulkan/vulkan_core.h>
+static PFN_vkCreateGraphicsPipelines vkCreateGraphicsPipelines;
+static PFN_vkCreateComputePipelines vkCreateComputePipelines;
 static struct { VkDevice dev; VkPhysicalDevice pd; VkPhysicalDeviceProperties props; VkPipelineCache pcache; int has_gpl; } V;
 static unsigned char payload[64];
 static size_t loaded;
@@ -57,7 +60,8 @@ static int sync_test(int fd) { syncs++; return fail_sync ? -1 : fsync(fd); }
 #define VKLOG(...) ((void)0)
 #define LOG(format, ...) do { assert(strstr(format,"[RED] [vk] could not create an empty pipeline cache")); reds++; } while (0)
 #define VKCHK(x) assert((x)==VK_SUCCESS)
-static int vk_fp_host(void) { return 1; }   // gfx_vk_core.c: compiles with FPCR 0 (droidplay-core d56aa128f)
+static int vk_fp_host(void) { return 1; }
+int vk_prewarm_busy(void) { return 0; }   // gfx_vk_core.c: compiles with FPCR 0 (droidplay-core d56aa128f)
 #include "gfx_vk_pipeline_cache.inc"
 static void disk(const void *data,size_t n) { FILE *f=fopen(g_pcache_path,"wb"); assert(f); assert(fwrite(data,1,n,f)==n); assert(!fclose(f)); }
 static void *save_thread(void *unused) { (void)unused; vk_pipeline_cache_save(); return NULL; }
@@ -109,6 +113,7 @@ int main(int argc,char **argv) {
         return 0;
     }
     if (mode==5) {
+        setenv("DM_VK_PCACHE_SAVE_DELAY_S","0",1);
         // a burst: 64 new pipelines start a save on a thread of its own; within the gap, 64 more do not; past it, they do
         g_pcache_gap_ns=0; payload[63]=44; int prior=renames;   // (the save above was just now)
         for (int i=0;i<PCACHE_BURST-1;i++) vk_pipeline_cache_changed();
@@ -159,7 +164,7 @@ int main(int argc,char **argv) {
         with tempfile.TemporaryDirectory(prefix='nx2a_pcache_') as tmp:
             path = Path(tmp); (path/'test.c').write_text(code, encoding='utf-8')
             flags = ['-fsanitize=undefined', '-fno-sanitize-recover=all'] if ubsan() else []
-            subprocess.run(['cc','-std=gnu11','-Wall','-Wextra','-Werror','-Wno-missing-field-initializers','-pthread',*flags,
+            subprocess.run(['cc','-std=gnu11','-Wall','-Wextra','-Werror','-Wno-missing-field-initializers', '-Wno-sign-compare', '-Wno-unused-but-set-variable', '-Wno-unused-parameter', '-Wno-misleading-indentation','-pthread',*flags,
                             '-I'+str(DM/'third_party/vulkan-headers/include'),'-I'+str(DM/'android'),
                             '-I'+str(DM/'android/compat/include'),str(path/'test.c'),str(DM/'android/compat/sha256.c'),
                             '-o',str(path/'test')],check=True)

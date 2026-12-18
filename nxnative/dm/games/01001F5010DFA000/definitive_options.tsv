@@ -1,0 +1,11 @@
+# Arceus Definitive Edition options (nxnative/scripts/build_arceus_definitive.py): name<TAB>1 on / 0 off; --option name=0|1 overrides one build.
+# Fixes are always built and are not listed: 60 fps timing, the self-satchel, the moving Wyrdeer throw, battle control help text.
+cutscene_skip	1	# scene, evolution-result and credits skips
+favorites	1	# field throw items filtered to carried favorites when any exist
+research_shortcut	1	# View research from the party and pastures
+pastures	1	# selected-pasture sort, compaction and next search match
+direct_travel	1	# field-to-field travel after reporting, with its map dialog
+controls	1	# sprint hold/toggle bindings, Dash hints, preferred ground mount
+bag_price_cap	1	# Bagin's satchel upgrades capped (--bag-price-cap, 5000)
+mythical_requests	1	# the two mythical requests without other games' saves
+sea_clue	1	# the Sea's Legend clue in the English journal

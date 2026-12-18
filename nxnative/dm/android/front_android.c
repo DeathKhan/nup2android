@@ -10,6 +10,7 @@
 #include "front.h"
 #include "dm_input.h"
 #include "overlay_layout.h"
+#include "../host/sprint_mode.h"
 #include "pixel_font.h"
 #include "saves_android.h"
 #include <math.h>
@@ -39,7 +40,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-void front_run(void (*guest)(void)) { guest(); }
+static void warm_screen(void);   // (the warm-up's loading screen, below with the menu)
+// DM_VK_POOL_SVM set (0 or 1): the guest address space is reserved before the warm-up's loading screen, whose vk_init decides on memory pools at their own addresses from
+// where the game block lies (gfx_vk_core.c). Since the warm-up screen came first (~2026-11-21) vk_init ran before the reservation, saw no block and left the pools off
+// ("game block 0x0 +0, too high for the GPU to mirror"), so every raw global memory helper kept its table lookups (OoT heavy village: mesh 3439aaa0 73k instructions
+// and 1,496 spills against 12k and 554 with the identity form). Unset: as before (pools off), until the gate turns it on
+__attribute__((weak)) void svc_mem_init(void);
+void front_run(void (*guest)(void)) { if (getenv("DM_VK_POOL_SVM") && svc_mem_init) svc_mem_init(); warm_screen(); guest(); }   // the guest starts after the warm-up's loading screen, when there is one
 void *front_metal_layer(void) { return NULL; }
 int front_screen_max_fps(void) { return 0; }
 void front_screen_match(int fps) { (void)fps; }
@@ -82,11 +89,16 @@ static _Atomic int g_set_res = DM_RES_BALANCED;   // the Resolution level (DM_RE
 static const char *const RES_KEYS[DM_RES_N] = {"performance", "balanced", "quality", "max"};
 static _Atomic int g_set_cap;    // the frame cap's index in OVM_CAPS (0 off; settings.txt fpscap= in fps; hle_framecap.c holds the game to it)
 static _Atomic int g_set_fpspos;   // the frame rate counter's corner (OVM_FPSPOS_KEYS: 0 top left for every game until the player picks another; settings.txt fpspos=)
+static _Atomic int g_set_dist, g_set_shadow, g_set_foliage, g_set_veg, g_set_layers;   // the Visuals tab's indices (OVM_DISTS ...; 0 the game's own)
+static _Atomic int g_set_oot_res = -1;   // Render resolution index (0..9 fixed level, 10 Auto dynamic; -1 unset -> follows DM_DYNAMIC_RESOLUTION)
+static _Atomic int g_set_upscaler = -1;  // Upscaler filter (-1 unset -> follows DM_VK_UPSCALER_FILTER, 0 Bilinear, 1 SGSR 1)
 static _Atomic int g_set_thermal = -1;    // the pause menu's Thermal throttle (settings.txt thermal=): -1 until the player chooses there (DM_THERMAL_CAP decides), then 0 off, 1 on
 static _Atomic int g_set_floor = -1;      // the pause menu's GPU clock floor (settings.txt gpufloor=<percent>): -1 until the player chooses there (the profile's DM_GPU_MIN_FREQ, else 75%), then OVM_FLOORS' index
+static _Atomic int g_set_ceil;            // the pause menu's GPU max clock ceiling (settings.txt gpuceil=<percent>): 0 off (default), else OVM_CEILS index
 // The menu button hides while a controller plays that has a key for the menu (Back, Home or Menu: pad_watch asks InputDevice.hasKeys of every controller
 // in use). It stays for a controller with none of them, which has no other way to the menu
 static _Atomic int g_pad_menukey;
+static _Atomic int g_set_sprint = -1;     // optional profile sprint preference, persisted only once chosen
 static _Atomic int g_set_mouse = -1;      // the pause menu's Joy-Con mouse (settings.txt mouse=): -1 until the player chooses there (DM_MOUSE decides), then 0 off, 1 auto
 static _Atomic int g_set_padlabel = -1;   // the pause menu's Face buttons (settings.txt labels=): -1 until the player chooses there, then 0 by position, 1 by label
 static int fpspos_index(const char *s) { for (int i = 0; i < 4; i++) if (!strncmp(s, OVM_FPSPOS_KEYS[i], 2)) return i; return -1; }
@@ -106,12 +118,27 @@ static void settings_load(void) {
     if (!f) return;
     g_set_extra[0] = 0;
     while (fgets(line, sizeof line, f)) { int v; if (sscanf(line, "labels=%d", &v) == 1) atomic_store(&g_set_padlabel, v != 0); else if (sscanf(line, "mouse=%d", &v) == 1) atomic_store(&g_set_mouse, v != 0); else if (sscanf(line, "thermal=%d", &v) == 1) atomic_store(&g_set_thermal, v != 0); else if (sscanf(line, "overlay=%d", &v) == 1) atomic_store(&g_set_overlay, v != 0); else if (sscanf(line, "rumble=%d", &v) == 1) atomic_store(&g_set_rumble, v != 0);
+        else if (sscanf(line, "sprint=%d", &v) == 1 && v >= 0 && v <= 4) { atomic_store(&g_set_sprint, v); dm_sprint_set(v); }
+        else if (sscanf(line, "oot_dist=%d", &v) == 1) { for (int k = 0; k < OVM_NDIST; k++) if (OVM_DISTS[k] == v) atomic_store(&g_set_dist, k); }
+        else if (sscanf(line, "oot_shadow=%d", &v) == 1) { for (int k = 0; k < OVM_NSHADOW; k++) if (OVM_SHADOWS[k] == v) atomic_store(&g_set_shadow, k); }
+        else if (sscanf(line, "oot_foliage=%d", &v) == 1) { for (int k = 0; k < OVM_NFOLIAGE; k++) if (OVM_FOLIAGES[k] == v) atomic_store(&g_set_foliage, k); }
+        else if (sscanf(line, "oot_veg=%d", &v) == 1) atomic_store(&g_set_veg, v != 0);
+        else if (sscanf(line, "oot_layers=%d", &v) == 1) atomic_store(&g_set_layers, v != 0);
+        else if (!strncmp(line, "oot_res=", 8)) {
+            if (!strncmp(line + 8, "auto", 4)) { atomic_store(&g_set_oot_res, OVM_OOT_RES_AUTO); dm_oot_drs_set(-1); }
+            else if (sscanf(line + 8, "%d", &v) == 1 && v >= 0 && v <= 9) { atomic_store(&g_set_oot_res, v); dm_oot_drs_set(v); }
+        }
+        else if (!strncmp(line, "upscaler=", 9)) {
+            if (!strncmp(line + 9, "sgsr", 4)) atomic_store(&g_set_upscaler, 1);
+            else if (!strncmp(line + 9, "bilinear", 8)) atomic_store(&g_set_upscaler, 0);
+        }
         else if (sscanf(line, "fps=%d", &v) == 1) atomic_store(&g_set_fps, v != 0);
         else if (sscanf(line, "temps=%d", &v) == 1) atomic_store(&g_set_temps, v != 0);
         else if (sscanf(line, "docked=%d", &v) == 1) { setenv("DM_OPMODE", v ? "1" : "0", 1); atomic_store(&g_set_res, v ? DM_RES_MAX : DM_RES_BALANCED); }   // over env.txt's: the host reads it once, at its first query
         else if (!strncmp(line, "res=", 4)) { for (int k = 0; k < DM_RES_N; k++) if (!strncmp(line + 4, RES_KEYS[k], strlen(RES_KEYS[k]))) { atomic_store(&g_set_res, k); setenv("DM_OPMODE", k == DM_RES_MAX ? "1" : "0", 1); } }   // (after docked=)
         else if (sscanf(line, "fpscap=%d", &v) == 1) atomic_store(&g_set_cap, cap_index(v));
         else if (sscanf(line, "gpufloor=%d", &v) == 1) { for (int k = 0; k < OVM_NFLOORS; k++) if (OVM_FLOORS[k] == v) atomic_store(&g_set_floor, k); }
+        else if (sscanf(line, "gpuceil=%d", &v) == 1) { for (int k = 0; k < OVM_NCEILS; k++) if (OVM_CEILS[k] == v) atomic_store(&g_set_ceil, k); }
         else if (!strncmp(line, "fpspos=", 7) && fpspos_index(line + 7) >= 0) atomic_store(&g_set_fpspos, fpspos_index(line + 7));
         else if (sscanf(line, "opacity=%d", &v) == 1) atomic_store(&g_set_opacity, v < OV_OPACITY_MIN ? OV_OPACITY_MIN : v > OV_OPACITY_MAX ? OV_OPACITY_MAX : v);
         else if (sscanf(line, "grid=%d", &v) == 1) atomic_store(&g_set_grid, v != 0);
@@ -141,9 +168,16 @@ static void settings_save(void) {
     if (atomic_load(&g_set_temps) >= 0) fprintf(f, "temps=%d\n", atomic_load(&g_set_temps));   // (only once chosen)
     fprintf(f, "fpspos=%s\n", OVM_FPSPOS_KEYS[atomic_load(&g_set_fpspos) & 3]);
     if (atomic_load(&g_set_padlabel) >= 0) fprintf(f, "labels=%d\n", atomic_load(&g_set_padlabel));
+    if (atomic_load(&g_set_sprint) >= 0) fprintf(f, "sprint=%d\n", atomic_load(&g_set_sprint));
     if (atomic_load(&g_set_mouse) >= 0) fprintf(f, "mouse=%d\n", atomic_load(&g_set_mouse));
     if (atomic_load(&g_set_floor) >= 0) fprintf(f, "gpufloor=%d\n", OVM_FLOORS[atomic_load(&g_set_floor)]);   // (only once chosen: until then the profile, else the default)
+    if (atomic_load(&g_set_ceil) > 0) fprintf(f, "gpuceil=%d\n", OVM_CEILS[atomic_load(&g_set_ceil)]);
     if (atomic_load(&g_set_thermal) >= 0) fprintf(f, "thermal=%d\n", atomic_load(&g_set_thermal));   // (only once chosen: until then env.txt decides)
+    if (atomic_load(&g_set_dist) || atomic_load(&g_set_shadow) || atomic_load(&g_set_foliage) || atomic_load(&g_set_veg) || atomic_load(&g_set_layers))   // the Visuals tab, once changed
+        fprintf(f, "oot_dist=%d\noot_shadow=%d\noot_foliage=%d\noot_veg=%d\noot_layers=%d\n", OVM_DISTS[atomic_load(&g_set_dist)], OVM_SHADOWS[atomic_load(&g_set_shadow)],
+                OVM_FOLIAGES[atomic_load(&g_set_foliage)], atomic_load(&g_set_veg), atomic_load(&g_set_layers));
+    { int r = atomic_load(&g_set_oot_res); if (r >= 0) { if (r == OVM_OOT_RES_AUTO) fprintf(f, "oot_res=auto\n"); else fprintf(f, "oot_res=%d\n", r); } }
+    { int u = atomic_load(&g_set_upscaler); if (u >= 0) fprintf(f, "upscaler=%s\n", u ? "sgsr" : "bilinear"); }
     fputs(g_set_extra, f);   // the lines settings_load did not know
     for (int l = 0; l < 2; l++) for (int i = 0; i < OV_N; i++) {
         _Atomic int *c = g_cust[0][l][i]; int x = atomic_load(&c[0]), y = atomic_load(&c[1]), z = atomic_load(&c[2]), hid = atomic_load(&c[3]);
@@ -158,6 +192,7 @@ __attribute__((weak)) void dm_overlay_redraw(void) {}   // the backend presents 
 
 // ---- holding the game: in the background and while the pause menu is open. Its clock reads wait (reason 1) and its audio goes to the silent sink ----
 static _Atomic int g_running, g_bg, g_menu;
+static _Atomic int g_warm_ui, g_warm_ver;   // the warm-up's loading screen is up (2: its button held; nothing reaches the game, there is none yet, and the menu does not open); its redraw count
 static pthread_mutex_t g_hold_mu = PTHREAD_MUTEX_INITIALIZER; static int g_held;
 static _Atomic int g_ime_on;
 static _Atomic int g_tx_on;   // text entry open (front_text_input): the game is held as by the menu
@@ -183,20 +218,69 @@ static void on_pause(ANativeActivity *a) { (void)a; go_background(); dm_perf_gpu
 // time the window gets the focus back (a dialog, the notification shade or another app brings the bars back) and at each resume. Through JNI on the main thread (the
 // app has no Java of its own): getWindow().getDecorView().setSystemUiVisibility(IMMERSIVE_STICKY | FULLSCREEN | HIDE_NAVIGATION | LAYOUT_STABLE | LAYOUT_FULLSCREEN |
 // LAYOUT_HIDE_NAVIGATION), deprecated since Android 11 but still honoured. DM_IMMERSIVE=0 (env.txt) leaves the bars as before. The idea is droidplay-core b4557945f's
-static void immersive(ANativeActivity *a) {
-    static int on = -1; if (on < 0) { const char *e = getenv("DM_IMMERSIVE"); on = !(e && *e == '0'); }
-    if (!on || !a || !a->env || !a->clazz) return;
-    JNIEnv *E = a->env; jobject w = NULL, d = NULL; int ok = 0;
+// Return the window decor view on the UI/activity thread, or NULL on any JNI failure (exception cleared by caller).
+static jobject decor_view(ANativeActivity *a) {
+    if (!a || !a->env || !a->clazz) return NULL;
+    JNIEnv *E = a->env; jobject w = NULL, d = NULL;
     jclass ca = (*E)->GetObjectClass(E, a->clazz); jmethodID gw = ca ? (*E)->GetMethodID(E, ca, "getWindow", "()Landroid/view/Window;") : NULL;
     if (gw && !(*E)->ExceptionCheck(E)) w = (*E)->CallObjectMethod(E, a->clazz, gw);
     if (w && !(*E)->ExceptionCheck(E)) { jclass cw = (*E)->GetObjectClass(E, w); jmethodID gd = cw ? (*E)->GetMethodID(E, cw, "getDecorView", "()Landroid/view/View;") : NULL;
         if (gd && !(*E)->ExceptionCheck(E)) d = (*E)->CallObjectMethod(E, w, gd); }
-    if (d && !(*E)->ExceptionCheck(E)) { jclass cv = (*E)->GetObjectClass(E, d); jmethodID sv = cv ? (*E)->GetMethodID(E, cv, "setSystemUiVisibility", "(I)V") : NULL;
-        if (sv && !(*E)->ExceptionCheck(E)) { (*E)->CallVoidMethod(E, d, sv, (jint)(0x1000 | 0x4 | 0x2 | 0x100 | 0x400 | 0x200)); ok = !(*E)->ExceptionCheck(E); } }
-    if ((*E)->ExceptionCheck(E)) (*E)->ExceptionClear(E);
+    return d;
+}
+static void call_decor_int(ANativeActivity *a, const char *method, jint arg, int *ok_out) {
+    jobject d = decor_view(a); JNIEnv *E = a->env; int ok = 0;
+    if (d && !(*E)->ExceptionCheck(E)) { jclass cv = (*E)->GetObjectClass(E, d); jmethodID m = cv ? (*E)->GetMethodID(E, cv, method, "(I)V") : NULL;
+        if (m && !(*E)->ExceptionCheck(E)) { (*E)->CallVoidMethod(E, d, m, arg); ok = !(*E)->ExceptionCheck(E); } }
+    if (E && (*E)->ExceptionCheck(E)) (*E)->ExceptionClear(E);
+    *ok_out = ok;
+}
+static void immersive(ANativeActivity *a) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_IMMERSIVE"); on = !(e && *e == '0'); }
+    if (!on || !a || !a->env || !a->clazz) return;
+    int ok = 0; call_decor_int(a, "setSystemUiVisibility", (jint)(0x1000 | 0x4 | 0x2 | 0x100 | 0x400 | 0x200), &ok);
     static int said; if (!said++) { if (ok) LOG("[front] system bars hidden, immersive-sticky (DM_IMMERSIVE=0 leaves them)"); else LOG("[RED] [front] the system bars could not be hidden (setSystemUiVisibility failed)"); }
 }
-static void on_window_focus(ANativeActivity *a, int focused) { if (focused) immersive(a); if (atomic_load(&g_running) && !atomic_load(&g_bg)) dm_focus_set(focused ? 1 : 2); }
+// Request unbuffered motion dispatch across all input sources (-1 = InputDevice.SOURCE_ANY) so right-stick and touch motion are not vsync-batched.
+static void unbuffered_input(ANativeActivity *a) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_INPUT_UNBUFFERED"); on = !(e && *e == '0'); }
+    if (!on || !a || !a->env || !a->clazz) return;
+    int ok = 0; call_decor_int(a, "requestUnbufferedDispatch", (jint)-1, &ok);
+    static int said; if (!said++) { if (ok) LOG("[front] input: unbuffered motion dispatch enabled (DM_INPUT_UNBUFFERED=0 leaves vsync-batched)"); }
+}
+// The display's fastest mode of the current size, asked for as the window's preferred display mode (WindowManager.LayoutParams.preferredDisplayModeId) by a game whose
+// frame step counts ticks of 1/120 s (hle_nvn.c dm_nvn_wants_120: holds of 3 ticks, 40 fps, need a 120 Hz screen). ANativeWindow_setFrameRate (perf_android.c) is only a
+// vote below the user's display setting: with the Odin 3 set to 60 Hz the screen stayed at 60 and Donkey Kong Bananza's hub, 18 ms a frame, was shown at 30 fps
+// instead of 40. A preferred mode outranks that setting. On the main thread, at each focus and resume, as immersive(). DM_DISPLAY_MODE=0 (env.txt): not asked
+__attribute__((weak)) int dm_nvn_wants_120(void) { return 0; }
+static void display_mode_fast(ANativeActivity *a) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_DISPLAY_MODE"); on = !(e && *e == '0'); }
+    if (!on || !a || !a->env || !a->clazz || !dm_nvn_wants_120()) return;
+    JNIEnv *E = a->env; static int said; int best = 0; float bestr = 0;
+#define JX ((*E)->ExceptionCheck(E) ? ((*E)->ExceptionClear(E), 1) : 0)
+    jclass ca = (*E)->GetObjectClass(E, a->clazz);
+    jmethodID gw = (*E)->GetMethodID(E, ca, "getWindow", "()Landroid/view/Window;"), gwm = (*E)->GetMethodID(E, ca, "getWindowManager", "()Landroid/view/WindowManager;"); if (JX || !gw || !gwm) return;
+    jobject w = (*E)->CallObjectMethod(E, a->clazz, gw), wm = (*E)->CallObjectMethod(E, a->clazz, gwm); if (JX || !w || !wm) return;
+    jclass cwm = (*E)->FindClass(E, "android/view/WindowManager"), cd = (*E)->FindClass(E, "android/view/Display"), cm = (*E)->FindClass(E, "android/view/Display$Mode"),
+           cw = (*E)->FindClass(E, "android/view/Window"), clp = (*E)->FindClass(E, "android/view/WindowManager$LayoutParams"); if (JX || !cwm || !cd || !cm || !cw || !clp) return;
+    jmethodID gdd = (*E)->GetMethodID(E, cwm, "getDefaultDisplay", "()Landroid/view/Display;"), gm = (*E)->GetMethodID(E, cd, "getMode", "()Landroid/view/Display$Mode;"),
+              gsm = (*E)->GetMethodID(E, cd, "getSupportedModes", "()[Landroid/view/Display$Mode;"), mid = (*E)->GetMethodID(E, cm, "getModeId", "()I"),
+              mw = (*E)->GetMethodID(E, cm, "getPhysicalWidth", "()I"), mh = (*E)->GetMethodID(E, cm, "getPhysicalHeight", "()I"), mr = (*E)->GetMethodID(E, cm, "getRefreshRate", "()F"),
+              ga = (*E)->GetMethodID(E, cw, "getAttributes", "()Landroid/view/WindowManager$LayoutParams;"), sa = (*E)->GetMethodID(E, cw, "setAttributes", "(Landroid/view/WindowManager$LayoutParams;)V");
+    jfieldID fp = (*E)->GetFieldID(E, clp, "preferredDisplayModeId", "I"); if (JX || !gdd || !gm || !gsm || !mid || !mw || !mh || !mr || !ga || !sa || !fp) return;
+    jobject d = (*E)->CallObjectMethod(E, wm, gdd); if (JX || !d) return;
+    jobject cur = (*E)->CallObjectMethod(E, d, gm); jobjectArray ms = (jobjectArray)(*E)->CallObjectMethod(E, d, gsm); if (JX || !cur || !ms) return;
+    int cwid = (*E)->CallIntMethod(E, cur, mw), chei = (*E)->CallIntMethod(E, cur, mh); float curr = (*E)->CallFloatMethod(E, cur, mr); jsize n = (*E)->GetArrayLength(E, ms);
+    for (jsize i = 0; i < n; i++) { jobject m = (*E)->GetObjectArrayElement(E, ms, i); if (!m) continue;
+        if ((*E)->CallIntMethod(E, m, mw) == cwid && (*E)->CallIntMethod(E, m, mh) == chei) { float r = (*E)->CallFloatMethod(E, m, mr); if (r > bestr) { bestr = r; best = (*E)->CallIntMethod(E, m, mid); } }
+        (*E)->DeleteLocalRef(E, m); }
+    if (JX || bestr < 119.0f) { if (!said++) LOG("[front] the display has no 120 Hz mode (its fastest %.1f Hz): the frame step stays in whole vsyncs", bestr); return; }
+    jobject lp = (*E)->CallObjectMethod(E, w, ga); if (JX || !lp) return;
+    if ((*E)->GetIntField(E, lp, fp) != best) { (*E)->SetIntField(E, lp, fp, best); (*E)->CallVoidMethod(E, w, sa, lp); if (JX) { LOG("[RED] [front] the display mode could not be asked for"); return; } }
+    if (!said++) LOG("[front] display mode %d asked for (%.1f Hz; it was at %.1f): the frame step counts ticks of 1/120 s (DM_DISPLAY_MODE=0: not asked)", best, bestr, curr);
+#undef JX
+}
+static void on_window_focus(ANativeActivity *a, int focused) { if (focused) { immersive(a); unbuffered_input(a); display_mode_fast(a); } if (atomic_load(&g_running) && !atomic_load(&g_bg)) dm_focus_set(focused ? 1 : 2); }
 // A save manager's request, or a RomFS the app cannot read (romfs_readable), asked the app to end (ANativeActivity_onCreate): Activity.finish() when it is resumed, through JNI on the main thread.
 // ANativeActivity_finish, from onCreate or from here, left the activity on the screen (Y700, Android 16), and porter's am start -W waited out its timeout
 static int g_quit;
@@ -215,7 +299,7 @@ static void app_label(ANativeActivity *a) {   // the app's name (the launcher's 
 static void act_finish(ANativeActivity *a) {
     JNIEnv *E = a->env; jclass c = (*E)->GetObjectClass(E, a->clazz); jmethodID m = c ? (*E)->GetMethodID(E, c, "finish", "()V") : NULL;
     if (m) (*E)->CallVoidMethod(E, a->clazz, m);
-    if (!m || (*E)->ExceptionCheck(E)) { (*E)->ExceptionClear(E); LOG("[RED] Activity.finish() failed: the app ends itself"); _exit(0); }
+    if (!m || (*E)->ExceptionCheck(E)) { (*E)->ExceptionClear(E); LOG("[RED] Activity.finish() failed: the app ends itself"); { void dm_log_flush(void); dm_log_flush(); } _exit(0); }
 }
 // A game left with HOME stays in memory: without this its process is cached, and Android ended it within minutes (the low memory killer takes a cached process of
 // several GB first, and the cached-app freezer kills one whose binder buffer fills: "excessive binder traffic during cached" in the Odin 3's exit records), so
@@ -237,8 +321,8 @@ static void keep_alive(ANativeActivity *a) {
     if (r) LOG("[front] the game stays in memory while in the background (keep-alive service; DM_KEEP_ALIVE=0 leaves it off)");
     else LOG("[front] no keep-alive service in this APK: Android may end the game while it is in the background");
 }
-static void on_resume(ANativeActivity *a) { if (g_quit) { act_finish(a); return; } immersive(a); gpu_floor_resume(); go_foreground(); }
-static void on_destroy(ANativeActivity *a) { (void)a; dm_perf_gpu_release(); gpu_floor_end(); _exit(0); }   // one game per process
+static void on_resume(ANativeActivity *a) { if (g_quit) { act_finish(a); return; } immersive(a); unbuffered_input(a); display_mode_fast(a); gpu_floor_resume(); go_foreground(); }
+static void on_destroy(ANativeActivity *a) { (void)a; dm_perf_gpu_release(); gpu_floor_end(); { void dm_log_flush(void); dm_log_flush(); } _exit(0); }   // one game per process
 
 // ---- input ----
 static AInputQueue *g_queue; static ALooper *g_ilooper;
@@ -320,7 +404,23 @@ static uint64_t key_bit(int32_t k) {
     default: return 0;
     }
 }
-static int32_t axis(float v) { if (v > -0.12f && v < 0.12f) return 0; return (int32_t)(v * DM_STICK_MAX); }
+static int32_t axis(float v) {
+    static int init; static float dz = 0.12f; static int rescale;
+    if (!init) {
+        init = 1;
+        const char *e = getenv("DM_STICK_DEADZONE");
+        if (e && *e) { float d = strtof(e, NULL); if (d >= 0.0f && d < 0.9f) dz = d; }
+        e = getenv("DM_STICK_RESCALE"); rescale = e && atoi(e) > 0;
+    }
+    float a = v < 0.0f ? -v : v;
+    if (a < dz) return 0;
+    if (rescale && dz > 0.0f) {
+        float s = (a - dz) / (1.0f - dz);
+        if (s > 1.0f) s = 1.0f;
+        return (int32_t)((v < 0.0f ? -s : s) * DM_STICK_MAX);
+    }
+    return (int32_t)(v * DM_STICK_MAX);
+}
 static uint64_t g_shake_btn;   // DM_BTN_SHAKE while the device is being shaken (below); input thread only
 static uint64_t pad_axis_buttons(const float axes[8]) {
     uint64_t b = 0;
@@ -346,6 +446,7 @@ static _Atomic uint64_t g_touch_btn;   // the overlay buttons held, cleared by t
 static int64_t mono_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec; }
 // A system input device can report itself as an active controller (issues #22, #210). The saved choice must still work, and the menu must stay reachable.
 int dm_overlay_visible(void) {
+    if (atomic_load(&g_warm_ui)) return 0;
     if (atomic_load(&g_set_overlay) && atomic_load(&g_overlay)) return 1;
     if (g_pad_used && atomic_load(&g_pad_menukey) && !atomic_load(&g_menu)) return 0;   // the controller's own key opens the menu
     return 2;
@@ -563,6 +664,7 @@ static _Atomic int g_sp_on, g_sp_hi = -1, g_sp_ver;   // the save picker (below)
 static _Atomic int g_sv_st, g_sv_n;                   // Export save: its outcome (overlay_layout.h OVX_*), the exports made
 static int temps_on(void) { int v = atomic_load(&g_set_temps); return v < 0 ? atomic_load(&g_set_fps) : v; }   // Show temperatures (unset: as Show FPS)
 int dm_menu_state(void) {
+    if (atomic_load(&g_warm_ui)) return OVW_ST | (atomic_load(&g_warm_ver) & 0xffff);   // the loading screen's panel
     if (atomic_load(&g_tx_on)) return 1 << 16 | (atomic_load(&g_tx_ver) & 0xffff);   // the text entry's panel (gfx_vk_present.c ov_text_panel)
     if (!atomic_load(&g_menu)) return -1;
     if (atomic_load(&g_edit)) return OVE_ST | atomic_load(&g_ed_st);
@@ -571,7 +673,7 @@ int dm_menu_state(void) {
            atomic_load(&g_menu_tab) << 8 | (atomic_load(&g_menu_down) ? OVM_PRESSED : 0) | atomic_load(&g_sv_st) << 20 | (atomic_load(&g_sv_n) & 15) << 24;
 }
 static int accent_index(unsigned c) { for (int i = 0; i < OVM_ACCENTS_N; i++) if (OVM_ACCENTS[i] == c) return i; return -1; }
-static int gpu_floor_choice(void); static void gpu_floor_pick(void);   // below, with the floor thread
+static int gpu_floor_choice(void); static int gpu_ceil_choice(void); static long ceil_level(int pct); static void gpu_floor_pick(void);   // below, with the floor thread
 int dm_menu_value(int item) {
     switch (item) {
     case OVM_OVERLAY: return atomic_load(&g_set_overlay);
@@ -580,35 +682,94 @@ int dm_menu_value(int item) {
     case OVM_TEMPS: return temps_on();
     case OVM_OPACITY: return atomic_load(&g_set_opacity);
     case OVM_MODE: return atomic_load(&g_set_res);
+    case OVM_OOT_RES: {
+        if (!dm_oot_drs_levels()) return OVM_NA;
+        int v = atomic_load(&g_set_oot_res);
+        if (v < 0) { const char *e = getenv("DM_DYNAMIC_RESOLUTION"); v = (e && !strcmp(e, "1")) ? OVM_OOT_RES_AUTO : 0; }
+        if (!dm_opmode() && v > 7 && v < OVM_OOT_RES_AUTO) v = 7;
+        return v;
+    }
+    case OVM_UPSCALER: {
+        int dm_vk_upscaler_available(void), dm_vk_upscaler_sgsr_get(void);
+        if (!dm_vk_upscaler_available()) return OVM_NA;
+        int v = atomic_load(&g_set_upscaler);
+        return v >= 0 ? v : dm_vk_upscaler_sgsr_get();
+    }
     case OVM_ACCENT: return accent_index(atomic_load(&g_set_accent));
     case OVM_FPSPOS: return dm_overlay_fps_pos();
     case OVM_PADLABEL: return pad_labels();
     case OVM_MOUSE: return dm_front_mouse() != 0;
+    case OVM_SPRINT: { int v = dm_sprint_choice(); return v < 0 ? OVM_NA : v; }
     case OVM_THERMAL: return dm_front_thermal() > 0;
     case OVM_GPUFLOOR: return gpu_floor_choice();
+    case OVM_GPUCEIL: return gpu_ceil_choice();
     case OVM_FRAMECAP: return dm_frame_cap_how() == DM_FRAME_CAP_NONE ? OVM_NA : atomic_load(&g_set_cap);
+    case OVM_DIST: return dm_oot_content_build() == 1 ? atomic_load(&g_set_dist) : OVM_NA;
+    case OVM_SHADOW: return dm_oot_content_build() == 1 ? atomic_load(&g_set_shadow) : OVM_NA;
+    case OVM_FOLIAGE: return dm_oot_content_build() == 1 ? atomic_load(&g_set_foliage) : OVM_NA;
+    case OVM_VEG: return dm_oot_content_build() == 1 ? atomic_load(&g_set_veg) : OVM_NA;
+    case OVM_LAYERS: return dm_oot_content_build() == 1 ? atomic_load(&g_set_layers) : OVM_NA;
     default: return 0;
     }
 }
 const char *dm_menu_choice_name(int item, int v) {
     if (item < 0 || item >= OVM_N) return "";
     if (v == OVM_NA) return OVM_ROW[item].na ? OVM_ROW[item].na : "";
-    if (item == OVM_MODE && dm_res_levels() != DM_RES_N) return v == DM_RES_MAX ? "Docked" : "Handheld";   // the two modes only
+    if (item == OVM_MODE && dm_res_levels() != DM_RES_N) {
+        if (dm_oot_drs_levels()) return v == DM_RES_MAX ? "Docked (1152p)" : "Handheld (1080p)";
+        return v == DM_RES_MAX ? "Docked" : "Handheld";   // the two modes only
+    }
+    if (item == OVM_OOT_RES && v >= 0 && v < OVM_NOOT_RES)
+        return dm_opmode() ? OVM_OOT_RES_DOCKED[v] : OVM_OOT_RES_HANDHELD[v];
+    if (item == OVM_GPUCEIL && v > 0 && v < OVM_NCEILS) {
+        static char cbuf[OVM_NCEILS][20];
+        long hz = ceil_level(OVM_CEILS[v]);
+        if (hz > 0) { snprintf(cbuf[v], sizeof cbuf[v], "%ld MHz", hz / 1000000); return cbuf[v]; }
+    }
     return v >= 0 && v < OVM_ROW[item].n ? OVM_ROW[item].choices[v] : "Custom";
 }
-static int menu_choice_ok(int item, int v) {   // a value the game can take: Resolution's two levels without the game's own settings (Balanced, Max)
+static int menu_choice_ok(int item, int v) {   // a value the game can take: Resolution's two levels without the game's own settings (Balanced, Max); OoT Handheld skips levels 8..9
+    if (item == OVM_OOT_RES) return dm_opmode() || v <= 7 || v == OVM_OOT_RES_AUTO;
     return item != OVM_MODE || dm_res_levels() == DM_RES_N || v == DM_RES_BALANCED || v == DM_RES_MAX;
 }
 unsigned dm_menu_accent(void) { return atomic_load(&g_set_accent) & 0xffffff; }
 int dm_game_title(char *out, int cap) { if (cap > 0) snprintf(out, (size_t)cap, "%s", g_title); return g_title[0] != 0; }
+void dm_vk_hidden_layers(int on); void dm_vk_lower_vegetation(int on);   // gfx_vk_exec.c
+void dm_vk_upscaler_sgsr(int on);                                       // upscale_square_vk.c
+static void visuals_apply(void) {   // the Visuals tab's values reach the levers (atomics: the game's threads never read the environment for them)
+    dm_oot_content_set(OVM_DISTS[atomic_load(&g_set_dist)], OVM_SHADOWS[atomic_load(&g_set_shadow)], OVM_FOLIAGES[atomic_load(&g_set_foliage)]);
+    dm_vk_lower_vegetation(atomic_load(&g_set_veg)); dm_vk_hidden_layers(atomic_load(&g_set_layers));
+}
+int dm_visuals_changed(void) { return atomic_load(&g_set_dist) || atomic_load(&g_set_shadow) || atomic_load(&g_set_foliage) || atomic_load(&g_set_veg) || atomic_load(&g_set_layers); }
+void dm_visuals_start(void) {
+    if (dm_visuals_changed() && dm_oot_content_build() == 1) visuals_apply();
+    int u = atomic_load(&g_set_upscaler); if (u >= 0) dm_vk_upscaler_sgsr(u);
+    int r = atomic_load(&g_set_oot_res); if (r >= 0 && dm_oot_drs_levels()) dm_oot_drs_set(r == OVM_OOT_RES_AUTO ? -1 : r);
+}   // the saved choices, once the game's modules are known
 static void menu_set(int item, int v) {   // a row's new value (a switch, a choice's index, the slider's percent), saved
     if (item == OVM_OVERLAY) { atomic_store(&g_set_overlay, v != 0); atomic_store(&g_overlay, 1); }
     else if (item == OVM_RUMBLE) { atomic_store(&g_set_rumble, v != 0); dm_haptics_android_set(v != 0); }
     else if (item == OVM_FPS) { if (atomic_load(&g_set_temps) < 0) atomic_store(&g_set_temps, atomic_load(&g_set_fps)); atomic_store(&g_set_fps, v != 0); }   // (the temperatures stay as they were shown)
     else if (item == OVM_TEMPS) atomic_store(&g_set_temps, v != 0);
     else if (item == OVM_MODE && v >= 0 && v < DM_RES_N) {   // Resolution: the mode reaches the game as the notification it takes when the menu closes, the GPU target at its next frame
-        atomic_store(&g_set_res, v); dm_set_opmode(v == DM_RES_MAX); dm_res_set(v);
-        LOG("[menu] resolution %s (%s; the game takes the mode as it goes on)", RES_KEYS[v], v == DM_RES_MAX ? "docked" : "handheld");
+        int docked = v == DM_RES_MAX;
+        if (!docked && dm_oot_drs_levels()) {
+            int r = atomic_load(&g_set_oot_res);
+            if (r > 7 && r < OVM_OOT_RES_AUTO) { atomic_store(&g_set_oot_res, 7); dm_oot_drs_set(7); }   // Handheld palette has 8 levels (0..7)
+        }
+        atomic_store(&g_set_res, v); dm_set_opmode(docked); dm_res_set(v);
+        LOG("[menu] resolution %s (%s; the game takes the mode as it goes on)", RES_KEYS[v], docked ? "docked" : "handheld");
+    } else if (item == OVM_OOT_RES && v >= 0 && v < OVM_NOOT_RES && dm_oot_drs_levels()) {
+        if (!dm_opmode() && v > 7 && v < OVM_OOT_RES_AUTO) v = 7;
+        atomic_store(&g_set_oot_res, v);
+        dm_oot_drs_set(v == OVM_OOT_RES_AUTO ? -1 : v);
+        LOG("[menu] render resolution %s", dm_menu_choice_name(OVM_OOT_RES, v));
+    } else if (item == OVM_UPSCALER && v >= 0 && v < 2) {
+        int dm_vk_upscaler_available(void);
+        if (!dm_vk_upscaler_available()) return;
+        atomic_store(&g_set_upscaler, v);
+        dm_vk_upscaler_sgsr(v != 0);
+        LOG("[menu] upscaler %s", OVM_UPSCALER_NAMES[v]);
     } else if (item == OVM_FPSPOS && v >= 0 && v < 4) { atomic_store(&g_set_fpspos, v); LOG("[menu] FPS position %s", OVM_FPSPOS_KEYS[v]); }
     else if (item == OVM_FRAMECAP && v >= 0 && v < OVM_NCAPS) {   // applied at once (hle_framecap.c)
         if (dm_frame_cap_how() == DM_FRAME_CAP_NONE) return;
@@ -620,17 +781,31 @@ static void menu_set(int item, int v) {   // a row's new value (a switch, a choi
         atomic_store(&g_set_floor, v); gpu_floor_pick();
         if (OVM_FLOORS[v]) LOG("[menu] GPU clock floor %d%% of the top clock", OVM_FLOORS[v]); else LOG("[menu] GPU clock floor off");
     }
+    else if (item == OVM_GPUCEIL && v >= 0 && v < OVM_NCEILS) {     // applied at once, by the floor thread
+        atomic_store(&g_set_ceil, v); gpu_floor_pick();
+        if (OVM_CEILS[v]) LOG("[menu] GPU max clock %s (%d%%)", dm_menu_choice_name(OVM_GPUCEIL, v), OVM_CEILS[v]); else LOG("[menu] GPU max clock off");
+    }
+    else if ((item == OVM_DIST || item == OVM_SHADOW || item == OVM_FOLIAGE || item == OVM_VEG || item == OVM_LAYERS) && dm_oot_content_build() == 1) {
+        int n = item == OVM_DIST ? OVM_NDIST : item == OVM_SHADOW ? OVM_NSHADOW : item == OVM_FOLIAGE ? OVM_NFOLIAGE : 2; if (v < 0 || v >= n) return;
+        atomic_store(item == OVM_DIST ? &g_set_dist : item == OVM_SHADOW ? &g_set_shadow : item == OVM_FOLIAGE ? &g_set_foliage : item == OVM_VEG ? &g_set_veg : &g_set_layers, v);
+        visuals_apply(); LOG("[menu] visuals: draw distance %d, shadow range %d, foliage %d %%, vegetation %s, hidden layers %s", OVM_DISTS[atomic_load(&g_set_dist)], OVM_SHADOWS[atomic_load(&g_set_shadow)],
+                             OVM_FOLIAGES[atomic_load(&g_set_foliage)], atomic_load(&g_set_veg) ? "lower" : "full", atomic_load(&g_set_layers) ? "skipped" : "drawn");
+    }
     else if (item == OVM_THERMAL && v >= 0 && v < 2) { atomic_store(&g_set_thermal, v); LOG("[menu] thermal throttle %s", v ? "on" : "off"); }
     else if (item == OVM_MOUSE && v >= 0 && v < 2) { atomic_store(&g_set_mouse, v); LOG("[menu] Joy-Con mouse %s", v ? "auto" : "off"); }
+    else if (item == OVM_SPRINT && v >= 0 && v <= 4) {
+        if (dm_sprint_choice() < 0) return;
+        atomic_store(&g_set_sprint, v); dm_sprint_set(v); LOG("[menu] sprint %s", OVM_SPRINT_NAMES[v]);
+    }
     else if (item == OVM_PADLABEL && v >= 0 && v < 2) { atomic_store(&g_set_padlabel, v); LOG("[menu] face buttons by %s", v ? "label" : "position"); }
     else if (item == OVM_OPACITY) atomic_store(&g_set_opacity, v < OV_OPACITY_MIN ? OV_OPACITY_MIN : v > OV_OPACITY_MAX ? OV_OPACITY_MAX : v);
     else return;
     settings_save();
 }
-int dm_overlay_fps(void) { return atomic_load(&g_set_fps) && !atomic_load(&g_menu); }
-int dm_overlay_temps(void) { return temps_on() && !atomic_load(&g_menu); }   // gfx_vk_present.c draws the temperatures in the counter's box (Show temperatures)   // gfx_vk_present.c draws the counter (not while the menu holds the game)
+int dm_overlay_fps(void) { return atomic_load(&g_set_fps) && !atomic_load(&g_menu) && !atomic_load(&g_warm_ui); }
+int dm_overlay_temps(void) { return temps_on() && !atomic_load(&g_menu) && !atomic_load(&g_warm_ui); }   // gfx_vk_present.c draws the temperatures in the counter's box (Show temperatures)   // gfx_vk_present.c draws the counter (not while the menu holds the game)
 static void menu_open(int hi) {
-    if (!atomic_load(&g_running) || atomic_exchange(&g_menu, 1)) return;
+    if (!atomic_load(&g_running) || atomic_load(&g_warm_ui) || atomic_exchange(&g_menu, 1)) return;
     if (hi >= 0) hi = g_menu_last >= 0 && g_menu_last < OVM_ROWS && ov_menu_item(atomic_load(&g_menu_tab), g_menu_last) >= 0 ? g_menu_last : 1;   // a controller opened it: the last row used
     atomic_store(&g_menu_hi, hi); atomic_store(&g_menu_down, 0); g_menu_ptr = -1;
     if (atomic_load(&g_sv_st) != OVX_BUSY) atomic_store(&g_sv_st, OVX_IDLE);   // the last export's note goes (one still copying stays)
@@ -796,7 +971,7 @@ static void sp_close_all(void) {   // + or the menu key in the picker: the picke
     atomic_store(&g_sp_on, 0); menu_close();
 }
 static void *sp_end(void *a) {   // the panel's note shows for a moment, then the app ends; the next start imports the save (saves_android.c dm_saves_start)
-    (void)a; sleep(3); LOG("[saves] the app ends for the import"); _exit(0);
+    (void)a; sleep(3); LOG("[saves] the app ends for the import"); { void dm_log_flush(void); dm_log_flush(); } _exit(0);
 }
 static void sp_do(int row) {
     if (!sp_selectable(row)) return;
@@ -1078,6 +1253,90 @@ static int overlay_text_input(const char *title, const char *sub, const char *gu
     return ok;
 }
 
+// ---- the warm-up's loading screen (gfx_vk_exec.c vk_warm_prelaunch): with our Turnip the pipeline library parts of every shader are made into the pipeline cache once
+// per bundle and driver. Until they are, first-seen effects hitch and the warm-up keeps the chip busy in the game. So when one is due it runs before the guest starts, on
+// every core, behind this screen (gfx_vk_present.c ov_warm_panel): the game's name, the bar of parts made, the time left and a button. Skip (A or +, or a tap on it)
+// starts the game at once and what is left goes on in the background as before; once only the late ones are left (huge shaders: overlay_layout.h, gfx_vk_exec.c) the
+// screen says Ready and the button plays; when everything is made the game starts by itself. A start with nothing to make shows no screen. The chip's temperature
+// holds the warm-up under DM_VK_WARM_TEMP (default 85 C): warm_screen pauses it there and says Cooling down. DM_VK_WARM_PRELAUNCH=0: no screen ----
+__attribute__((weak)) int vk_warm_prelaunch(void); __attribute__((weak)) void vk_warm_status(int v[8]); __attribute__((weak)) void vk_warm_background(void);
+__attribute__((weak)) int vk_warm_cap(int n, int *max); __attribute__((weak)) void vk_warm_pause(int on); __attribute__((weak)) void vk_warm_present(void);
+static _Atomic int g_warm_go;   // the player pressed the button
+static pthread_mutex_t g_warm_mu = PTHREAD_MUTEX_INITIALIZER; static int g_warm_v[10];
+static int g_warm_ptr = -1;   // the pointer pressing the button (input thread)
+int dm_warm_view(int v[10]) { pthread_mutex_lock(&g_warm_mu); memcpy(v, g_warm_v, sizeof g_warm_v); pthread_mutex_unlock(&g_warm_mu); return atomic_load(&g_warm_ui); }
+static void warm_press(void) { if (atomic_load(&g_warm_ui) && !atomic_exchange(&g_warm_go, 1)) { dm_haptics_android_tap(); LOG("[warm-up] the button pressed"); } }
+static void warm_touch(AInputEvent *e, float W, float H) {
+    int act = AMotionEvent_getAction(e) & AMOTION_EVENT_ACTION_MASK, ai = AMotionEvent_getAction(e) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
+    int i = act == AMOTION_EVENT_ACTION_DOWN || act == AMOTION_EVENT_ACTION_UP ? 0 : ai, id = AMotionEvent_getPointerId(e, (size_t)i) & 31;
+    float x = AMotionEvent_getX(e, (size_t)i), y = AMotionEvent_getY(e, (size_t)i), p[4], b[4]; ov_menu_rect(W, H, p); ov_warm_button(p, b);
+    int in = x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + b[3];
+    if ((act == AMOTION_EVENT_ACTION_DOWN || act == AMOTION_EVENT_ACTION_POINTER_DOWN) && g_warm_ptr < 0 && in) { g_warm_ptr = id; atomic_store(&g_warm_ui, 2); atomic_fetch_add(&g_warm_ver, 1); }
+    else if ((act == AMOTION_EVENT_ACTION_UP || act == AMOTION_EVENT_ACTION_POINTER_UP) && id == g_warm_ptr) { g_warm_ptr = -1; atomic_store(&g_warm_ui, 1); atomic_fetch_add(&g_warm_ver, 1); if (in) warm_press(); }
+    else if (act == AMOTION_EVENT_ACTION_CANCEL && g_warm_ptr >= 0) { g_warm_ptr = -1; atomic_store(&g_warm_ui, 1); atomic_fetch_add(&g_warm_ver, 1); }
+}
+static int warm_cpu_temp(void) {   // the hottest CPU zone, whole degrees C (-1000 none): read here every second (temp_watch reads only every 2 s, for the counter)
+    static char zones[32][64]; static int nz = -1;
+    if (nz < 0) { nz = 0;
+        for (int i = 0; i < 200 && nz < 32; i++) { char p[96], t[48] = {0}; snprintf(p, sizeof p, "/sys/class/thermal/thermal_zone%d/type", i); FILE *f = fopen(p, "r"); if (!f) { if (errno == ENOENT) break; continue; }
+            if (!fgets(t, sizeof t, f)) t[0] = 0; fclose(f); if (strncmp(t, "cpu", 3) || strstr(t, "trip")) continue;
+            snprintf(p, sizeof p, "/sys/class/thermal/thermal_zone%d/mode", i); f = fopen(p, "r"); if (f) { char m[16] = {0}; if (!fgets(m, sizeof m, f)) m[0] = 0; fclose(f); if (!strncmp(m, "disabled", 8)) continue; }
+            snprintf(zones[nz++], sizeof zones[0], "/sys/class/thermal/thermal_zone%d/temp", i); }
+        LOG("[warm-up] %d CPU temperature zones", nz); }
+    long hi = -1000000; for (int i = 0; i < nz; i++) { FILE *f = fopen(zones[i], "r"); long v; if (f) { if (fscanf(f, "%ld", &v) == 1) { if (v > 1000) v /= 1000; if (v > hi && v < 200) hi = v; } fclose(f); } }
+    return hi > -1000000 ? (int)hi : -1000;
+}
+static void warm_screen(void) {
+    if (!vk_warm_prelaunch || !vk_warm_status || !vk_warm_background || !vk_warm_present || !vk_warm_prelaunch()) return;
+    int64_t t0 = mono_ns(), last_present = 0, next_temp = t0; int last[10]; memset(last, -1, sizeof last);
+    // The temperature, closed loop, every second: at DM_VK_WARM_TEMP (default 85 C) or over, every worker pauses (it finishes the part it is on) and one thread
+    // fewer works after, until the chip is 5 degrees under it; a thread more after each 5 s spent 5 degrees under it (from the cores below the fastest, then the
+    // fastest). Before 2026-11-20 evening the screen only took threads off, one every 2 s, and the chip stayed at 98-105 C
+    const char *te = getenv("DM_VK_WARM_TEMP"); int lim = te ? atoi(te) : 85, maxc = 1, cap = vk_warm_cap ? vk_warm_cap(0, &maxc) : 0, paused = 0, pauses = 0, peak = -1000, temp = -1000;
+    int64_t calm_since = t0, paused_at = 0, paused_ns = 0;
+    { int v[8]; vk_warm_status(v); pthread_mutex_lock(&g_warm_mu); memcpy(g_warm_v, v, sizeof v); pthread_mutex_unlock(&g_warm_mu);
+      LOG("[warm-up] the loading screen: %d of %d made, %d left in all; %d of %d threads at work, the chip's limit %d C", v[0], v[1], v[2], cap, maxc, lim); }
+    { ANativeWindow *w = phone_window(); float W = w ? (float)ANativeWindow_getWidth(w) : 0, H = w ? (float)ANativeWindow_getHeight(w) : 0, p[4], b[4];
+      if (W > 0) { ov_menu_rect(W, H, p); ov_warm_button(p, b); LOG("[warm-up] window %.0fx%.0f, the button at %.0f,%.0f %.0fx%.0f", W, H, b[0], b[1], b[2], b[3]); } }
+    atomic_store(&g_warm_ui, 1); atomic_fetch_add(&g_warm_ver, 1);
+    const char *rw = getenv("DM_VK_WARM_READY_WAIT"); int ready_wait = rw ? atoi(rw) : 10; int64_t ready_at = 0;   // (Ready: the game starts by itself after this many seconds; 0 waits for the button)
+    int v[10] = {0}, why = 0;
+    for (;;) {
+        int64_t now = mono_ns();
+        if (now >= next_temp && vk_warm_cap && vk_warm_pause) {   // the chip's temperature, every second
+            next_temp = now + 1000000000ll; temp = warm_cpu_temp();
+            if (temp > -1000) {
+                if (temp > peak) peak = temp;
+                if (!paused && temp >= lim) { paused = 1; pauses++; paused_at = now; vk_warm_pause(1); if (cap > 1) cap = vk_warm_cap(cap - 1, NULL); }
+                else if (paused && temp < lim - 5) { paused = 0; paused_ns += now - paused_at; calm_since = now; vk_warm_pause(0); }
+                else if (!paused && temp >= lim - 5) calm_since = now;
+                else if (!paused && now - calm_since >= 5000000000ll && cap < maxc) { cap = vk_warm_cap(cap + 1, NULL); calm_since = now; }
+            }
+            static int64_t logged; if (now - logged > 15000000000ll) { logged = now; LOG("[warm-up] %d of %d made, %d left in all, %d threads at work (%d allowed)%s, chip %d C (peak %d), %d s left (estimate)",
+                v[0], v[1], v[2], v[6], cap, paused ? ", paused" : "", temp, peak, v[3]); }
+        }
+        vk_warm_status(v); v[8] = paused; v[9] = temp;
+        // a new picture when what it shows changed: the bar by 0.2%, the time left by its words' step, the state, cooling and its temperature
+        int step = v[1] > 0 ? (int)((int64_t)v[0] * 500 / v[1]) : 0, eta = v[3] < 0 ? -1 : v[3] < 60 ? 0 : v[3] < 5400 ? (v[3] + 30) / 60 : 1000 + (v[3] + 1800) / 3600;
+        if (v[4] && !ready_at) ready_at = mono_ns();
+        int left = ready_at && ready_wait > 0 ? ready_wait - (int)((mono_ns() - ready_at) / 1000000000ll) : -1; if (left < 0 && ready_at && ready_wait > 0) left = 0;
+        v[3] = v[4] ? left : v[3];   // (Ready: the seconds to the start by itself, -1 none)
+        int key[10] = {step, eta, v[4], v[2] > 0 && v[4] ? v[2] : 0, v[5], left, paused, paused ? temp : 0, 0, 0};
+        if (memcmp(key, last, sizeof key)) { memcpy(last, key, sizeof key); pthread_mutex_lock(&g_warm_mu); memcpy(g_warm_v, v, sizeof v); pthread_mutex_unlock(&g_warm_mu); atomic_fetch_add(&g_warm_ver, 1); }
+        { static int shown = -1; int ver = atomic_load(&g_warm_ver); if (ver != shown || now - last_present > 500000000ll) { shown = ver; last_present = now; vk_warm_present(); } }
+        if (v[5]) { why = 1; break; }   // all made
+        if (atomic_load(&g_warm_go)) { why = v[4] ? 2 : 3; break; }
+        if (ready_at && ready_wait > 0 && left <= 0) { why = 4; break; }   // only the late ones left: the screen does not wait for them
+        usleep(20000);
+    }
+    if (paused) { paused_ns += mono_ns() - paused_at; if (vk_warm_pause) vk_warm_pause(0); }
+    if (why != 1) vk_warm_background();
+    LOG("[warm-up] the loading screen ends after %.0f s: %s (%d of %d made, %d left in all); chip peak %d C, paused %d times for %.0f s in all, %d threads at the end",
+        (mono_ns() - t0) / 1e9, why == 1 ? "everything made" : why == 2 ? "Play (only the late ones left)" : why == 4 ? "started by itself (only the late ones left)" : "skipped",
+        v[0], v[1], v[2], peak, pauses, paused_ns / 1e9, cap);
+    atomic_store(&g_warm_ui, 0); g_warm_ptr = -1; vk_warm_present();   // black until the game's first frame
+}
+
 int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int max_chars, char *out, int out_cap) {
     if (pthread_mutex_trylock(&g_keyboard_mu)) { LOG("[text] request cancelled: another keyboard request is active"); return 0; }
     int result = android_text_input(title, sub, guide, initial, max_chars, out, out_cap);
@@ -1089,6 +1348,7 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
 __attribute__((weak)) void dm_picture_rect(float r[4]);   // gfx_vk_present.c
 static void touch_event(AInputEvent *e) {
     ANativeWindow *w = phone_window(); float W = w ? (float)ANativeWindow_getWidth(w) : 1, H = w ? (float)ANativeWindow_getHeight(w) : 1;
+    if (atomic_load(&g_warm_ui)) { warm_touch(e, W, H); return; }   // the loading screen's button
     if (atomic_load(&g_tx_on)) { tx_touch(e, W, H); return; }   // the text entry's keys
     if (atomic_load(&g_menu)) { if (atomic_load(&g_edit)) ed_touch(e, W, H); else if (atomic_load(&g_sp_on)) sp_touch(e, W, H); else menu_touch(e, W, H); return; }
     int act = AMotionEvent_getAction(e) & AMOTION_EVENT_ACTION_MASK, ai = AMotionEvent_getAction(e) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
@@ -1197,6 +1457,10 @@ static void nav_axes(AInputEvent *e) {   // a motion event's hat and left stick
 }
 static int handle_event(AInputEvent *e) {
     int32_t src = AInputEvent_getSource(e), type = AInputEvent_getType(e);
+    if (type == AINPUT_EVENT_TYPE_KEY && atomic_load(&g_warm_ui)) {   // the loading screen: A or + presses its button, every other key is taken (Back too: it would end the app)
+        if (AKeyEvent_getAction(e) == AKEY_EVENT_ACTION_DOWN && AKeyEvent_getRepeatCount(e) == 0 && (key_bit(AKeyEvent_getKeyCode(e)) & (DM_BTN_A | DM_BTN_PLUS))) warm_press();
+        return 1;
+    }
     if (type == AINPUT_EVENT_TYPE_KEY) {
         { uint64_t d = key_bit(AKeyEvent_getKeyCode(e)) & NAV_DIRS; int32_t a = AKeyEvent_getAction(e);   // a direction in the menu or the text entry: the repeater's
           if (d && (atomic_load(&g_tx_on) || atomic_load(&g_menu)) && !atomic_load(&g_edit)) {
@@ -1222,6 +1486,7 @@ static int handle_event(AInputEvent *e) {
         if (down) g_btn |= bit; else if (AKeyEvent_getAction(e) == AKEY_EVENT_ACTION_UP) g_btn &= ~bit;
         dm_pad_players(1); pad_publish(); return 1;
     }
+    if (atomic_load(&g_warm_ui) && ((src & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK || (src & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD)) return 1;   // (the loading screen)
     if (atomic_load(&g_tx_on) && ((src & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK || (src & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD)) {
         // the d-pad (reported as a hat on Retroid and many Android handhelds) or the left stick moves the text-entry highlight, held ones repeating (nav_*); touch taps the keys (tx_touch)
         nav_axes(e); return 1;
@@ -1377,6 +1642,8 @@ static void *input_thread(void *a) {
         nav_tick(); ext_touch_drain();
         if (!dm_external_active()) { prev = latched = 0; atomic_store(&g_ext_presses, 0); atomic_store(&g_ext_touch_enabled, 0); continue; }
         if (atomic_load(&g_ext_touch_enabled)) continue;
+        if (atomic_load(&g_warm_ui)) { uint64_t b = atomic_load(&g_ext_buttons), p = atomic_exchange(&g_ext_presses, 0); atomic_store(&g_ext_menu, 0);   // the loading screen
+            if (((b & ~prev) | p) & (DM_BTN_A | DM_BTN_PLUS)) warm_press(); prev = b; continue; }
         int toggle = atomic_exchange(&g_ext_menu, 0);
         if (toggle & 1) { if (atomic_load(&g_menu)) menu_close(); else menu_open(0); }
         uint64_t b = atomic_load(&g_ext_buttons), presses = atomic_exchange(&g_ext_presses, 0);
@@ -1404,7 +1671,7 @@ static void *host_thread(void *a) {
     int rc = main(2, argv);
     LOG("host returned %d", rc);
     dm_perf_gpu_release();   // the game ended itself: the device-wide KGSL property outlives the process (perf_android.c)
-    _exit(rc);
+    { void dm_log_flush(void); dm_log_flush(); } _exit(rc);
 }
 // GPU clock floor (every game by default, floor_level; the pause menu's GPU clock floor row chooses another level or none; env.txt DM_GPU_MIN_FREQ=<Hz>, a profile env row, sets another, 0 none): Adreno's governor parks at 660 MHz under a steady 30 fps load on the AYN Odin 3 (available
 // frequencies up to 1.1 GHz), and the game's frame-rate controller then steps its present interval down; the same floor (967 MHz) in the emulator took its cave from 21 to 29 fps,
@@ -1417,7 +1684,8 @@ static void *host_thread(void *a) {
 // destroys nothing, so the first PServer write also leaves a root shell that waits for this process to end and then writes the previous floor back. All of it runs on its own
 // thread: the first build that called the service from onCreate sat on the splash screen on the Odin 3 (2026-11-11), and a game must start whatever the service does
 static char g_gpu_floor_prev[32]; static const char *GPU_MIN_FREQ = "/sys/class/kgsl/kgsl-3d0/devfreq/min_freq";
-static long g_gpu_floor_hz; static int g_gpu_floor_via, g_gpu_floor_on;   // the floor asked for (0 = none); 1 PServer, 2 su (0 = neither worked); whether it is in force now
+static char g_gpu_ceil_prev[32];  static const char *GPU_MAX_FREQ = "/sys/class/kgsl/kgsl-3d0/devfreq/max_freq";
+static long g_gpu_floor_hz, g_gpu_ceil_hz; static int g_gpu_floor_via, g_gpu_floor_on, g_gpu_ceil_via, g_gpu_ceil_on;   // 1 PServer, 2 su
 static int su_run(const char *cmd, char *out, size_t n) {   // su -c <cmd>; out: its first line (optional); 0 on success
     char full[1024]; snprintf(full, sizeof full, "su -c '%s' 2>/dev/null", cmd);
     FILE *f = popen(full, "r"); if (!f) return -1;
@@ -1426,6 +1694,7 @@ static int su_run(const char *cmd, char *out, size_t n) {   // su -c <cmd>; out:
 }
 // The command through PServerBinder, on a thread attached to the VM (the floor thread, never the main thread); out: its output's first line (optional).
 // 0 on success, -1 when the service is not there, -2 when the call failed
+static int g_ps_oneway;   // the next call does not wait for the command (FLAG_ONEWAY): the watcher's, whose transact otherwise never came back and held the floor thread for the whole game (Odin 3, 2026-11-16: no restore in the background, the menu's floor choices not applied)
 static int pserver_run(JNIEnv *E, const char *cmd, char *out, size_t n) {
     if (out && n) out[0] = 0;
     if (!E || strlen(cmd) > 255) return -2;
@@ -1447,7 +1716,7 @@ static int pserver_run(JNIEnv *E, const char *cmd, char *out, size_t n) {
                 (*E)->CallVoidMethod(E, data, wi, (jint)2);
                 (*E)->CallVoidMethod(E, data, ws, (*E)->NewStringUTF(E, cmd));
                 (*E)->CallVoidMethod(E, data, ws, (*E)->NewStringUTF(E, "1"));
-                jboolean ok = !(*E)->ExceptionCheck(E) && (*E)->CallBooleanMethod(E, binder, tr, (jint)0, data, reply, (jint)0);
+                jboolean ok = !(*E)->ExceptionCheck(E) && (*E)->CallBooleanMethod(E, binder, tr, (jint)0, data, reply, (jint)(g_ps_oneway ? 1 : 0));
                 if (ok && !(*E)->ExceptionCheck(E)) {
                     rc = 0;
                     jbyteArray b = (jbyteArray)(*E)->CallObjectMethod(E, reply, cb);
@@ -1504,10 +1773,66 @@ static long floor_wanted(int *by_default) {
     if (s >= 0) return OVM_FLOORS[s] ? floor_level(OVM_FLOORS[s]) : 0;
     return e ? (atol(e) > 0 ? atol(e) : 0) : floor_level(OVM_FLOORS[OVM_FLOOR_DEFAULT]);
 }
+static long ceil_level(int pct) {   // highest available clock at or below pct % of top clock (fallback: lowest clock)
+    if (pct <= 0) return 0;
+    long top = 0, pick = 0, low = 0; int n = atomic_load(&g_fl_nclock);
+    for (int i = 0; i < n; i++) { if (g_fl_clock[i] > top) top = g_fl_clock[i]; if (!low || g_fl_clock[i] < low) low = g_fl_clock[i]; }
+    long lim = top / 100 * pct;
+    for (int i = 0; i < n; i++) if (g_fl_clock[i] <= lim && g_fl_clock[i] > pick) pick = g_fl_clock[i];
+    return pick ? pick : low;
+}
 static int gpu_floor_choice(void) {   // the menu's row: the level chosen; before a choice the default level, or Custom for a profile's own clock
     if (!atomic_load(&g_fl_nclock)) return OVM_NA;
     int s = atomic_load(&g_set_floor); const char *e = getenv("DM_GPU_MIN_FREQ");
     return s >= 0 ? s : !e ? OVM_FLOOR_DEFAULT : atol(e) > 0 ? OVM_NFLOORS : 0;
+}
+static int gpu_ceil_choice(void) {
+    if (!atomic_load(&g_fl_nclock)) return OVM_NA;
+    int s = atomic_load(&g_set_ceil);
+    return s >= 0 && s < OVM_NCEILS ? s : 0;
+}
+static long ceil_read(void) { FILE *f = fopen(GPU_MAX_FREQ, "r"); long v = -1; if (f) { if (fscanf(f, "%ld", &v) != 1) v = -1; fclose(f); } return v; }
+static int ceil_set(int via) {
+    char cmd[256], prev[32] = "";
+    if (g_gpu_floor_on && g_gpu_floor_hz > g_gpu_ceil_hz) {
+        snprintf(cmd, sizeof cmd, "echo %ld > %s", g_gpu_ceil_hz, GPU_MIN_FREQ);
+        floor_run(via, cmd, NULL, 0);
+        g_gpu_floor_hz = g_gpu_ceil_hz;
+    }
+    snprintf(cmd, sizeof cmd, "cat %s && echo %ld > %s", GPU_MAX_FREQ, g_gpu_ceil_hz, GPU_MAX_FREQ);
+    if (floor_run(via, cmd, prev, sizeof prev) || !atol(prev)) return -1;
+    long now = ceil_read(); if (now >= 0 && now != g_gpu_ceil_hz) return -1;
+    if (!g_gpu_ceil_prev[0]) snprintf(g_gpu_ceil_prev, sizeof g_gpu_ceil_prev, "%ld", atol(prev));
+    return 0;
+}
+static void ceil_back(void) {
+    if (!g_gpu_ceil_on || !g_gpu_ceil_prev[0]) return;
+    char cmd[128]; snprintf(cmd, sizeof cmd, "echo %s > %s", g_gpu_ceil_prev, GPU_MAX_FREQ);
+    if (floor_run(g_gpu_ceil_via, cmd, NULL, 0)) LOG("[RED] GPU max clock: restoring %s Hz failed", g_gpu_ceil_prev);
+    g_gpu_ceil_on = 0;
+}
+static void ceil_change(int first) {
+    (void)first;
+    int s = atomic_load(&g_set_ceil);
+    long hz = (s > 0 && s < OVM_NCEILS) ? ceil_level(OVM_CEILS[s]) : 0;
+    if (!hz) {
+        if (g_gpu_ceil_on) LOG("GPU max clock off: %s Hz again", g_gpu_ceil_prev);
+        ceil_back(); g_gpu_ceil_hz = 0; return;
+    }
+    if (hz == g_gpu_ceil_hz && g_gpu_ceil_on) return;
+    g_gpu_ceil_hz = hz; int had = g_gpu_ceil_via;
+    if (had) { if (ceil_set(had)) { LOG("[RED] GPU max clock %ld Hz: setting it failed", hz); return; } }
+    else for (int via = 1; via <= 2 && !g_gpu_ceil_via; via++) {
+        LOG("GPU max clock %ld MHz: trying %s", hz / 1000000, via == 1 ? "PServerBinder" : "su");
+        if (!ceil_set(via)) g_gpu_ceil_via = via;
+    }
+    if (!g_gpu_ceil_via) { LOG("[RED] GPU max clock %ld MHz: PServerBinder and su both refused", hz / 1000000); g_gpu_ceil_hz = 0; return; }
+    g_gpu_ceil_on = 1;
+    LOG("GPU max clock %ld MHz through %s (was %s Hz; restored on background and exit)", hz / 1000000, g_gpu_ceil_via == 1 ? "PServerBinder" : "su", g_gpu_ceil_prev);
+    if (g_gpu_ceil_via == 1 && !had) {
+        char cmd[256]; snprintf(cmd, sizeof cmd, "(while [ -d /proc/%d ]; do sleep 2; done; echo %s > %s) </dev/null >/dev/null 2>&1 &", (int)getpid(), g_gpu_ceil_prev, GPU_MAX_FREQ);
+        g_ps_oneway = 1; pserver_run(g_fl_env, cmd, NULL, 0); g_ps_oneway = 0;
+    }
 }
 static void floor_back(void) {   // the previous floor again
     if (!g_gpu_floor_on || !g_gpu_floor_prev[0]) return;
@@ -1517,6 +1842,7 @@ static void floor_back(void) {   // the previous floor again
 }
 static void floor_change(int first) {   // the floor thread, at its start and after a choice in the menu: the floor wanted, set or taken away
     int by_default; long hz = floor_wanted(&by_default);
+    if (g_gpu_ceil_on && g_gpu_ceil_hz > 0 && hz > g_gpu_ceil_hz) hz = g_gpu_ceil_hz;
     if (!hz) {
         if (first && by_default && atomic_load(&g_set_floor) < 0) LOG("GPU clock floor: none by default on this device (no PServerBinder service or no clock list); DM_GPU_MIN_FREQ=<Hz> in a profile asks for one through su");
         else if (g_gpu_floor_on) LOG("GPU clock floor off: %s Hz again", g_gpu_floor_prev);
@@ -1535,23 +1861,95 @@ static void floor_change(int first) {   // the floor thread, at its start and af
     LOG("GPU clock floor %ld Hz through %s (was %s; restored in the background and when the game ends)", g_gpu_floor_hz, g_gpu_floor_via == 1 ? "PServerBinder (no root)" : "su", g_gpu_floor_prev);
     if (g_gpu_floor_via == 1 && !had) {   // the watcher for a force-stop (no onDestroy): a root shell, detached from the service's output, that writes the previous floor back once this process is gone
         char cmd[256]; snprintf(cmd, sizeof cmd, "(while [ -d /proc/%d ]; do sleep 2; done; echo %s > %s) </dev/null >/dev/null 2>&1 &", (int)getpid(), g_gpu_floor_prev, GPU_MIN_FREQ);
-        if (pserver_run(g_fl_env, cmd, NULL, 0)) LOG("[RED] GPU clock floor: the watcher that restores %s Hz after a force-stop did not start", g_gpu_floor_prev);
+        g_ps_oneway = 1; int wrc = pserver_run(g_fl_env, cmd, NULL, 0); g_ps_oneway = 0;
+        if (wrc) LOG("[RED] GPU clock floor: the watcher that restores %s Hz after a force-stop did not start", g_gpu_floor_prev);
         else LOG("GPU clock floor: a root watcher restores %s Hz if the app is killed", g_gpu_floor_prev);
     }
+}
+// The floor that follows the load (DM_GPU_FLOOR_AUTO=1; Pokémon Legends: Arceus on the Odin 3, 2026-11-16: a fixed floor high enough for the heaviest scene keeps the clock
+// there in every scene, 11-12 W at 1100 MHz where 832 MHz held the same 60 fps for 9.3 W, and with no floor the governor parks low and the frame step settles at 30).
+// Twice a second the floor thread takes the latest frame's GPU time; from the worst of two (one second) and the clock the floor asks for it steps the floor: up at once
+// (two clocks when a frame took the whole period) when the GPU time is over 82 % of the frame period, down one clock after three calm seconds in which the time scaled to
+// the lower clock would still be under 72 % of the period. The period is the frame cap's (60 fps with no cap). Never under AUTO_LOW of the top clock. The floor chosen in
+// the menu (or the profile's, or the default) is where it starts; "none" there turns it off.
+double vk_gpu_ms_recent(void);
+static int g_fl_auto = -1; enum { AUTO_LOW_PCT = 30 };
+static long g_fl_top_hz;   // the top clock (floor_auto), for dm_gpu_floor_share
+double dm_gpu_floor_share(void) { static int ph = -1; if (ph < 0) { const char *e = getenv("DM_GPU_FLOOR_HOLD"); ph = e && atoi(e) > 0; }
+    return ph && g_fl_auto > 0 && g_gpu_floor_on && g_fl_top_hz > 0 && g_gpu_floor_hz > 0 && g_gpu_floor_hz < g_fl_top_hz ? (double)g_gpu_floor_hz / (double)g_fl_top_hz : 1.0; }
+static void floor_auto(void) {
+    static double worst; static int n, calm; static uint64_t ups, downs;
+    if (!g_gpu_floor_on || !g_gpu_floor_via || !g_gpu_floor_hz) return;
+    double g = vk_gpu_ms_recent(); if (g <= 0) return;
+    if (g > worst) worst = g;
+    if (++n < 2) return;
+    double w = worst; worst = 0; n = 0;
+    int cap = OVM_CAPS[atomic_load(&g_set_cap)]; double period = 1000.0 / (cap > 0 ? cap : 60);
+    // DM_GPU_FLOOR_HOLD=1 (start-up, opt-in; claude-neon-cont 2026-12-03): judged against the frame step's hold (25 ms at 40 fps), not the cap's period. At hold 3 the
+    // GPU's 17-21 ms in OoT's village are over 82 % of 16.7 ms, so the floor sat at the top clock for frames that are held 25 ms anyway (Odin 3, ~12 W, 64-71 C)
+    { static int ph = -1; if (ph < 0) { const char *e = getenv("DM_GPU_FLOOR_HOLD"); ph = e && atoi(e) > 0; if (ph) LOG("GPU clock floor (auto): judged against the frame step's hold (DM_GPU_FLOOR_HOLD)"); }
+      double dm_nvn_present_hold_ms(void); double h = ph ? dm_nvn_present_hold_ms() : 0; if (h > period && h < 100) period = h; }
+    int nc = atomic_load(&g_fl_nclock); long cur = g_gpu_floor_hz, top = 0, up = 0, up2 = 0, down = 0;
+    for (int i = 0; i < nc; i++) if (g_fl_clock[i] > top) top = g_fl_clock[i];
+    g_fl_top_hz = top;
+    for (int i = 0; i < nc; i++) { long c = g_fl_clock[i];
+        if (c > cur && (!up || c < up)) up = c;
+        if (c < cur && c >= top / 100 * AUTO_LOW_PCT && c > down) down = c; }
+    for (int i = 0; i < nc; i++) if (up && g_fl_clock[i] > up && (!up2 || g_fl_clock[i] < up2)) up2 = g_fl_clock[i];
+    long want = cur;
+    if (w > 0.82 * period) { want = w >= period && up2 ? up2 : up ? up : cur; calm = 0; }
+    else if (down && w * (double)cur / (double)down < 0.72 * period) { if (++calm >= 3) { want = down; calm = 0; } }
+    else calm = 0;
+    if (g_gpu_ceil_on && g_gpu_ceil_hz > 0 && want > g_gpu_ceil_hz) want = g_gpu_ceil_hz;
+    if (want == cur) return;
+    g_gpu_floor_hz = want;
+    if (floor_set(g_gpu_floor_via)) { g_gpu_floor_hz = cur; return; }
+    if (want > cur) ups++; else downs++;
+    if ((ups + downs) % 20 == 1) LOG("GPU clock floor (auto): %ld MHz now (GPU %.1f ms of a %.1f ms period at %ld MHz); %llu steps up, %llu down so far", want / 1000000, w, period, cur / 1000000,
+                                     (unsigned long long)ups, (unsigned long long)downs);
+}
+// The display's rate setting while the game is in front (on the floor thread, with the floor): a game whose frame step counts ticks of 1/120 s (dm_nvn_wants_120) needs the
+// screen at 120 Hz for its holds of 3 ticks (40 fps), and on the Odin 3 the user's setting decides that alone (Settings > Display at 60 Hz: system peak_refresh_rate 60;
+// the window's frame rate vote and a preferred display mode, display_mode_fast, both left the screen at 60). With root the setting is raised to 120 while the game is in
+// front and put back in the background and at the end; a watcher shell puts it back when the process is killed. Without root nothing changes and the holds stay whole
+// vsyncs. DM_DISPLAY_RATE_SET=0 (env.txt): the setting is left alone
+static int rr_run(const char *cmd, char *out, size_t n) { int r = pserver_run(g_fl_env, cmd, out, n); return r ? su_run(cmd, out, n) : 0; }   // AYN's service (no root needed), else su
+static void refresh_set(int on) {
+    static int en = -1, raised, watched; static char prev[24];
+    if (en < 0) { const char *e = getenv("DM_DISPLAY_RATE_SET"); en = !(e && *e == '0') && dm_nvn_wants_120(); }
+    if (!en) return;
+    if (on && !raised) { char cur[32] = "";
+        if (rr_run("settings get system peak_refresh_rate", cur, sizeof cur) || !*cur || atof(cur) < 1) { static int said; if (!said++) LOG("[front] the display rate setting could not be read (no root?): the frame step stays in whole vsyncs on a 60 Hz setting"); return; }
+        if (atof(cur) >= 119) return;
+        snprintf(prev, sizeof prev, "%.0f", atof(cur));
+        if (!watched) { char w[256]; snprintf(w, sizeof w, "(while [ -d /proc/%d ]; do sleep 2; done; settings put system peak_refresh_rate %s) </dev/null >/dev/null 2>&1 &", (int)getpid(), prev); g_ps_oneway = 1; watched = !rr_run(w, NULL, 0); g_ps_oneway = 0; }
+        if (!rr_run("settings put system peak_refresh_rate 120", NULL, 0)) { raised = 1; LOG("[front] display rate setting %s -> 120 Hz while the game is in front (put back in the background and when it ends; DM_DISPLAY_RATE_SET=0: left alone)", prev); }
+    } else if (!on && raised) { char c[96]; snprintf(c, sizeof c, "settings put system peak_refresh_rate %s", prev); if (!rr_run(c, NULL, 0)) raised = 0; }
 }
 // The main thread only posts what it wants (1 the floor, 0 the previous one; a choice in the menu: g_fl_pick counts them); the floor thread does it
 static pthread_mutex_t g_fl_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_fl_cv = PTHREAD_COND_INITIALIZER;
 static int g_fl_want = 1, g_fl_have = -1, g_fl_started, g_fl_pick, g_fl_picked;   // asked for; done (-1 = not yet); the menu's choices, and those taken
 static void *gpu_floor_thread(void *vm) {
     JavaVM *V = vm; if ((*V)->AttachCurrentThread(V, &g_fl_env, NULL) != JNI_OK) g_fl_env = NULL;
-    floor_clocks(); floor_change(1);
+    // A game started again right after it was killed: the killed one's watcher (below, floor_change) writes the previous floor back within 2 s of the kill. Setting ours
+    // before that took the killed game's floor for the device's own and left the device there for good (Odin 3, 2026-11-16: 1100 MHz at the launcher after test runs)
+    sleep(4);
+    floor_clocks(); ceil_change(1); floor_change(1); refresh_set(1);
+    if (g_fl_auto < 0) { const char *e = getenv("DM_GPU_FLOOR_AUTO"); g_fl_auto = e && atoi(e) > 0;
+        if (g_fl_auto) LOG("GPU clock floor: follows the load (DM_GPU_FLOOR_AUTO), from the floor above down to %d %% of the top clock", AUTO_LOW_PCT); }
     pthread_mutex_lock(&g_fl_mu); g_fl_have = 1; pthread_cond_broadcast(&g_fl_cv);
     for (;;) {
-        while (g_fl_want == g_fl_have && g_fl_pick == g_fl_picked) pthread_cond_wait(&g_fl_cv, &g_fl_mu);
+        while (g_fl_want == g_fl_have && g_fl_pick == g_fl_picked) {
+            if (g_fl_auto <= 0 || !g_fl_want) { pthread_cond_wait(&g_fl_cv, &g_fl_mu); continue; }
+            struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 500000000; ts.tv_sec += ts.tv_nsec / 1000000000; ts.tv_nsec %= 1000000000;
+            if (pthread_cond_timedwait(&g_fl_cv, &g_fl_mu, &ts)) { pthread_mutex_unlock(&g_fl_mu); floor_auto(); pthread_mutex_lock(&g_fl_mu); }
+        }
         int want = g_fl_want, pick = g_fl_pick, chose = pick != g_fl_picked; pthread_mutex_unlock(&g_fl_mu);
-        if (chose && want) floor_change(0);
+        if (chose && want) { ceil_change(0); floor_change(0); }
+        if (g_gpu_ceil_via && g_gpu_ceil_hz && want && !g_gpu_ceil_on) { if (ceil_set(g_gpu_ceil_via)) LOG("[RED] GPU max clock %ld Hz: setting it again after the background failed", g_gpu_ceil_hz); else g_gpu_ceil_on = 1; }
         if (g_gpu_floor_via && g_gpu_floor_hz && want && !g_gpu_floor_on) { if (floor_set(g_gpu_floor_via)) LOG("[RED] GPU clock floor %ld Hz: setting it again after the background failed", g_gpu_floor_hz); else g_gpu_floor_on = 1; }
-        else if (!want) floor_back();
+        else if (!want) { ceil_back(); floor_back(); }
+        refresh_set(want);
         pthread_mutex_lock(&g_fl_mu); g_fl_have = want; g_fl_picked = pick; pthread_cond_broadcast(&g_fl_cv);
     }
     return NULL;

@@ -47,6 +47,8 @@ static void fake_clear(VkCommandBuffer cb,uint32_t na,const VkClearAttachment *a
 // DM_VK_PASS_DUMP's journal line (gfx_vk_exec.c pass_journal_clear): off here; it only logs, it records no command
 static void pass_journal_clear(const char *kind,const VkClearAttachment *a,const VkClearRect *r,uint32_t mask){(void)kind;(void)a;(void)r;(void)mask;}
 #define VKRED_ONCE(...) ((void)0)
+static int g_x_tracepass, g_sub_pass;
+#define VKLOG(fmt, ...) do { (void)(fmt); (void)g_sub_pass; } while (0)
 ''' + helpers + clear + r'''
 int main(void) {
  VkImageView views[8]={0};uint8_t map[8];views[0]=(VkImageView)(uintptr_t)1;

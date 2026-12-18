@@ -53,7 +53,7 @@ def frame_step(ctx):
 # The function is a leaf: x2..x11, x16, x17 and s0..s2 are free, w0 its only result (the original also stores its predicted cost at +0x18, which only it and the update's own
 # decision read). The update's fingerprint is required too: +0x8 and +0x174 are its fields
 drs_controller = (   # drs_stub.s, assembled with clang; x0 the controller, x16 the state page (the ADRP before it)
-    0xb9404211, 0x35000071, 0x2a1f03e0, 0xd65f03c0,                                                   # off (state +0x40 0): level 0
+    0xb9404211, 0x37f80071, 0x2a1103e0, 0xd65f03c0,                                                   # bit 31 set: Auto DRS; else fixed level w17 (0..9)
     0xbd400800, 0xbd401001, 0xb9417402, 0xb941a003, 0x7100005f, 0x1a9fa042, 0x528001e9, 0x6b09005f,   # load, threshold, level (0..15), count
     0x1a89d042, 0xb9420204, 0x11000484, 0xb9020204, 0xb9420605, 0xb9420a06, 0x6b0200bf, 0x1a8617e6,   # calls + 1; calls at this level
     0xb9020602, 0xb9020a06, 0x35000046, 0xb9020e1f, 0x91084207, 0x91094208, 0x710020df, 0x5400040b,   # a new level: none over; under 8 calls: stay
@@ -86,3 +86,27 @@ BINDING = [
      'why': "the game's own dynamic-resolution level function and update, found by their functions' fingerprints on any build that keeps both; switchable (DM_DYNAMIC_RESOLUTION)",
      'checked': 'v131072 main: one function with each fingerprint (the level function a leaf, x2..x11 / x16 / x17 / s0..s2 free), its callers, the update and the controller fields read by disassembly, the fields read in play (2026-11-08); the climb run natively against a model of the update and in play to full size (2026-11-09)'},
 ]
+
+# v131072 main: optional content levers (host/hle_oot_content.c; the pause menu's Visuals tab, off by default). Ported from Banana Native (dm/games/0400486024DEC000/patches.py,
+# dm/host/android/oot_wide.c far_fix, oot_shadow.c, oot_foliage.c), whose camera sites come from Hookshot nx2/oot_wide.py (NotRexed, GPL-3.0), NX2navi patches-v111.txt (Ivan0xFF,
+# MIT) and Jbuck7's GameBanana mod 737495; same game build. Each gate replaces one position-independent instruction the rewriter checks; with the levers off the callbacks do nothing.
+_OOT_FAR, _OOT_SHADOW, _OOT_FOLIAGE = 31, 32, 33   # OBS_OOT_FAR, OBS_OOT_SHADOW, OBS_OOT_FOLIAGE in dm/host/dm.h
+OBS = {
+  'e0f3ccfaf50065ae4ea01eb5aeb13b1a': [
+    # draw distance: the five sites that read (or have just written) a sead::PerspectiveProjection's tangent and aspect; the register that holds the projection in bits 8..12
+    (0x4c5340, _OOT_FAR | 20 << 8, 'f9400108', 'camera update, after it stored the camera aspect at +0xb0 (ldr x8,[x8]); x20 the projection'),
+    (0x3485cc0, _OOT_FAR | 0 << 8, '2d558400', 'sead PerspectiveProjection matrix update (ldp s0,s1,[x0,#0xac]); x0 the projection'),
+    (0x4f1e8, _OOT_FAR | 21 << 8, '2d558ea0', 'inlined projection update (ldp s0,s3,[x21,#0xac]); x21 the projection'),
+    (0x23b9a8, _OOT_FAR | 0 << 8, '2d558c00', 'inlined projection update (ldp s0,s3,[x0,#0xac]); x0 the projection'),
+    (0x33b82c, _OOT_FAR | 2 << 8, '2d558440', 'inlined projection update (ldp s0,s1,[x2,#0xac]); x2 the projection'),
+    # shadow range: the depth shadow's cascade fit, first load (its split distances at [x0+0x330] are this frame's)
+    (0x712f60, _OOT_SHADOW | 0 << 8, 'b9425008', 'depth shadow cascade fit (ldr w8,[x0,#0x250], the cascade count); x0 the depth shadow'),
+    # foliage distance: the foliage update's LodSetting loads from x19, the field offset in the parameter
+    (0x568be8, _OOT_FOLIAGE | 0x48 << 8, 'bd404a68', 'foliage update: ldr s8,[x19,#0x48] Dist_Undergrowth0'),
+    (0x568c04, _OOT_FOLIAGE | 0x4c << 8, 'bd404e60', 'foliage update: ldr s0,[x19,#0x4c] Dist_Undergrowth1'),
+    (0x569228, _OOT_FOLIAGE | 0x44 << 8, 'bd404668', 'foliage update: ldr s8,[x19,#0x44] Dist_Ornament'),
+    (0x569244, _OOT_FOLIAGE | 0x40 << 8, 'bd404269', 'foliage update: ldr s9,[x19,#0x40] Dist_LowTreeShootLeaf'),
+    (0x569260, _OOT_FOLIAGE | 0x38 << 8, 'bd403a6b', 'foliage update: ldr s11,[x19,#0x38] Dist_LowTree'),
+    (0x56927c, _OOT_FOLIAGE | 0x3c << 8, 'bd403e6c', 'foliage update: ldr s12,[x19,#0x3c] Dist_LowTreeShadow'),
+  ],
+}

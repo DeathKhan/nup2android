@@ -75,7 +75,14 @@ static VkResult vkQueueSubmit(VkQueue q,uint32_t n,const VkSubmitInfo *s,VkFence
 static VkResult vkAllocateCommandBuffers(VkDevice d,const VkCommandBufferAllocateInfo *a,VkCommandBuffer *p){(void)d;assert(a->commandBufferCount==1);static uintptr_t next=100;*p=(VkCommandBuffer)next++;return VK_SUCCESS;}
 static int mock_clock(clockid_t c,struct timespec *t){assert(c==CLOCK_MONOTONIC);clock_calls++;*t=(struct timespec){0,clock_calls*100};return 0;}
 #define clock_gettime mock_clock
-static uint64_t g_pipe_kgsl;static uint64_t kgsl_mapped(void){return 0;}static void vk_stage_flush(void){}
+static uint64_t g_pipe_kgsl, g_fence; extern int vk_feed_fence_want;
+static uint64_t kgsl_mapped(void){return 0;} static void vk_stage_flush(void){}
+static uint64_t vk_fence_done(void){return g_fence;}
+static void first_prefix_sent(const vksub_t *s){(void)s;}
+static void vkCmdPipelineBarrier(VkCommandBuffer cb,VkPipelineStageFlags s,VkPipelineStageFlags d,VkDependencyFlags f,uint32_t nm,const VkMemoryBarrier *m,uint32_t nb,const VkBufferMemoryBarrier *b,uint32_t ni,const VkImageMemoryBarrier *i){(void)cb;(void)s;(void)d;(void)f;(void)nm;(void)m;(void)nb;(void)b;(void)ni;(void)i;}
+static VkResult vkCreateFence(VkDevice d,const VkFenceCreateInfo *ci,const VkAllocationCallbacks *a,VkFence *f){(void)d;(void)ci;(void)a;static uintptr_t nf=1;*f=(VkFence)nf++;return VK_SUCCESS;}
+static VkResult vkGetFenceStatus(VkDevice d,VkFence f){(void)d;(void)f;return VK_SUCCESS;}
+static VkResult vkResetFences(VkDevice d,uint32_t n,const VkFence *f){(void)d;(void)n;(void)f;return VK_SUCCESS;}
 PART_SENT
 HELPERS
 #undef clock_gettime
@@ -172,7 +179,8 @@ int main(void){
         core=(dm/'android/gfx_vk_core.c').read_text(encoding='utf-8')
         exe=(dm/'android/gfx_vk_exec.c').read_text(encoding='utf-8')
         begin=function(exe,'static int begin_pass(void)')
-        self.assertIn('if (pass_cut(psplit, &g_cuts)) cb = vk_cmd();',begin)
+        self.assertIn('int cut_ok = pass_cut(psplit, &g_cuts);',begin)
+        self.assertIn('cb = vk_cmd();',begin)
         self.assertNotIn('g_cuts++',begin)
         self.assertNotIn('g_cb_draws = 0',begin)
         self.assertIn('} else vk_cmd_split_refused(1);',exe) # interior preflight saturations counted

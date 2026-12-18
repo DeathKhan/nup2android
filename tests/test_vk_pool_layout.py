@@ -41,8 +41,8 @@ static void bundle_auto(void){bundle_opens++;g_pool_kinds=desired_mask;g_pool_sa
 static int vk_tbl_n(void){return 2048;}
 static int vk_pool_mark_on(void){return 0;}   // (DM_VK_POOL_MARK off: set 0 has no marks binding)
 #define VKLOG(...) ((void)0)
-static VkDescriptorSetLayout shader_layout(const VkDescriptorSetLayoutBinding *b,uint32_t n){
- assert(n==8);layout_calls++;memcpy(captured,b,sizeof captured);
+static VkDescriptorSetLayout shader_layout(const VkDescriptorSetLayoutBinding *b,uint32_t n,const uint8_t *reg1){
+ (void)reg1;assert(n==8);layout_calls++;memcpy(captured,b,sizeof captured);
  return (VkDescriptorSetLayout)(uintptr_t)123;
 }
 LAYOUT
@@ -145,7 +145,7 @@ class PoolLayout(unittest.TestCase):
             source, exe = folder / "fixture.c", folder / "fixture"
             source.write_text(fixture(), encoding='utf-8')
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
-                            "-Wno-misleading-indentation", "-fsanitize=address,undefined", "-pthread",
+                            "-Wno-misleading-indentation", "-Wno-unused-function", "-fsanitize=address,undefined", "-pthread",
                             "-I" + str(ROOT / "nxnative/dm/third_party/vulkan-headers/include"),
                             str(source), "-o", str(exe)], check=True)
             for mode in range(9):

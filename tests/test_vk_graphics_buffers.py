@@ -20,7 +20,7 @@ class GraphicsBuffers(unittest.TestCase):
     @unittest.skipUnless(host_cc.posix() and host_cc.sanitizers(), 'a POSIX host C compiler with ASan and UBSan is required (MinGW has no setenv, libasan or libubsan)')
     def test_actual_selection_and_windows(self):
         s=SRC.read_text(encoding='utf-8');a=s.index("static uint64_t g_fs_buffer_key")
-        actual=s[a:s.index("\nstatic void x_read(",a)]
+        actual="\n".join(l for l in s[a:s.index("\n// DM_VK_RATE_DUMP",a)].splitlines() if not l.startswith(("static int g_bar_since_pass","static int g_mb_n","static void mesh_","static int mesh_")))
         self.compile_run(r"""
 #define _POSIX_C_SOURCE 200809L
 #include <stdint.h>

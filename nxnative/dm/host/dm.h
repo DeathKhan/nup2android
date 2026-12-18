@@ -161,7 +161,15 @@ enum { OBS_UE_MALLOC = 21,                                       // Unreal's FMa
                                                                        // menu's frame cap lengthens what it reads to the capped period, so the game picks that present interval itself (hle_framecap.c)
        OBS_RES_PARAM = 29,                                             // a game's own dynamic-resolution setting object made (its value a float at +0x64): the gate number's bits 8..11 name
                                                                        // which (DM_RES_P_*), bits 12..16 the register that holds it; the menu's Resolution level sets it (hle_framecap.c)
-       OBS_MAX = 30 };
+       OBS_SEAD_RATE = 30,                                             // sead's frame-rate controller dividing 60 by its present interval: the dividend's register, the interval's and the
+                                                                       // controller's in the gate number's upper bits (5 bits each); the host makes the quotient the rate it paces at (hle_framecap.c)
+       OBS_OOT_FAR = 31, OBS_OOT_SHADOW = 32, OBS_OOT_FOLIAGE = 33,     // Ocarina of Time's content levers (hle_oot_content.c, off by default): the camera projections' far plane (the register in the
+                                                                       // gate number's upper bits), the depth shadow's cascade fit (the same), the foliage LodSetting loads (the field offset)
+       OBS_MAX = 34 };
+void dm_oot_content_set(int far_m, int shadow_m, int foliage_pct);   // hle_oot_content.c: -1 keeps a value; 0 / 100 the game's own
+int dm_oot_content_build(void);                                      // 1 on OoT's main v131072 (the build the gates were written for)
+int dm_oot_drs_levels(void);                                         // loader.c: 1 when OoT live resolution level selector (0..9 + Auto) is active
+void dm_oot_drs_set(int mode);                                       // loader.c: -1 = Auto dynamic resolution, 0..9 = fixed internal level (live)
 // A gate number's bits from 8 up are a parameter for its callback (OBS_REGION_GOT: the register that holds the address). Callbacks read the registers; a write to x0–x29 takes
 // effect when the gate returns (entry.S restores them from the frame), which OBS_STDALLOC_INIT and OBS_UE_REGION do
 void gate_obs_set(int id, void (*fn)(uint64_t *regs, int param));

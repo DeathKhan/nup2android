@@ -47,6 +47,7 @@ static VkImageViewType vtype_of(int d){(void)d;return VK_IMAGE_VIEW_TYPE_2D;}
 static VkImageAspectFlags aspect_of(const vkfmt_t *f){(void)f;return VK_IMAGE_ASPECT_COLOR_BIT;}
 static int zc_tex_wants(void *p,uint64_t n){(void)p;(void)n;return 0;}
 static VkFormat srgb_twin(VkFormat f){(void)f;return VK_FORMAT_UNDEFINED;}
+static void native_image_changed(vkimg_t *im){(void)im;}   // native image generations (gfx_vk_tex.c): not this test's
 static void vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice pd,VkFormat f,VkFormatProperties *p){
  (void)pd;memset(p,0,sizeof *p);p->optimalTilingFeatures=VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
  if(f==VK_FORMAT_R32_UINT||f==VK_FORMAT_R16G16B16A16_SFLOAT)p->optimalTilingFeatures|=VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;

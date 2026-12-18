@@ -217,6 +217,28 @@ class OneLane(unittest.TestCase):
         words, _ = fragment(extra=lambda i: [ins(342, i.uint, i.count, i.c3, 0, i.ballot)])   # OpGroupNonUniformBallotBitCount Reduce
         self.assertEqual(self.run_rewrite(words), ('opcode 342', None))
 
+    def test_reductions(self):
+        def reductions(scan=1):   # UMin ClusteredReduce (cluster size 32) of a constant, IAdd Reduce of that, BitwiseOr InclusiveScan (ExclusiveScan with scan=2) of that
+            i = Ids()
+            decls = [ins(CONST, i.uint, i.c3, 3), ins(CONST, i.uint, i.c32, 32), ins(CONST, i.uint, i.c7, 7)]
+            body = [ins(354, i.uint, i.umin, i.c3, 3, i.c7, i.c32), ins(349, i.uint, i.sum, i.c3, 0, i.umin), ins(360, i.uint, i.scan, i.c3, scan, i.sum),
+                    ins(COMPOSITE_CONSTRUCT, i.v4, i.v, i.scan, i.scan, i.scan, i.scan), ins(STORE, i.out, i.v)]
+            return module(i, decls, body, caps=(1, 61, 63, 67)), i   # Shader, GroupNonUniform, Arithmetic, Clustered
+        words, i = reductions()
+        self.validate(words)
+        self.assertEqual(self.run_rewrite(words, ops=0xff), ('unchanged', None))
+        for ops in (0x2bf, 0xff & ~4, 0):   # Qualcomm's 512.800 driver (no clustered class), a device without arithmetic, a stage without subgroups
+            r, out = self.run_rewrite(words, ops=ops)
+            self.assertEqual(r, 'rewritten', hex(ops))
+            self.validate(out)
+            insts = parse(out)
+            d = dict(results(insts))
+            self.assertEqual([x[1] for x in insts if x[0] & 0xffff == CAP], [1])
+            self.assertFalse([x for x in insts if x[0] & 0xffff in SG_OPS])
+            for r, v in ((i.umin, i.c7), (i.sum, i.umin), (i.scan, i.sum)):   # each is its operand's value
+                self.assertEqual((d[r][0] & 0xffff, d[r][3]), (COPY, v))
+        self.assertEqual(self.run_rewrite(reductions(scan=2)[0]), ('opcode 360', None))   # an exclusive scan is not covered
+
     def test_uncovered_builtin_refused(self):
         words, _ = fragment(builtins=((41, 'lane'), (36, 'size'), (4416, 'eq'), (4420, 'lt'), (40, 'sgid')))   # SubgroupId
         self.assertEqual(self.run_rewrite(words), ('built-in 40', None))

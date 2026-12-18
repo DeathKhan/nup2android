@@ -43,6 +43,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             Add(Instruction.Ballot,                   GenerateBallot);
             Add(Instruction.Barrier,                  GenerateBarrier);
             Add(Instruction.SubgroupBarrier,          GenerateSubgroupBarrier);
+            Add(Instruction.SubgroupReduce,           GenerateSubgroupReduce);
+            Add(Instruction.SubgroupBroadcast,        GenerateSubgroupBroadcast);
             Add(Instruction.BitCount,                 GenerateBitCount);
             Add(Instruction.BitfieldExtractS32,       GenerateBitfieldExtractS32);
             Add(Instruction.BitfieldExtractU32,       GenerateBitfieldExtractU32);
@@ -256,6 +258,58 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 context.Constant(context.TypeU32(), MemorySemanticsMask.WorkgroupMemory | MemorySemanticsMask.AcquireRelease));
 
             return OperationResult.Invalid;
+        }
+
+        // nxnative: OpGroupNonUniform<operation> Reduce, or ClusteredReduce with the cluster size the instruction carries (EmitterContextInsts.SubgroupReduce).
+        // The arithmetic and clustered capabilities are declared by the modules that hold one, so the others still build on a device without those classes
+        private static OperationResult GenerateSubgroupReduce(CodeGenContext context, AstOperation operation)
+        {
+            int op = operation.Index & 0xff;
+            int cluster = operation.Index >> 8;
+            AggregateType type = op >= 6 ? AggregateType.S32 : AggregateType.U32;
+
+            SpvInstruction resultType = op >= 6 ? context.TypeS32() : context.TypeU32();
+            SpvInstruction execution = context.Constant(context.TypeU32(), (int)Scope.Subgroup);
+            SpvInstruction value = context.Get(type, operation.GetSource(0));
+            SpvInstruction clusterSize = cluster != 0 ? context.Constant(context.TypeU32(), cluster) : null;
+            GroupOperation how = cluster != 0 ? GroupOperation.ClusteredReduce : GroupOperation.Reduce;
+
+            if (!context.WasSubgroupArithmeticDeclared)
+            {
+                context.AddCapability(Capability.GroupNonUniformArithmetic);
+                context.WasSubgroupArithmeticDeclared = true;
+            }
+
+            if (cluster != 0 && !context.WasSubgroupClusteredDeclared)
+            {
+                context.AddCapability(Capability.GroupNonUniformClustered);
+                context.WasSubgroupClusteredDeclared = true;
+            }
+
+            SpvInstruction result = op switch
+            {
+                0 => context.GroupNonUniformBitwiseAnd(resultType, execution, how, value, clusterSize),
+                1 => context.GroupNonUniformBitwiseOr(resultType, execution, how, value, clusterSize),
+                2 => context.GroupNonUniformBitwiseXor(resultType, execution, how, value, clusterSize),
+                3 => context.GroupNonUniformIAdd(resultType, execution, how, value, clusterSize),
+                4 => context.GroupNonUniformUMin(resultType, execution, how, value, clusterSize),
+                5 => context.GroupNonUniformUMax(resultType, execution, how, value, clusterSize),
+                6 => context.GroupNonUniformSMin(resultType, execution, how, value, clusterSize),
+                _ => context.GroupNonUniformSMax(resultType, execution, how, value, clusterSize),
+            };
+
+            return new OperationResult(type, result);
+        }
+
+        // nxnative: OpGroupNonUniformBroadcast of the lane the instruction carries (EmitterContextInsts.SubgroupBroadcast). It is in the ballot class, which
+        // every module declares (SpirvGenerator)
+        private static OperationResult GenerateSubgroupBroadcast(CodeGenContext context, AstOperation operation)
+        {
+            SpvInstruction execution = context.Constant(context.TypeU32(), (int)Scope.Subgroup);
+            SpvInstruction value = context.GetU32(operation.GetSource(0));
+            SpvInstruction lane = context.Constant(context.TypeU32(), operation.Index);
+
+            return new OperationResult(AggregateType.U32, context.GroupNonUniformBroadcast(context.TypeU32(), execution, value, lane));
         }
 
         // nxnative: the lanes of one subgroup (Metal: simdgroup_barrier), with their workgroup memory accesses ordered
@@ -1453,6 +1507,35 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 ];
             }
 
+            // nxnative: a texel fetch with an offset that is not a constant. OpImageFetch takes no non-constant Offset without maintenance8 (spirv-val
+            // VUID-RuntimeSpirv-Offset-10213; Ocarina of Time d17eefaff4f0bc23); for a fetch the offset only moves the texel, so it is added to the
+            // integer coordinates (the array layer, after them, gets 0)
+            if (intCoords && hasOffset && !offsetsConst)
+            {
+                SpvInstruction off = offsets[0];
+
+                if (pCount == coordsCount)
+                {
+                    pCoords = context.IAdd(pCount > 1 ? context.TypeVector(context.TypeS32(), pCount) : context.TypeS32(), pCoords, off);
+                }
+                else
+                {
+                    SpvInstruction[] ext = new SpvInstruction[pCount];
+
+                    for (int index = 0; index < pCount; index++)
+                    {
+                        ext[index] = index < coordsCount
+                            ? (coordsCount > 1 ? context.CompositeExtract(context.TypeS32(), off, index) : off)
+                            : context.Constant(context.TypeS32(), 0);
+                    }
+
+                    SpvInstruction vectorType = context.TypeVector(context.TypeS32(), pCount);
+                    pCoords = context.IAdd(vectorType, pCoords, context.CompositeConstruct(vectorType, ext));
+                }
+
+                hasOffset = false;
+            }
+
             SpvInstruction lodBias = null;
 
             if (hasLodBias)
@@ -1641,6 +1724,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 if (type.HasFlag(SamplerType.Array))
                 {
                     dimensions++;
+                }
+
+                // nxnative: Maxwell / Ampere TXQ can ask for the depth or layer count (index 2) of a texture whose type has fewer dimensions (a 2D texture). The
+                // texture header gives 1 there; extracting index 2 from the 2-component size was invalid SPIR-V (spirv-val: "Vector access is out of bounds";
+                // 75 shaders of Ocarina of Time, 68 of them vertex shaders), which drivers read as anything
+                if (texOp.Index >= dimensions)
+                {
+                    return new OperationResult(AggregateType.S32, context.Constant(context.TypeS32(), 1));
                 }
 
                 SpvInstruction resultType = dimensions == 1 ? context.TypeS32() : context.TypeVector(context.TypeS32(), dimensions);

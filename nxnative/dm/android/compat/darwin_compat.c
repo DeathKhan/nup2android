@@ -122,7 +122,7 @@ static char thread_state_char(pid_t tid) {
 kern_return_t thread_info(thread_act_t t, thread_flavor_t flavor, thread_info_t out, mach_msg_type_number_t *count) {
     (void)count; struct timespec ts;
     if (clock_gettime(thread_cpu_clock(t), &ts)) return KERN_INVALID_ARGUMENT;
-    char st = thread_state_char(t);
+    char st = t == (thread_act_t)gettid() ? 'R' : thread_state_char(t);   // a thread asking about itself is running: no /proc read (the NVN queue's replay thread asks twice a submission, hle_nvn.c thr_sys_ns; droidplay 6f51e15d)
     if (flavor == THREAD_BASIC_INFO) {
         thread_basic_info_data_t *bi = (thread_basic_info_data_t *)out; memset(bi, 0, sizeof *bi);
         bi->user_time.seconds = (integer_t)ts.tv_sec; bi->user_time.microseconds = (integer_t)(ts.tv_nsec / 1000);   // user + system together: the kernel's clock does not split them

@@ -7,6 +7,9 @@ OBS = {
   # lengthen x8 to the capped period, so the controller picks the capped interval itself (hle_framecap.c). With the cap off it changes nothing
   'e25c90c1c136638885659fd55bf8a03b': [
     (0x204a44, 28 | 8 << 8, '7100013f', 'frame-rate controller: its frame time in x8 (ticks), lengthened to the frame cap (OBS_FRAME_CAP)'),
+    # the controller's rate for its framework, 60 / interval (sdiv w8, w8, w21; the controller in x20): the host makes it the rate it holds the frames at (OBS_SEAD_RATE = 30,
+    # hle_framecap.c sead_rate; the site is Banana Native's fps_decouple row for this build)
+    (0x204b20, 30 | (8 | 21 << 5 | 20 << 10) << 8, '1ad50d08', "frame-rate controller: 60 / interval (w8 / w21, the controller in x20), made the host's frame rate (OBS_SEAD_RATE)"),
     # the renderer's settings (main+0x4c5228 makes each parameter object, its value a float at +0x64, and stores it in the settings with str x20, [x19, #off]): the gates on four of
     # those stores hand the object in x20 to the pause menu's Resolution level (hle_framecap.c; bits 8..11 which setting, bits 12..16 the register)
     (0x4ca58c, 29 | (1 | 20 << 4) << 8, 'f9029e74', 'renderer setting MaintainGpuPercentage (87.5): its object in x20 (OBS_RES_PARAM)'),
@@ -16,10 +19,17 @@ OBS = {
   ],
 }
 
+# The frame step's state page and nothing else: the host decides how long each frame is shown (nvn_fstep.h, in ticks of 1/120 s with the profile's fps_step steady) and the
+# gate above hands the game that rate, so no stub is needed
+def _state_page_only(ctx): pass
+FRAME_STEP = {'e25c90c1c136638885659fd55bf8a03b': _state_page_only}
+
 # How general each entry is (dm/tools/docs_patches.py "Binding")
 BINDING = [
     {'what': 'OBS_FRAME_CAP gate at the frame-rate controller', 'now': 'build', 'goal': 'build', 'purpose': 'runtime',
      'why': 'the controller\'s address is this build\'s own; the gate changes the frame time it reads only while the pause menu\'s frame cap is on'},
+    {'what': 'OBS_SEAD_RATE gate at the frame-rate controller and the frame step state page', 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
+     'why': 'the division is found by address in this build (Banana Native finds it by its code in any build); the host hands the game the rate it paces the frames at'},
     {'what': 'OBS_RES_PARAM gates at the renderer settings', 'now': 'build', 'goal': 'build', 'purpose': 'runtime',
      'why': 'the settings constructor is this build\'s own; the gates only report the objects; the pause menu\'s Resolution level writes the GPU target and the upscale floor'},
 ]

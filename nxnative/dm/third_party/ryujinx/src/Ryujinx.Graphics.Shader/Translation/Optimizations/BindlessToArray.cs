@@ -107,7 +107,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
         }
 
-        public static void RunPass(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor)
+        public static void RunPass(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, Dictionary<(int, int), (int Min, int Max)> recordWindows = null)
         {
             // We can turn a bindless texture access into a indexed access,
             // as long the following conditions are true:
@@ -212,6 +212,28 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     length = Math.Min(length, NvnSlotArrayLength);
                 }
 
+                // nxnative: a handle in the records of a table (TryRecordRead), the whole shader's window of such handles known (RecordWindows): element record * window + handle
+                // in the window, so the array's first elements are the records' own handles and not every 8-byte word of the buffer (see RecordWindows)
+                if (recordWindows != null && !hasSecondaryHandle && TryRecordRead(block, texOp, resourceManager, out int recordSlot, out Operand record, out int recordShift, out int recordOffset) &&
+                    recordSlot == src0CbufSlot && recordWindows.TryGetValue((recordSlot, recordShift), out var window))
+                {
+                    int handles = (window.Max - window.Min) / 8 + 1;
+
+                    TurnIntoArray(resourceManager, texOp, cbufSlot, TextureHandle.PackOffsets(window.Min / 4, recordShift | (handles << 4), TextureHandleType.CombinedSamplerRecords), length);
+
+                    Operand scaled = Local();
+                    Operand element = Local();
+                    Operand elementMin = Local();
+
+                    block.Operations.AddBefore(node, new Operation(Instruction.Multiply, scaled, record, Const(handles)));
+                    block.Operations.AddBefore(node, new Operation(Instruction.Add, element, scaled, Const((recordOffset - window.Min) / 8)));
+                    block.Operations.AddBefore(node, new Operation(Instruction.MinimumU32, elementMin, element, Const(length - 1)));
+
+                    texOp.SetSource(0, elementMin);
+
+                    continue;
+                }
+
                 // nxnative: handles at a computed index past a constant base, the base beyond the array's length: every read would clamp to its last element, which is no handle. Fire Emblem Fortune's
                 // Weave's character shaders read their cube maps as c[14][8 i + 0x340] (LDC after a shift of 3). The array starts at the base instead (the host fills element k from base + 8k), so
                 // the index is that of the handle within the table. A base inside the array keeps the array at 0, as before
@@ -244,6 +266,104 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                 texOp.SetSource(0, indexMin);
             }
+        }
+
+        // nxnative: the most handles one record window spans (RecordWindows)
+        private const int RecordWindowMax = 64;
+
+        // nxnative: a sampled texture whose combined handle is read from a game uniform buffer (not c2) at (record << shift) + a constant byte offset, shift 4-15: that buffer's slot,
+        // the record, the shift and the offset. Tomodachi Life: Living the Dream's island ground reads each ground type's textures so (c[3], 256-byte records, 161 of them,
+        // record numbers from a tile map): read as one handle every 8 bytes, the array reached only the records the host's texture table holds (2048 entries: 64 records)
+        private static bool TryRecordRead(BasicBlock block, TextureOperation texOp, ResourceManager resourceManager, out int slot, out Operand record, out int shift, out int offset)
+        {
+            slot = 0;
+            record = null;
+            shift = 0;
+            offset = 0;
+
+            if ((texOp.Flags & TextureFlags.Bindless) == 0 || texOp.Inst.IsImage() || (texOp.Type & SamplerType.Mask) == SamplerType.TextureBuffer)
+            {
+                return false;
+            }
+
+            Operand handle = Utils.FindLastOperation(texOp.GetSource(0), block);
+
+            if (handle.AsgOp is not Operation load || load.Inst != Instruction.Load || load.StorageKind != StorageKind.ConstantBuffer || load.SourcesCount != 4)
+            {
+                return false;
+            }
+
+            Operand src0 = load.GetSource(0);
+            Operand src1 = load.GetSource(1);
+
+            if (src0.Type != OperandType.Constant || !resourceManager.TryGetConstantBufferSlot(src0.Value, out slot) || slot == NvnTextureBufferIndex ||
+                src1.Type != OperandType.Constant || src1.Value != 0 ||
+                load.GetSource(2).Type != OperandType.LocalVariable || load.GetSource(3).Type != OperandType.LocalVariable)
+            {
+                return false;
+            }
+
+            if (!TryArrayBase(load.GetSource(2), out Operand address, out offset) ||
+                address.AsgOp is not Operation shiftOp || shiftOp.Inst != Instruction.ShiftLeft || shiftOp.GetSource(1).Type != OperandType.Constant)
+            {
+                return false;
+            }
+
+            shift = shiftOp.GetSource(1).Value;
+            record = shiftOp.GetSource(0);
+
+            return shift >= 4 && shift <= 15 && offset / 4 <= 0x3fff;
+        }
+
+        // nxnative: per (buffer slot, record shift), the lowest and highest byte offsets of the handles the shader reads by record (TryRecordRead) in all its blocks: such an array
+        // becomes one of record * window + (offset - lowest) / 8, window = the handles from the lowest to the highest, and the host fills element k from the buffer at the lowest
+        // offset + (k / window) << shift + 8 (k % window) (gfx_vk_exec.c tbl_set). Tomodachi Life's ground shaders read 1-10 handles a record (offsets 0xE0-0x128): 161 records
+        // take 161-1,610 table entries instead of 5,152. A slot read with two record sizes, or a window over RecordWindowMax handles, keeps the byte-offset array
+        public static Dictionary<(int, int), (int Min, int Max)> RecordWindows(BasicBlock[] blocks, ResourceManager resourceManager, IGpuAccessor gpuAccessor = null)
+        {
+            Dictionary<(int, int), (int Min, int Max)> windows = new();
+            Dictionary<int, int> shiftOf = new();
+            HashSet<int> mixed = new();
+
+            foreach (BasicBlock block in blocks)
+            {
+                for (LinkedListNode<INode> node = block.Operations.First; node != null; node = node.Next)
+                {
+                    if (node.Value is not TextureOperation texOp || !TryRecordRead(block, texOp, resourceManager, out int slot, out _, out int shift, out int offset))
+                    {
+                        continue;
+                    }
+
+                    if (shiftOf.TryGetValue(slot, out int other) && other != shift)
+                    {
+                        mixed.Add(slot);
+                    }
+
+                    shiftOf[slot] = shift;
+                    windows[(slot, shift)] = windows.TryGetValue((slot, shift), out var w) ? (Math.Min(w.Min, offset), Math.Max(w.Max, offset)) : (offset, offset);
+                }
+            }
+
+            foreach (var key in new List<(int, int)>(windows.Keys))
+            {
+                var w = windows[key];
+
+                // the game's own window (the profile's android_record_window), when it holds this shader's: one table layout for every shader of the game (shaders with
+                // different windows would each need a table set of their own, built again whenever the textures change: Tomodachi Life's three windows of 1, 9 and 10
+                // handles doubled its table builds a frame)
+                if (gpuAccessor != null && gpuAccessor.QueryHostRecordWindow(key.Item1, key.Item2, out int gameMin, out int gameMax) &&
+                    gameMin <= w.Min && w.Max <= gameMax && ((w.Min - gameMin) & 7) == 0)
+                {
+                    windows[key] = w = (gameMin, gameMax);
+                }
+
+                if (mixed.Contains(key.Item1) || (w.Max - w.Min) / 8 + 1 > RecordWindowMax)
+                {
+                    windows.Remove(key);
+                }
+            }
+
+            return windows.Count != 0 ? windows : null;
         }
 
         // nxnative: the vector index of a constant buffer load whose address is (index + a constant byte offset) >> 2 >> 2: that index and offset

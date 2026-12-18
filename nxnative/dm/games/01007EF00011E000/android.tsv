@@ -35,6 +35,11 @@
 # costs 0.9-1.1 vsyncs in its wide views: replay 10-12 ms, GPU 13-15 ms); the yield watchdog names PlacementMgr and RadarMgr once a run (about 40,000 yields a second for 30 s
 # at sdk+0xc83180); "BufferInitialize: past the end of the pool (offset 0 size 0x40000 pool 0x24000)" in four of six runs (six times in one), with nothing seen wrong;
 # "two-stage replay: a drain waits over 1 s" once, early in a run.
+# DM_VK_CB_DRAWS=128 (a cut every 128 draws instead of 32), from back-to-back runs on the S25 Ultra in a busy village with Turnip 26.2.3 and the turbo, one switch
+# a run: at 32 the GPU took 12.6-15.1 ms a frame for 4,100-5,150 draws and the game held 30 for most of the run; at 128 it took 10.9-12.6 ms for 4,350-5,550 draws
+# and held 60 throughout (1,699 of 1,800 frames at one vsync, 0-4 of 300 dropped), the replay unchanged (about 10-11 ms) and no picture fault seen. Each cut ends a
+# command buffer and its passes' state, and a busy frame of 4,000-5,000 draws made about 130 of them. The 128 run came fourth of five, so the phone was warmer
+# than in the run at 32. DM_VK_LRZ_TOUCH=0 in the same session gave no GPU time back (13.1-15.5 ms at 4,300-5,300 draws)
 status	experimental
 tested	v1114112 Samsung Galaxy S25 Ultra (Snapdragon 8 Elite for Galaxy, Adreno 830); Turnip 26.2.3
 package	org.nx2a.zeldabreathofthewild
@@ -44,4 +49,9 @@ env	DM_VK_FDZ=0
 env	DM_NVN_ASYNC=1
 env	DM_PIN_REPLAY=prime
 env	DM_VK_X_CUTANY=1
-env	DM_VK_CB_DRAWS=32
+env	DM_VK_CB_DRAWS=128
+# Odin 3 (Adreno 830, U13 Turnip, 2026-11-26, Great Plateau, 1100 MHz): replay changes of claude/botw-opt (upstream #267 port: heap copies of small uniform updates,
+# exact-range in-flight replacement, pool page slots) with DM_VK_CB_DRAWS=128 against the trunk at 32, switched live at one spot: replay 12.9 -> 10.7 ms a frame, descriptor
+# sets 5.7 -> 3.2 ms, GPU busy 13.3 -> 11.3 ms. The two-stage replay (gfx_vk_dq.c, as Ocarina of Time): at 4,150-4,970 draws the replay thread 8.3-9.0 ms with the recorder
+# 6.3-6.8 ms beside it (no command buffer refused, one drain a frame), and the recorder leaves out ~200 repeated full barriers a frame (DM_VK_BAR_DEDUP)
+env	DM_VK_MT_REPLAY=2

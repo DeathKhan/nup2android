@@ -89,7 +89,7 @@ class ExportChecks(unittest.TestCase):
                    refl_bin=lambda cl,c1,hdr: struct.pack('<5I', 0, 0, *hdr),
                    classify=lambda *args: None,
                    # this tree's main() also reads the Switch 2 (mesh, per-vertex, padded wave) and pool-array state; none of it is in play for these fixtures
-                   nvn2_notes=collections.Counter(), mesh_jobs={}, PAD_WAVE=0, shader_meshwrap=None, shader_padwave=None, shader_pvgs=None,
+                   nvn2_notes=collections.Counter(), mesh_jobs={}, PAD_WAVE=0, CS_PACK=0, shader_meshwrap=None, shader_padwave=None, shader_pvgs=None, shader_cspack=None,
                    gs_variant_key=lambda key, t: key ^ (t + 1) << 56, ps_omap_words=lambda hdr, code: hdr,
                    pool_array=lambda b: False, compact_bindings=lambda spv, binds: spv, remap_handles=lambda spv, *r: spv)
         source = TOOLS / 'shader_vk.py'; tree = ast.parse(source.read_text())

@@ -1,3 +1,4 @@
+#include <stdatomic.h>
 // Multi-module loading (playing the role of Horizon's rtld): mapping, claiming thread slots, gate registration, cross-module relocation, take-over by name, segment permissions.
 // The code area (original text and patch area) is set to read-only+execute as soon as it is copied in, and from then on the loader only writes data: on iOS these two blocks must be embedded as is as signed code segments.
 #include "dm.h"
@@ -349,10 +350,49 @@ static void read_layout(module_t *m, const char *dir) {
 uint8_t *dm_fps_state;
 static const char *g_fps_mod;   // the module holding the state page (for the log)
 static float g_render_scale_max = 1.0f;   // the render-scale stub's largest scale (RENDER_SCALE in its fixups table; 1 for a stub that only lowers the game's size)
+static _Atomic int g_oot_drs_patched;
+static _Atomic int g_oot_drs_want = -2;   // -2 unset (follow DM_DYNAMIC_RESOLUTION), -1 Auto dynamic, 0..9 fixed level
+int dm_oot_drs_levels(void) { return atomic_load_explicit(&g_oot_drs_patched, memory_order_relaxed); }
+static uint32_t oot_drs_word(int mode) {
+    if (mode < 0) return atomic_load_explicit(&g_oot_drs_patched, memory_order_relaxed) ? 0x80000000u : 1u;
+    int cap = dm_opmode() ? 9 : 7;   // Docked palette has 10 levels (0..9); Handheld palette has 8 (0..7)
+    if (mode > cap) mode = cap;
+    return (uint32_t)mode;
+}
+void dm_oot_drs_set(int mode) {
+    if (mode < -1) mode = 0;
+    if (mode > 9) mode = 9;
+    atomic_store_explicit(&g_oot_drs_want, mode, memory_order_relaxed);
+    if (!dm_fps_state) return;
+    uint32_t w = oot_drs_word(mode);
+    __atomic_store_n((uint32_t *)(dm_fps_state + 0x40), w, __ATOMIC_RELAXED);
+    if (mode < 0) LOG("oot resolution: Dynamic (Auto)");
+    else LOG("oot resolution: fixed level %u (%s)", w, dm_opmode() ? "docked" : "handheld");
+}
+static void install_oot_drs_selector(module_t *m) {
+    // Ocarina of Time v131072: upgrade drs_controller's 4-word entry in-place while patch_off is RW:
+    //   ldr w17,[x16,#0x40]; tbnz w17,#31,+12 (bit 31 -> Auto DRS); mov w0,w17 (0..9 -> fixed level); ret
+    if (strcmp(m->build_id, "e0f3ccfaf50065ae4ea01eb5aeb13b1a") || m->text_end < 0x8065e4) return;
+    uint32_t b; memcpy(&b, m->base + 0x8065e0, 4);
+    if ((b & 0xfc000000u) != 0x14000000u) return;
+    int64_t rel = (int64_t)(int32_t)(b << 6) >> 4;
+    uint64_t dst = 0x8065e0ull + (uint64_t)rel;
+    if (dst < m->patch_off || dst + 20 > m->size) return;
+    uint32_t *p = (uint32_t *)(m->base + dst);
+    if ((p[0] & 0x9f00001fu) != 0x90000010u || p[1] != 0xb9404211u || p[4] != 0xd65f03c0u) return;
+    if (p[2] == 0x35000071u && p[3] == 0x2a1f03e0u) {
+        p[2] = 0x37f80071u;   // tbnz w17, #31, #12
+        p[3] = 0x2a1103e0u;   // mov w0, w17
+        __builtin___clear_cache((char *)&p[2], (char *)&p[4]);
+    } else if (!(p[2] == 0x37f80071u && p[3] == 0x2a1103e0u)) return;
+    atomic_store_explicit(&g_oot_drs_patched, 1, memory_order_relaxed);
+    LOG("%s: OoT live resolution selector active (levels 0..9 + Auto via state +0x40)", m->name);
+}
 static void install_fps_state(module_t *m) {
     if (m->fps_state_off + 0x40 > m->size || m->fps_state_off < m->key_page_off + m->key_page_size) die("%s: frame step state page out of range", m->name);
     dm_fps_state = m->base + m->fps_state_off; g_fps_mod = m->name;
     if (m->render_scale_max > 1) g_render_scale_max = (float)m->render_scale_max;
+    install_oot_drs_selector(m);
 }
 // The settings in the state page, written when the game starts (main.c, after host loading): on iOS the loading runs at app launch, before the launcher has set DM_FPS_TARGET and
 // DM_RENDER_SCALE (Launcher.swift), and nothing reads the page before the game runs
@@ -369,8 +409,14 @@ void dm_fps_state_apply(void) {
     memcpy(dm_fps_state + 0x10, &sc, sizeof sc);
     // The game's own dynamic resolution, for builds whose stubs read it (the DYNAMIC_RESOLUTION capability of a frame step stub: Ocarina of Time's level function): 1 lets it
     // run, 0 (the default) holds full resolution. Builds without such a stub ignore the field
-    const char *dr = getenv("DM_DYNAMIC_RESOLUTION"); uint32_t dyn = dr && !strcmp(dr, "1");
-    if (dr && strcmp(dr, "0") && strcmp(dr, "1")) LOG("[RED] DM_DYNAMIC_RESOLUTION=%s: must be 0 or 1; keeping full resolution", dr);
+    int want = atomic_load_explicit(&g_oot_drs_want, memory_order_relaxed);
+    uint32_t dyn;
+    if (want != -2) dyn = oot_drs_word(want);
+    else {
+        const char *dr = getenv("DM_DYNAMIC_RESOLUTION"); int on = dr && !strcmp(dr, "1");
+        if (dr && strcmp(dr, "0") && strcmp(dr, "1")) LOG("[RED] DM_DYNAMIC_RESOLUTION=%s: must be 0 or 1; keeping full resolution", dr);
+        dyn = on ? (atomic_load_explicit(&g_oot_drs_patched, memory_order_relaxed) ? 0x80000000u : 1u) : 0u;
+    }
     memcpy(dm_fps_state + 0x40, &dyn, sizeof dyn);
     // Screen shape: DM_SCREEN_ASPECT, the screen's width / height between 1.3 and 1.77, makes the builds with screen-shape stubs
     // (Breath of the Wild 1.9.0's patches.py) render that shape: the output keeps its width (1920) and takes the height that gives the ratio, a multiple of 48 so the
@@ -840,6 +886,19 @@ static uint8_t *slurp(const char *path, size_t *n) {
 
 // Seal the code area immediately after copying into anonymous pages (16 KB pages): [0, text_end) and the patch area are read-only+execute, and from then on any write to the code area crashes on the spot;
 // what lies between (ro and data on the same page can only go together) is writable
+
+// Readable zero pages behind each module's image, in the same mapping (Android only). A game may read a little past its own image: The Legend of Zelda: Link's
+// Awakening's main reads a byte of table[0xFFFF] (88-byte records, an index of -1 for "none") from its camera's constructor at the first frame, 4.2 MB past the end
+// of the image. Where that lands is whatever the allocator put there: inside a big heap block it read garbage and went on, in a gap it faulted (SIGSEGV at main+0x1c180,
+// about half of the launches, as the addresses are random). The slack holds the read to zeros. It is address space only (zero pages cost nothing until touched)
+#ifdef __ANDROID__
+#define MODULE_SLACK (16ull << 20)
+static void module_slack(module_t *m) { if (mprotect(m->base + m->size, MODULE_SLACK, PROT_READ)) die("%s mprotect slack", m->name); }
+#else
+#define MODULE_SLACK 0ull
+static void module_slack(module_t *m) { (void)m; }
+#endif
+
 static void map_image(module_t *m, const char *dir) {
     char path[1024]; snprintf(path, sizeof path, "%s/%s.patched.bin", dir, m->name);
     size_t sz; uint8_t *raw = slurp(path, &sz);
@@ -851,9 +910,9 @@ static void map_image(module_t *m, const char *dir) {
         m->size = m->image_size; m->patch_len = (sz - bl - fl + 0x3FFF) & ~0x3FFFull;
         if (m->patch_len > pre) die("%s patch area of %#llx bytes does not fit in the %#llx before the base", path, (unsigned long long)m->patch_len, (unsigned long long)pre);
         uint8_t *slot = jit_slot(m, m->size, pre);
-        uint8_t *a = mmap(slot ? slot - pre : NULL, pre + m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | (slot ? MAP_FIXED : 0), -1, 0);
+        uint8_t *a = mmap(slot ? slot - pre : NULL, pre + m->size + (slot ? 0 : MODULE_SLACK), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | (slot ? MAP_FIXED : 0), -1, 0);
         if (a == MAP_FAILED) die("%s mmap %#llx", m->name, (unsigned long long)(pre + m->size));
-        m->base = a + pre;
+        m->base = a + pre; if (!slot) module_slack(m);   // (a module placed in the JIT layout keeps its slot: no slack there)
         memcpy(m->base, raw, fl); memcpy(a, raw + fl, sz - bl - fl); if (bl) memcpy(m->base + m->back_off, raw + sz - bl, bl);
         free(raw); install_key_page(m);
         if (bl && mprotect(m->base + m->back_off, bl, PROT_READ | PROT_EXEC)) die("%s mprotect back patch", m->name);
@@ -865,8 +924,9 @@ static void map_image(module_t *m, const char *dir) {
     }
     m->size = (sz + 0x3FFF) & ~0x3FFFull;
     uint8_t *slot = jit_slot(m, m->size, 0);
-    m->base = mmap(slot, m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | (slot ? MAP_FIXED : 0), -1, 0);
+    m->base = mmap(slot, m->size + (slot ? 0 : MODULE_SLACK), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | (slot ? MAP_FIXED : 0), -1, 0);
     if (m->base == MAP_FAILED) die("%s mmap", m->name);
+    if (!slot) module_slack(m);
     memcpy(m->base, raw, sz); free(raw); install_key_page(m);
     uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
     if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);

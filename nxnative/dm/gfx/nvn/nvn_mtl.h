@@ -14,6 +14,19 @@ void bf_want_note(const char *key);
 
 // Memory pool: [mem, mem+size) is expanded outward to page boundaries to build a zero-copy buffer; look up the buffer and offset by GPU address (= CPU address)
 void mtl_pool_add(const void *mem, uint64_t size);
+#ifdef __ANDROID__
+// Record time, on the game's threads (gfx_vk_exec.c "draws written when they are recorded"): what a command buffer binds by address since its last draw, and the
+// draw, whose packets the backend writes then and there when it can (-> their words at w, 0 when none; *nbinds: the buffer binds they stand for)
+void mtl_nat_begin(const void *cmd);
+void mtl_nat_end(const void *cmd);
+uint32_t mtl_nat_gen(void);   // the memory pools' generation now (a hint records it)
+int mtl_nat_binds(const void *cmd, uint32_t *w, uint32_t cap, uint32_t *nbinds, uint32_t *dwords, void *chk, uint32_t *nchk);   // the buffers bound since the recording's last draw, as packets without a draw: 1 when there are binds and they could be written (*dwords may be 0)
+void mtl_nat_ubo(const void *cmd, int stage, int index, uint64_t addr, uint64_t size);
+void mtl_nat_vbuf(const void *cmd, int index, uint64_t addr, uint64_t size);
+void mtl_nat_prog(const void *cmd, const void *prog, int stages);
+// (chk: the bound values the words stand for, up to 40, *nchk of them)
+uint32_t mtl_nat_draw(const void *cmd, int plain, int indexed, int prim, int itype, uint32_t count, uint32_t instances, uint32_t first, int32_t base_vertex, uint32_t base_instance, uint64_t ibuf, uint32_t *w, uint32_t cap, uint32_t *nbinds, uint32_t *init_at, void *chk, uint32_t *nchk);
+#endif
 void mtl_pool_addressed(const void *mem, uint64_t size);   // the game holds a GPU address in this range, so raw global memory may reach it
 void mtl_pool_del(const void *mem);
 // memory pool Finalize: evict the textures built on this pool (pool object address) from the storage-sharing table
@@ -42,6 +55,7 @@ void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n);               // Buff
 void mtl_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v);   // Write the event value after completion (0 write / 1 add)
 void mtl_sub_counter(uint64_t addr, uint32_t type);                       // Write the counter record after completion
 uint64_t mtl_sub_commit(void);
+void mtl_sub_coalesce_bar(void);
 
 uint64_t mtl_completed_fence(void);                 // Completed physical submissions, including CPU-visible post effects
 uint64_t mtl_last_fence(void);                       // Fence value of the most recent submit (0 = never submitted)

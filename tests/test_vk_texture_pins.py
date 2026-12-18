@@ -26,11 +26,24 @@ class TexturePins(unittest.TestCase):
         helpers="\n".join(function(s,d) for d in (
             "static void img_drop(", "void vk_tex_drop_pool(", "int vk_tex_pool_ok(",
             "size_t vk_img_list(", "void vk_img_evict("))
+        # the native image generation / pin accounting (gfx_vk_tex.c, codex-bananza-native) is declared with the pins: this mock image has no native fields, so stubs
+        helpers+="\nstatic void native_image_changed(vkimg_t *im){(void)im;g_native_image_generation++;}\n"\
+                 "__attribute__((unused)) static void native_image_resize(vkimg_t *im,uint64_t bytes){(void)im;g_native_image_pinned_bytes+=0*bytes;}\n"
         code=r"""
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wunused-but-set-global"
+#pragma clang diagnostic ignored "-Wself-assign"
+#endif
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
+#define gettid() 1L
+#define VKLOG(...) ((void)0)
+static int t_pool_read;
+static int big_read_on(void){return 0;}
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -142,7 +155,7 @@ int main(void){
         with tempfile.TemporaryDirectory(prefix="texture-pins-",dir=target) as tmp:
             src=Path(tmp)/"test.c";exe=Path(tmp)/"test";src.write_text(code, encoding='utf-8')
             subprocess.run(["cc","-std=c11","-O1","-g","-Wall","-Wextra","-Werror",
-                            "-Wno-misleading-indentation","-fsanitize=address,undefined",
+                            "-Wno-misleading-indentation","-Wno-unused-variable","-Wno-unused-parameter","-Wno-unused-function","-fsanitize=address,undefined",
                             "-I"+str(ROOT/"nxnative/dm/gfx/nvn"),
                             "-I"+str(ROOT/"nxnative/dm/gfx/nvn/include"),
                             str(src),"-o",str(exe),"-lpthread"],check=True)

@@ -217,18 +217,40 @@ static void hint_threads_scan(int32_t self) {
 
 // DM_PIN_REPLAY (start-up): the replay thread (DM_NVN_ASYNC, hle_nvn.c replay_main) kept to the fastest cores. prime: the cores of the highest maximum clock
 // (a Snapdragon 8+ Gen 1's Cortex-X2), big: every core above the lowest maximum clock. Left to the scheduler, Unicorn Overlord's battle map replay took
-// 13 to 20 ms a frame from run to run with the same ~3,500 draws
+// 13 to 20 ms a frame from run to run with the same ~3,500 draws. The two-stage replay's recorder thread (gfx_vk_dq.c, DM_VK_MT_REPLAY) goes with it: the replay hands it
+// every vkCmd* call and waits for it at each drain, so the pair is the frame's critical path (Tears of the Kingdom on the Odin 3: replay pinned to the prime cores, the
+// recorder, as busy, left to the scheduler on the 3.5 GHz cores)
+// The recorder thread starts at Vulkan start-up, before a device mode's clock floor may apply (TotK on the Odin 3: the recorder went to the prime cores at 1.02 GHz,
+// the replay thread, pinned later, to the floored cpu0-5), so the replay thread's choice moves the recorder too (its thread ID kept here)
+static int pin_fast(const char *what, cpu_set_t *out);
+static int g_pin_rec_tid;
 void dm_perf_replay_thread(void) {
-    const char *e = getenv("DM_PIN_REPLAY"); if (!e || !*e || !strcmp(e, "0")) return;
+    cpu_set_t set; if (!pin_fast("replay thread", &set)) return;
+    int tid = __atomic_load_n(&g_pin_rec_tid, __ATOMIC_ACQUIRE);
+    if (tid && !sched_setaffinity(tid, sizeof set, &set)) LOG("[perf] the recorder thread follows it");
+}
+void dm_perf_recorder_thread(void) { __atomic_store_n(&g_pin_rec_tid, (int)gettid(), __ATOMIC_RELEASE); pin_fast("recorder thread", NULL); }
+static int pin_fast(const char *what, cpu_set_t *out) {
+    const char *e = getenv("DM_PIN_REPLAY"); if (!e || !*e || !strcmp(e, "0")) return 0;
     int prime = !strcmp(e, "prime"); long n = sysconf(_SC_NPROCESSORS_CONF); if (n > 32) n = 32;
-    long mhz[32] = {0}, hi = 0, lo = 0;
+    long mhz[32] = {0}, fl[32] = {0}, hi = 0, lo = 0;
     for (long c = 0; c < n; c++) { char p[96]; snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", c); FILE *f = fopen(p, "r");
-        if (f) { if (fscanf(f, "%ld", &mhz[c]) != 1) mhz[c] = 0; fclose(f); } mhz[c] /= 1000; if (mhz[c] > hi) hi = mhz[c]; if (mhz[c] && (!lo || mhz[c] < lo)) lo = mhz[c]; }
-    if (!hi || hi == lo) { LOG("[perf] DM_PIN_REPLAY: the cores' clocks are unknown or all alike, not pinned"); return; }
+        if (f) { if (fscanf(f, "%ld", &mhz[c]) != 1) mhz[c] = 0; fclose(f); } mhz[c] /= 1000; if (mhz[c] > hi) hi = mhz[c]; if (mhz[c] && (!lo || mhz[c] < lo)) lo = mhz[c];
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%ld/cpufreq/scaling_min_freq", c); if ((f = fopen(p, "r"))) { if (fscanf(f, "%ld", &fl[c]) != 1) fl[c] = 0; fclose(f); } fl[c] /= 1000; }
+    if (!hi || hi == lo) { LOG("[perf] DM_PIN_REPLAY: the cores' clocks are unknown or all alike, not pinned"); return 0; }
+    // A device mode that floors the clock of one cluster only: the Odin 3's performance_mode 2 holds cpu0-5 (3.53 GHz cores) at 2.92 GHz at least while its two
+    // 4.32 GHz prime cores (the same Oryon cores) idle at 1.02 GHz, and a thread of 17-35% of a core alone there never lifts them: Breath of the Wild's pinned replay
+    // thread ran at 1.02 GHz. Then the floored cores are the fast ones: the threads go there, for as long as the floor (read at the thread's start) stays
+    long sel_floor = -1, best_floor = 0;
+    for (long c = 0; c < n; c++) { if (fl[c] > best_floor) best_floor = fl[c]; if ((prime ? mhz[c] == hi : mhz[c] > lo) && (sel_floor < 0 || fl[c] < sel_floor)) sel_floor = fl[c]; }
+    int floored = sel_floor >= 0 && best_floor > sel_floor + sel_floor / 4 && best_floor > 0;
     cpu_set_t set; CPU_ZERO(&set); char l[96]; size_t o = 0;
-    for (long c = 0; c < n; c++) if (prime ? mhz[c] == hi : mhz[c] > lo) { CPU_SET(c, &set); o += snprintf(l + o, sizeof l - o, " %ld", c); }
-    if (sched_setaffinity(0, sizeof set, &set)) { LOG("[perf] DM_PIN_REPLAY: sched_setaffinity refused"); return; }
-    LOG("[perf] replay thread on CPUs%s (%s, up to %ld MHz)", l, prime ? "prime" : "big", hi);
+    for (long c = 0; c < n; c++) if (floored ? fl[c] == best_floor : prime ? mhz[c] == hi : mhz[c] > lo) { CPU_SET(c, &set); o += snprintf(l + o, sizeof l - o, " %ld", c); }
+    if (sched_setaffinity(0, sizeof set, &set)) { LOG("[perf] DM_PIN_REPLAY: sched_setaffinity refused"); return 0; }
+    if (out) *out = set;
+    if (floored) LOG("[perf] %s on CPUs%s: their clock is held at %ld MHz at least, the %s cores' only at %ld MHz", what, l, best_floor, prime ? "prime" : "big", sel_floor);
+    else LOG("[perf] %s on CPUs%s (%s, up to %ld MHz)", what, l, prime ? "prime" : "big", hi);
+    return 1;
 }
 
 static int64_t g_work_start;
@@ -475,14 +497,19 @@ void dm_perf_frame_id(uint64_t frame, double period) {
 void dm_perf_frame(double period) { dm_perf_frame_id(UINT64_MAX, period); }
 
 // The window's frame rate: the game's rate, so the display can pick a mode it divides (60 / 120 Hz rather than 144 Hz for a 60 fps game).
+__attribute__((weak)) int dm_nvn_window_hz(void) { return 0; }
 void dm_perf_window(ANativeWindow *w, double fps) {
     if (!w || fps <= 0) return;
     // Not below the display's slowest mode (DM_WINDOW_RATE_MIN, default 60): the Odin 3 has 60 and 120 Hz modes only, and a 20 fps ask (Ocarina of Time holding 3 vsyncs in its
     // first scene) had the display reconfigured every 3 s while the game's vsync waits starved (frames of 5 s, then none); a 20 or 30 fps game is as well served at 60 Hz
     static double minr = -1; if (minr < 0) { const char *e = getenv("DM_WINDOW_RATE_MIN"); minr = e && *e ? atof(e) : 60; }
     if (fps < minr) fps = minr;
+    // The frame step in ticks of 1/120 s (hle_nvn.c fstep_fine) holds frames for 3 and 5 ticks too (40 and 24 fps), which a 60 Hz mode shows unevenly, and a change of mode with
+    // each change of hold would be a hitch of its own: the window asks for 120 Hz whatever the hold (a display without that mode keeps its own, and the holds stay whole vsyncs)
+    int hz = dm_nvn_window_hz(); if (hz > 0) fps = hz;
     int r = ANativeWindow_setFrameRate(w, (float)fps, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
-    LOG("[perf] window frame rate %.0f fps%s", fps, r ? " refused" : "");
+    static ANativeWindow *lw; static double lf; static int lr = -1;
+    if (w != lw || fps != lf || r != lr) { lw = w; lf = fps; lr = r; LOG("[perf] window frame rate %.0f fps%s", fps, r ? " refused" : ""); }
 }
 
 // ---- thermal status (AThermal, Android 11): dm_thermal_now, for the host's thermal gates ----

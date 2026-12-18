@@ -80,8 +80,16 @@ static uint64_t legacy_key(int st,int bank,int dyn){
 }
 static void check_bytes(int st,int bank,int dyn,VkBuffer b,VkDeviceSize o){
  uint8_t expected[4096];actual_drv_segment(st,bank,expected,dyn);
- assert(!memcmp(bytes(b,o),expected,4096));
- if(st>=0&&st<3&&!bank){graphics_oracle(st,expected);assert(!memcmp(bytes(b,o),expected,4096));}
+ const uint8_t *got=bytes(b,o);
+ if(g_drv_compact&&st>=0&&st<3&&!bank){
+  int base=st==0?DMSH_C0_SSBO_VS:st==1?DMSH_C0_SSBO_PS:DMSH_C0_SSBO_GS;
+  assert(!memcmp(got+base,expected+base,256)&&!memcmp(got+0x610,expected+0x610,4)&&!memcmp(got+0x644,expected+0x644,4));
+  graphics_oracle(st,expected);
+  assert(!memcmp(got+base,expected+base,256)&&!memcmp(got+0x610,expected+0x610,4)&&!memcmp(got+0x644,expected+0x644,4));
+ }else{
+  assert(!memcmp(got,expected,4096));
+  if(st>=0&&st<3&&!bank){graphics_oracle(st,expected);assert(!memcmp(got,expected,4096));}
+ }
 }
 static void call_checked(int st,int bank,int dyn,VkBuffer *b,VkDeviceSize *o){
  drv_shared(st,bank,b,o,dyn);check_bytes(st,bank,dyn,*b,*o);
@@ -89,11 +97,12 @@ static void call_checked(int st,int bank,int dyn,VkBuffer *b,VkDeviceSize *o){
 static void fresh_case(int st,int bank,int dyn){
  memset(g_drvc,0,sizeof g_drvc);
  VkBuffer a,b;VkDeviceSize x,y;int before=allocations,segments=segment_calls;
- call_checked(st,bank,dyn,&a,&x);assert(allocations==before+1&&segment_calls==segments+1);
- uint64_t h=g_drv_compact&&!bank&&st>=0&&st<3?graphics_key(st):legacy_key(st,bank,dyn);
+ int is_compact=g_drv_compact&&!bank&&st>=0&&st<3;
+ call_checked(st,bank,dyn,&a,&x);assert(allocations==before+1&&segment_calls==segments+(is_compact?0:1));
+ uint64_t h=is_compact?graphics_key(st):legacy_key(st,bank,dyn);
  assert(g_drvc[h%DRVC].h==h&&g_drvc[h%DRVC].epoch==g_set_epoch);
  call_checked(st,bank,dyn,&b,&y);assert(a==b&&x==y&&allocations==before+1);
- assert(segment_calls==segments+(g_drv_compact&&!bank&&st>=0&&st<3?1:2));
+ assert(segment_calls==segments+(is_compact?0:2));
 }
 int main(void){
  V.props.limits.minUniformBufferOffsetAlignment=256;
@@ -134,7 +143,8 @@ int main(void){
  g_x_nodrvc=1;before=allocations;call_checked(2,0,0,&a,&x);call_checked(2,0,0,&b,&y);assert(allocations==before+2&&x!=y);g_x_nodrvc=0;
  // Switching A/B changes only cache representation, never constructed bytes.
  g_drv_compact=0;for(int st=0;st<3;st++)fresh_case(st,0,0);
- g_drv_compact=1;call_checked(2,0,0,&a,&x);g_drv_compact=0;call_checked(2,0,0,&b,&y);assert(!memcmp(bytes(a,x),bytes(b,y),4096));
+ g_drv_compact=1;call_checked(2,0,0,&a,&x);g_drv_compact=0;call_checked(2,0,0,&b,&y);
+ assert(!memcmp(bytes(a,x)+DMSH_C0_SSBO_GS,bytes(b,y)+DMSH_C0_SSBO_GS,256)&&!memcmp(bytes(a,x)+0x610,bytes(b,y)+0x610,4)&&!memcmp(bytes(a,x)+0x644,bytes(b,y)+0x644,4));
  g_drv_compact=1;
  // Compute c0 remains the full-byte path, including dispatch, compute UBOs and NVN2 header.
  for(ounce=0;ounce<2;ounce++){

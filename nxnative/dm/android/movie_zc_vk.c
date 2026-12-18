@@ -21,8 +21,15 @@ struct zc_reader { AImageReader *rd; ANativeWindow *win; int refs, w, h, max; pt
 static pthread_mutex_t g_rd_mu = PTHREAD_MUTEX_INITIALIZER;   // readers' reference counts
 
 static int zc_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_MOVIE_ZEROCOPY"); v = !e || atoi(e) != 0; } return v; }
+// The driver could not take a codec buffer (import_frame): every picture would stay black. Turnip on the Odin 3 (Android 15, no gralloc 0 module) cannot describe the
+// codec's private YUV buffer: vkGetAndroidHardwareBufferPropertiesANDROID gives VK_ERROR_INVALID_EXTERNAL_HANDLE (Welcome Tour's 4K intro, 2026-11-21). The decoders take the
+// CPU path from their next packet (hle_codec_video.c cv_dec_submit: the same hardware decoder, NV12 copied into the pool) and later ones open there (zc_gpu_ok)
+static int g_import_bad;
+int zc_import_failed(void) { return __atomic_load_n(&g_import_bad, __ATOMIC_RELAXED); }
+static void import_bad(void) { if (!__atomic_exchange_n(&g_import_bad, 1, __ATOMIC_RELAXED)) LOG("[RED] [movie] zero-copy: the GPU driver cannot take the codec's buffers: movies go through the CPU path (still decoded in hardware)"); }
 int zc_gpu_ok(void) {
     static int ok = -1;
+    if (zc_import_failed()) return 0;
     if (ok >= 0) return ok;
     if (!zc_on() || !V.dev) return 0;   // (not cached: the device may come up later)
     VkPhysicalDeviceSamplerYcbcrConversionFeatures yf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES};
@@ -146,25 +153,25 @@ static zc_imp *import_frame(zc_frame *f) {
     VkAndroidHardwareBufferFormatPropertiesANDROID fp = {VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID};
     VkAndroidHardwareBufferPropertiesANDROID ap = {VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID, &fp};
     VkResult r = vkGetAndroidHardwareBufferPropertiesANDROID(V.dev, f->ahb, &ap);
-    if (r) { VKRED_ONCE(310, "zero-copy movie: vkGetAndroidHardwareBufferPropertiesANDROID failed (%d)", r); return NULL; }
+    if (r) { VKRED_ONCE(310, "zero-copy movie: vkGetAndroidHardwareBufferPropertiesANDROID failed (%d)", r); { import_bad(); return NULL; } }
     VkFormat fmt = fp.format; uint64_t ext = fmt == VK_FORMAT_UNDEFINED ? fp.externalFormat : 0;
-    if (fmt == VK_FORMAT_UNDEFINED && !ext) { VKRED_ONCE(311, "zero-copy movie: the buffer has neither a Vulkan format nor an external one"); return NULL; }
+    if (fmt == VK_FORMAT_UNDEFINED && !ext) { VKRED_ONCE(311, "zero-copy movie: the buffer has neither a Vulkan format nor an external one"); { import_bad(); return NULL; } }
     static int once; if (!once++) VKLOG("zero-copy movie: AHardwareBuffer %ux%u format %#x usage %#llx: Vulkan format %d external %llu, features %#x, suggested model %d range %d chroma %d/%d",
         d.width, d.height, d.format, (unsigned long long)d.usage, fp.format, (unsigned long long)fp.externalFormat, fp.formatFeatures, fp.suggestedYcbcrModel, fp.suggestedYcbcrRange, fp.suggestedXChromaOffset, fp.suggestedYChromaOffset);
-    zc_conv *cv = conv_get(fmt, ext, &fp, d.height >= 720); if (!cv) return NULL;
+    zc_conv *cv = conv_get(fmt, ext, &fp, d.height >= 720); if (!cv) { import_bad(); return NULL; }
     VkExternalFormatANDROID xf = {VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID, NULL, ext};
     VkExternalMemoryImageCreateInfo em = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, ext ? (void *)&xf : NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
     VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &em, 0, VK_IMAGE_TYPE_2D, ext ? VK_FORMAT_UNDEFINED : fmt, {d.width, d.height, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
         VK_IMAGE_USAGE_SAMPLED_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
-    if ((r = vkCreateImage(V.dev, &ci, NULL, &m->img))) { VKRED_ONCE(312, "zero-copy movie: vkCreateImage of the imported buffer failed (%d)", r); m->img = VK_NULL_HANDLE; return NULL; }
+    if ((r = vkCreateImage(V.dev, &ci, NULL, &m->img))) { VKRED_ONCE(312, "zero-copy movie: vkCreateImage of the imported buffer failed (%d)", r); m->img = VK_NULL_HANDLE; { import_bad(); return NULL; } }
     VkMemoryDedicatedAllocateInfo ded = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, NULL, m->img, VK_NULL_HANDLE};
     VkImportAndroidHardwareBufferInfoANDROID imp = {VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, &ded, f->ahb};
     VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp, ap.allocationSize, vk_mem_type(ap.memoryTypeBits, 0, 0)};
-    if ((r = vkAllocateMemory(V.dev, &ai, NULL, &m->mem))) { VKRED_ONCE(313, "zero-copy movie: importing the buffer's memory failed (%d)", r); vkDestroyImage(V.dev, m->img, NULL); m->img = VK_NULL_HANDLE; return NULL; }
-    if ((r = vkBindImageMemory(V.dev, m->img, m->mem, 0))) { VKRED_ONCE(314, "zero-copy movie: vkBindImageMemory failed (%d)", r); vkDestroyImage(V.dev, m->img, NULL); vkFreeMemory(V.dev, m->mem, NULL); m->img = VK_NULL_HANDLE; return NULL; }
+    if ((r = vkAllocateMemory(V.dev, &ai, NULL, &m->mem))) { VKRED_ONCE(313, "zero-copy movie: importing the buffer's memory failed (%d)", r); vkDestroyImage(V.dev, m->img, NULL); m->img = VK_NULL_HANDLE; { import_bad(); return NULL; } }
+    if ((r = vkBindImageMemory(V.dev, m->img, m->mem, 0))) { VKRED_ONCE(314, "zero-copy movie: vkBindImageMemory failed (%d)", r); vkDestroyImage(V.dev, m->img, NULL); vkFreeMemory(V.dev, m->mem, NULL); m->img = VK_NULL_HANDLE; { import_bad(); return NULL; } }
     VkSamplerYcbcrConversionInfo cvi = {VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO, NULL, cv->conv};
     VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, &cvi, 0, m->img, VK_IMAGE_VIEW_TYPE_2D, ci.format, {0, 0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    if ((r = vkCreateImageView(V.dev, &vi, NULL, &m->view))) { VKRED_ONCE(315, "zero-copy movie: the imported image's view failed (%d)", r); vkDestroyImage(V.dev, m->img, NULL); vkFreeMemory(V.dev, m->mem, NULL); m->img = VK_NULL_HANDLE; return NULL; }
+    if ((r = vkCreateImageView(V.dev, &vi, NULL, &m->view))) { VKRED_ONCE(315, "zero-copy movie: the imported image's view failed (%d)", r); vkDestroyImage(V.dev, m->img, NULL); vkFreeMemory(V.dev, m->mem, NULL); m->img = VK_NULL_HANDLE; { import_bad(); return NULL; } }
     m->id = f->id; m->cv = cv; m->w = d.width; m->h = d.height; m->last = g_tex_frame;
     return m;
 }

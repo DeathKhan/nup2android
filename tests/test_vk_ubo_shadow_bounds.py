@@ -60,6 +60,8 @@ static int vk_ubd_shadow(uint64_t a,uint64_t n,VkBuffer *b,VkDeviceSize *o) {
  (void)a;shadow_calls++;shadow_request=n;if(!shadow_present)return 0;*b=2;*o=0;return 1;
 }
 #define VKRED_ONCE(...) ((void)0)
+#define VKLOG(...) ((void)0)
+static int g_tracing;
 """ + body + r"""
 static void reset(vkshader_t *s) {
  memset(&S,0,sizeof S);memset(s,0,sizeof *s);

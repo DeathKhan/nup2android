@@ -85,7 +85,7 @@ int main(void) {
             subprocess.run(["cc","-std=c11","-O1","-g","-Wall","-Wextra","-Werror","-fsanitize=address,undefined",str(c),"-o",str(exe)],check=True)
             subprocess.run([str(exe)],check=True,timeout=10)
         self.assertIn("case RK_SUPPORT: light_diag_support(st, s, &bi[nw]); mrt_support(st, s, &bi[nw]); break;", extract(src,"static VkDescriptorSet stage_set("))
-        self.assertIn("light_diag_poll();",extract(src,"static void x_read("))
-        self.assertIn("g_set_epoch++; x_read();",src) # controls only change after the memo epoch advances
+        self.assertIn("light_diag_poll();",extract(src,"static void x_read(void) {"))
+        self.assertIn("g_set_epoch++; x_read_sub();",src); self.assertIn("x_read();",extract(src,"static void x_read_sub(")) # controls only change after the memo epoch advances
         self.assertIn("if (which == 0) vk_support_values(p);",extract(shader,"static VkBuffer static_buf("))
 if __name__=="__main__":unittest.main()

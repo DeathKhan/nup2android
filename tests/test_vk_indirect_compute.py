@@ -43,13 +43,13 @@ def production():
     indirect = replay[replay.index('static void compute_warm_start(void) {'):replay.index('#include "meshlaunch_comp.spv.h"')]
     indirect = indirect[indirect.index('\n}') + 2:]
     ubd = core[core.index('typedef struct { uint64_t lo, hi; VkBuffer sb;'):core.index('// the draw bisection')]
-    infl = core[core.index('typedef struct { uint64_t lo, hi, fence; const uint8_t *data; }'):core.index('int vk_ubd_overlaps')]
+    infl = core[core.index('typedef struct { uint64_t lo, hi, fence; const uint8_t *data; uint8_t *own; }'):core.index('int vk_ubd_overlaps')]
     # Single-line production functions need their line, not the next function. vk_pool_of is the fork's wrapper over vk_pool_of_
     # (a per-thread cache of the last pools, and lazy backing: the fixture's pools are made backed)
     single = ('vkpool_t *vk_pool_of(', 'vkpool_t *vk_pool_peek(', 'uint32_t vk_pool_gen(', 'static vksub_t *cur(', 'static VkDeviceSize scratch_cap(void) {')
     functions = ''.join(next(x for x in core.splitlines() if x.startswith(sig)) + '\n' if sig in single else function(core, sig) for sig in [
         'static vkpool_t *pool_find_locked(', 'static vkpool_t *vk_pool_of_(', 'vkpool_t *vk_pool_of(', 'vkpool_t *vk_pool_peek(', 'uint32_t vk_pool_gen(', 'int vk_buf_at(',
-        'static vksub_t *cur(', 'static VkDeviceSize scratch_cap(void) {', 'void *vk_scratch(', 'void vk_img_barrier_all('])
+        'static vksub_t *cur(', 'static VkDeviceSize scratch_cap(void) {', 'void *vk_scratch(', 'void vk_img_barrier_site('])
     # the fork's storage-buffer dynamic offsets and storage-image preparation, used by the set memo and dispatch
     fork = function(replay, 'static uint32_t storage_dynamic_offset(') + function(replay, 'static void stage_storage_prepare(')
     driver = function(replay, 'static uint64_t c2_handle(') + drvs + cache + fork + memo + indirect
@@ -75,6 +75,59 @@ class IndirectCompute(unittest.TestCase):
         header, state, slots, core, replay, lifecycle, wrapper, usage = production()
         (folder / 'runtime.h').write_text(header, encoding='utf-8')
         code = (ROOT / 'tests/vk_indirect_compute_harness.c').read_text(encoding='utf-8')
+        code = code.replace(
+            'int vk_upscale_square(vkimg_t *src, VkImageView source_view, vkimg_t *dst, const VkImageBlit *region) { abort(); }',
+            'int vk_upscale_square(vkimg_t *src, VkImageView source_view, vkimg_t *dst, VkImageView dst_view, const VkImageBlit *region) { (void)dst_view; abort(); }',
+        )
+        code = code.replace(
+            'static vkshader_t shader = {.key=12,.dsl=(VkDescriptorSetLayout)1,.nbind=3,.b=binds,.stage=5};',
+            'static vkshader_t shader = {.key=12,.dsl=(VkDescriptorSetLayout)1,.nbind=3,.b=binds,.stage=5,.cdim=1};',
+        )
+        code = code.replace(
+            'assert(ndispatch==7 && ncopies==3);',
+            'assert(ndispatch==7 && ncopies==2);',
+        )
+        core = r"""
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wunused-but-set-global"
+#pragma clang diagnostic ignored "-Wself-assign"
+#endif
+static vk_native_arena *g_native_arena;
+static void *native_arena_scratch(vk_native_arena *a, VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize *off) { (void)a; (void)n; (void)align; (void)buf; (void)off; abort(); }
+static struct { const char *f; int line; uint64_t n; } g_bsite[96]; static int g_bsite_n;
+int g_pool_slots = 1, g_ubd_heap = 1, g_x_inflkeep, g_cs_chain, g_cs_in_disp, g_memo_log;
+uint64_t g_cs_free, g_cs_first;
+static vksub_t *cur(void);
+VkCommandBuffer vk_cmd_peek(void) { return cur()->main; }
+int vk_cs_game(void) { return 0; }
+int vk_cs_chained(VkCommandBuffer cb) { (void)cb; return 0; }
+void vk_cs_chain_open(VkCommandBuffer cb) { (void)cb; }
+void vk_dq_call(VkCommandBuffer cb, void (*fn)(VkCommandBuffer, const void *), const void *arg, uint32_t n) { (void)n; fn(cb, arg); }
+void vk_dq_update_unbound(VkDevice d, uint32_t nw, const VkWriteDescriptorSet *w, uint32_t nc, const VkCopyDescriptorSet *c) { vkUpdateDescriptorSets(d, nw, w, nc, c); }
+void vk_reg_fast_report(void) {}
+int vk_rt_predict(const tex_t *t, const view_t *vw, VkFormat *fmt, uint32_t *samples, VkImageAspectFlags *aspect, vkimg_t **img_out) { (void)t; (void)vw; (void)fmt; (void)samples; (void)aspect; if (img_out) *img_out = NULL; return 0; }
+void vk_tex_pool_read(int read) { (void)read; }
+uint32_t vk_tex_storage_h32(const tex_t *t) { (void)t; return 0; }
+uint64_t vk_fulog_seq(void) { return 0; }
+int vk_fulog_take(uint64_t from, uint64_t to, uint32_t *out, int max) { (void)from; (void)to; (void)out; (void)max; return 0; }
+void vk_fb_poll(void) {}
+void vk_compute_fill_poll(void) {}
+int vk_fb_active(void) { return 0; }
+int vk_fb_wanted(const tex_t *t) { (void)t; return 0; }
+""" + core
+        replay = r"""
+typedef struct { uint64_t pool; int64_t off, size; } stimg_t;
+static inline void ro_ubo_clamp_range(VkDescriptorBufferInfo *bi) { (void)bi; }
+static int g_native_compiling, g_fstorage_collecting, g_coll_st = -1, g_stn[3], g_idlog[2] = {-1, -1}, g_ring_chunk = 1, g_table_fast_draw;
+static VkDescriptorSet g_native_table;
+static uint64_t g_fstorage_verify_hash[3], g_ring_why[6], g_ring_full_ns, g_ring_patch_ns, g_ring_chunks, g_ring_chunk_ns;
+static uint64_t g_tbl_overflow_saved, g_tbl_overflow_hits, g_tbl_overflow_changed, g_prof2_ns[16], g_mesh_launch_small_n, g_mesh_launch_general_n;
+static stimg_t g_stimg[3][32];
+static void nc_observe_texture(int st, const dmsv_bind *b, uint64_t h, const VkDescriptorImageInfo *ii, int number) { (void)st; (void)b; (void)h; (void)ii; (void)number; }
+static VkPipeline compute_build_missed(vkshader_t *cs, uint64_t um, uint64_t im) { return compute_build(cs, um, im); }
+static void compute_met_note(uint64_t key) { (void)key; }
+""" + replay
         for marker, value in [('STATE', state), ('SLOTS', slots), ('CORE', core),
                               ('REPLAY', replay), ('LIFECYCLE', lifecycle), ('STAGE_CALL', wrapper), ('USAGE', usage)]:
             code = code.replace('/* ' + marker + ' */', value)

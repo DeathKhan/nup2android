@@ -54,6 +54,11 @@ int main(void){
         pd=next(x for x in src.splitlines() if x.startswith("typedef struct ") and x.endswith(" pdump_t;"))
         ci=next(x for x in src.splitlines() if x.startswith("typedef struct ") and x.endswith(" cs_trace_image;"))
         code=r"""
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wunused-but-set-global"
+#pragma clang diagnostic ignored "-Wself-assign"
+#endif
 #define _POSIX_C_SOURCE 200809L
 #include <vulkan/vulkan_core.h>
 #include <stdint.h>
@@ -263,5 +268,5 @@ int main(int argc,char **argv){
         poll=extract(src,"void vk_pass_dump_poll(")
         self.assertLess(poll.index("done_fence <"),poll.index("vkInvalidateMappedMemoryRanges"))
         self.assertLess(poll.index("vkInvalidateMappedMemoryRanges"),poll.index('fopen(path, "wb")'))
-        self.assertIn("cs_trace_poll();",extract(src,"static void x_read("))
+        self.assertIn("cs_trace_poll();",extract(src,"static void x_read(void) {"))
 if __name__=="__main__":unittest.main()

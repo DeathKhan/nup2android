@@ -116,9 +116,16 @@ static void font_load_init(void) {
     font_load = guest_sym("_ZN2nn6fontll18ScalableFontEngine8LoadFontEPcPKvjj");
     if (!font_load) die("ScalableFontEngine::LoadFont not found in the guest");
 }
+// hle_fontll.c sets these when it is part of the host (a test of this file alone leaves them NULL)
+void *(*dm_fontll_enter)(void *engine, const char *what);
+void (*dm_fontll_leave)(void *slot);
 HLE_FORCE("_ZN2nn6fontll18ScalableFontEngine8LoadFontEPcPKvjj", "shared font BFTTF allocation base → TTF payload; parsing and errors stay in the SDK", uint32_t, h_font_LoadFont, void *self, char *name, const void *data, unsigned index, unsigned capacity) {
     pthread_once(&font_load_once, font_load_init);
-    return font_load(self, name, font_payload(data), index, capacity);
+    const void *q = font_payload(data);
+    void *fe = dm_fontll_enter ? dm_fontll_enter(self, "LoadFont") : NULL;   // one thread at a time in an engine (hle_fontll.c)
+    uint32_t r = font_load(self, name, q, index, capacity);
+    if (fe) dm_fontll_leave(fe);
+    return r;
 }
 // A game sizes an engine's work memory for Nintendo's fonts, and the stand-in is far larger: Arial Unicode's 23 MB did not fit the 50 KB Mario Tennis Fever gives its second engine (nn::font's texture
 //   cache keeps one per glyph thread), so FSS_load_font ran out of memory (error 201), SetFont failed with 301, every lookup of the "?" glyph missed and nro0+0xaef8a8 crashed on a null pointer. An engine
@@ -140,7 +147,9 @@ HLE_FORCE("_ZN2nn6fontll18ScalableFontEngine10InitializeEPvj", "a work buffer th
         } else LOG("[RED] more than %d font engines with a small work buffer: this one keeps the game's", FONT_ENGINES);
         pthread_mutex_unlock(&font_mu);
     }
+    void *fe = dm_fontll_enter ? dm_fontll_enter(self, "Initialize") : NULL;   // one thread at a time in an engine (hle_fontll.c)
     init(self, buf, size);
+    if (fe) dm_fontll_leave(fe);
 }
 HLE_FORCE("_ZN2nn6fontll18ScalableFontEngine22GetPointerToWorkBufferEv", "the game's own buffer, also when the engine runs on host memory", void *, h_font_WorkBuffer, void *self) {
     static void *(*get)(void *);

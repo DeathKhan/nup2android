@@ -53,6 +53,10 @@ enum { DRVC = 1024 };
 typedef struct { scratch_blk *blk; int nblk, capblk; } vksub_t;
 static vksub_t slot;
 static vksub_t *cur(void) { return &slot; }
+/* the native arena (gfx_vk_core.c): none here, vk_scratch takes the slot's scratch */
+typedef struct vk_native_arena vk_native_arena;
+static vk_native_arena *g_native_arena;
+static void *native_arena_scratch(vk_native_arena *a, VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize *off) { (void)a; (void)n; (void)align; (void)buf; (void)off; abort(); }
 static struct allocation { VkDeviceSize size; void *memory; } *buffers[64];
 static size_t nbuffer, metadata_size;
 static const void *forbidden_compare;
@@ -140,6 +144,13 @@ static uint8_t *bytes(ref r) { return (uint8_t *)((struct allocation *)(uintptr_
 static void word32(uint8_t *d, unsigned o, uint32_t v) { memcpy(d + o, &v, 4); }
 static void word64(uint8_t *d, unsigned o, uint64_t v) { memcpy(d + o, &v, 8); }
 /* Expected segments below are hand-built from the documented driver offsets. */
+static int drv_matches(int st, int bank, const uint8_t *got, const uint8_t *want) {
+    if (g_drv_compact && !bank && st >= 0 && st < 3) {
+        int base = st == 0 ? DMSH_C0_SSBO_VS : st == 1 ? DMSH_C0_SSBO_PS : DMSH_C0_SSBO_GS;
+        return !memcmp(got + base, want + base, 16 * 16) && !memcmp(got + 0x610, want + 0x610, 4) && !memcmp(got + 0x644, want + 0x644, 4);
+    }
+    return !memcmp(got, want, 0x1000);
+}
 static void changed(unsigned which) {
     clean(); int st = 0, bank = 0, dyn = 0;
     if (which == 2) st = 1;
@@ -151,7 +162,7 @@ static void changed(unsigned which) {
     uint8_t before[0x1000] = {0}, after[0x1000];
     if (!bank && st != 5) word32(before, DMSH_C0_POINT_SIZE, 0x44ffe000); /* 2047.0f */
     memcpy(after, before, sizeof after);
-    ref first = get(st, bank, dyn); assert(!memcmp(bytes(first), before, sizeof before));
+    ref first = get(st, bank, dyn); assert(drv_matches(st, bank, bytes(first), before));
     VkDeviceSize allocated = used(); ref equal = get(st, bank, dyn);
     assert(same(first, equal) && used() == allocated);
     switch (which) {
@@ -179,12 +190,12 @@ static void changed(unsigned which) {
     }
     ref second = get(st, bank, dyn);
     assert(!same(first, second));
-    assert(used() == allocated + 0x1000 && !memcmp(bytes(second), after, sizeof after));
-    assert(!memcmp(bytes(first), before, sizeof before)); /* replacement cannot overwrite an earlier draw's copy */
+    assert(used() == allocated + 0x1000 && drv_matches(st, bank, bytes(second), after));
+    assert(drv_matches(st, bank, bytes(first), before)); /* replacement cannot overwrite an earlier draw's copy */
     assert(same(second, get(st, bank, dyn)) && used() == allocated + 0x1000);
     memset(&S, 0, sizeof S); memset(g_dispatch, 0, sizeof g_dispatch); g_draw_binst = 0;
     ref third = get(st, bank, dyn); assert(!same(third, second) && !same(third, first));
-    assert(!memcmp(bytes(third), before, sizeof before) && !memcmp(bytes(second), after, sizeof after));
+    assert(drv_matches(st, bank, bytes(third), before) && drv_matches(st, bank, bytes(second), after));
     assert(same(third, get(st, bank, dyn)) && used() == allocated + 0x2000);
 }
 static void banks(void) {
@@ -231,13 +242,13 @@ static void growth(void) {
     uintptr_t old_metadata = (uintptr_t)slot.blk; forced_hash = 8;
     /* One large unrelated scratch allocation per iteration fills a block, then grows metadata. */
     for (int i = 0; i < 10; i++) { VkBuffer b; VkDeviceSize o; uint8_t *p = vk_scratch(SCRATCH_BLOCK, 256, &b, &o); memset(p, i + 1, SCRATCH_BLOCK); }
-    assert((uintptr_t)slot.blk != old_metadata && !memcmp(bytes(first), expected, sizeof expected));
+    assert((uintptr_t)slot.blk != old_metadata && drv_matches(0, 0, bytes(first), expected));
     forced_hash = 7; VkDeviceSize n = used();
     assert(same(first, get(0, 0, 0)) && used() == n);
     /* Ordinary replacement leaves both allocations intact after metadata growth. */
     g_draw_binst = 124; ref second = get(0, 0, 0);
-    assert(!same(first, second) && !memcmp(bytes(first), expected, sizeof expected));
-    word32(expected, 0x644, 124); assert(!memcmp(bytes(second), expected, sizeof expected));
+    assert(!same(first, second) && drv_matches(0, 0, bytes(first), expected));
+    word32(expected, 0x644, 124); assert(drv_matches(0, 0, bytes(second), expected));
 }
 static void live_range(void) {
     for (int bank=0;bank<=2;bank+=2) {

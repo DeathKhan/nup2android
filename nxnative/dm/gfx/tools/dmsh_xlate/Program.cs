@@ -144,6 +144,21 @@ static class SwshXlate
         // Android can choose the exact scalar HMMA helper with warp-local shuffles.
         // Metal jobs omit this and retain the helper its native matrix rewrite expects.
         public bool QueryHostUseHmmaShuffle() => _job["hmma_shuffle"] is JsonValue v && (bool)v;
+        // Job "warp_native" (the Android chain, shader_vk.py WARP_NATIVE): REDUX as one native (clustered) subgroup reduction, SHFL of an immediate lane as a broadcast. Metal jobs omit it
+        public bool QueryHostUseWarpNative() => _job["warp_native"] is JsonValue v && (bool)v;
+        // Job "sb_fold" (the Android chain, shader_vk.py SB_FOLD; left out when off): an inline storage access at x + k takes the word ((x - base) >> 2) + k / 4 (IGpuAccessor.QueryHostStorageWordFold)
+        public bool QueryHostStorageWordFold() => _job["sb_fold"] is JsonValue v && (bool)v;
+        // Job "ast_propagate" false (the Android chain, shader_vk.py AST_PROPAGATE): no expression propagation in the AST optimizer (IGpuAccessor.QueryHostPropagateExpressions)
+        public bool QueryHostPropagateExpressions() => !(_job["ast_propagate"] is JsonValue v && !(bool)v);
+        // Job "record_arrays" (the Android chain, shader_vk.py RECORD_ARRAYS): handle arrays read by record indexed by record (BindlessToArray.RecordWindows). Metal jobs omit it
+        public bool QueryHostRecordArrays() => _job["record_arrays"] is JsonValue v && (bool)v;
+        // Job "record_window" [slot, shift, lowest byte offset, highest byte offset] (shader_vk.py, the profile's android_record_window)
+        public bool QueryHostRecordWindow(int slot, int shift, out int min, out int max)
+        {
+            min = max = 0;
+            if (_job["record_window"] is not JsonArray a || a.Count != 4 || (int)a[0] != slot || (int)a[1] != shift) return false;
+            min = (int)a[2]; max = (int)a[3]; return true;
+        }
         int Local(int i) => _job["local"] is JsonArray a && a.Count > i ? (int)a[i] : 1;
         public int QueryComputeLocalSizeX() => Local(0);
         public int QueryComputeLocalSizeY() => Local(1);

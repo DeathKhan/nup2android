@@ -126,6 +126,28 @@ namespace Ryujinx.Graphics.Shader.Translation
             return context.Add(Instruction.Barrier);
         }
 
+        // nxnative: a over the active lanes as one native subgroup reduction (op: 0 and, 1 or, 2 xor, 3 sum, 4 / 5 unsigned min / max, 6 / 7 signed min / max).
+        // cluster 32: over the active lanes of the caller's aligned 32 in a wider subgroup (a clustered reduction); 0: over the whole subgroup
+        public static Operand SubgroupReduce(this EmitterContext context, Operand a, int op, int cluster)
+        {
+            Operand dest = Local();
+
+            context.Add(new Operation(Instruction.SubgroupReduce, op | cluster << 8, dest, a));
+
+            return dest;
+        }
+
+        // nxnative: a of the subgroup's given lane, for every lane (SPIR-V OpGroupNonUniformBroadcast, whose lane must be a constant). Undefined when that lane
+        // is not active or the subgroup has no such lane
+        public static Operand SubgroupBroadcast(this EmitterContext context, Operand a, int lane)
+        {
+            Operand dest = Local();
+
+            context.Add(new Operation(Instruction.SubgroupBroadcast, lane, dest, a));
+
+            return dest;
+        }
+
         // nxnative: a barrier for the lanes of one subgroup (SPIR-V OpControlBarrier with subgroup scope; Metal simdgroup_barrier)
         public static Operand SubgroupBarrier(this EmitterContext context)
         {

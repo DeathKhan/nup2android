@@ -29,7 +29,7 @@ int dm_frame_cap_how(void) {
 int dm_frame_cap(void) { return atomic_load(&g_cap); }
 static _Atomic uint64_t g_seen, g_raised;   // the controller's readings, and those the cap lengthened (since the cap was last set)
 void dm_frame_cap_set(int fps) {
-    fps = fps == 60 || fps == 30 ? fps : 0;
+    fps = fps == 60 || fps == 40 || fps == 30 ? fps : 0;
     if (atomic_exchange(&g_cap, fps) == fps) return;
     atomic_store(&g_seen, 0); atomic_store(&g_raised, 0);
     if (!fps) LOG("[framecap] off: the game's own frame rate");
@@ -121,4 +121,29 @@ static void res_tick(void) {
         *v = want; o->wrote = want;
     }
 }
-__attribute__((constructor)) static void frame_cap_attach(void) { gate_obs_set(OBS_FRAME_CAP, cap_measure); gate_obs_set(OBS_RES_PARAM, res_param_made); }
+// OBS_SEAD_RATE (idea and site: Banana Native's fps_decouple, MIT): sead's frame-rate controller hands its framework a frame rate of 60 / present interval, an int, and
+// the game steps its world by 1 / that rate. Its only rates are 60, 30 and 20, so a scene whose frames take 18 ms falls to 30 fps. The gate sits on that division
+// (sdiv wN, wN, wM; the controller in xC): the dividend becomes rate x interval, where rate is what the host's frame step holds the frames at (nvn_fstep.h: the state page's
+// steady step at +0x28, in vsyncs, else its whole step at +0x20; 60 / step: 60, 40, 30, 24 or 20 fps with ticks of 1/120 s), or without a frame step the measured rate
+// with the rounding error carried on. So the game keeps its speed at any of them. The controller's longest interval (+4) is held at 1: the host paces the presents, and an
+// interval the game picked would only double its own waits. DM_FPS_DECOUPLE=0 (start-up): the game's own division and intervals
+static void sead_rate(uint64_t *r, int param) {
+    int n = param & 31, m = (param >> 5) & 31, c = (param >> 10) & 31; if (n > 28 || m > 28 || c > 28) return;
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_FPS_DECOUPLE"); on = !(e && !atoi(e)); if (!on) LOG("[framecap] the game's own frame rate steps (DM_FPS_DECOUPLE=0)"); }
+    if (!on) return;
+    int32_t interval = (int32_t)r[m]; if (interval < 1 || interval > 8) return;
+    uint64_t ctl = r[c];
+    if (ctl) { int32_t *lim = (int32_t *)(uintptr_t)ctl; static int told;
+        if (lim[0] >= 1 && lim[1] > 1 && lim[1] <= 8) { int was = lim[1]; dm_guest_write_prepare(&lim[1], 4); __atomic_store_n(&lim[1], 1, __ATOMIC_RELAXED);
+            if (!told++) LOG("[framecap] the game's frame-rate controller is held at interval 1 (its longest was %d): the host paces the frames and hands it their rate", was); } }
+    static uint64_t last; static double debt; static unsigned frames, hist[61]; uint64_t now = now_ns(); int rate = 0;
+    if (dm_fps_state) { float st; memcpy(&st, dm_fps_state + 0x28, sizeof st); uint32_t whole = __atomic_load_n((uint32_t *)(dm_fps_state + 0x20), __ATOMIC_RELAXED);
+        double v = st > 0.2f && st < 8 ? st : whole >= 1 && whole <= 6 ? whole : 0; if (v > 0) rate = (int)(60.0 / v + 0.5); }
+    if (!rate && last && now > last) { double want = (now - last) / 1e9 + debt; rate = want > 0 ? (int)(1.0 / want + 0.5) : 60; rate = rate < 10 ? 10 : rate > 60 ? 60 : rate;
+        debt = want - 1.0 / rate; if (debt > 1.0 / 60) debt = 0; if (debt < -1.0 / 60) debt = -1.0 / 60; }
+    last = now; if (rate < 10 || rate > 60) return;   // (the first frame, or none decided yet: the game's own 60 / interval)
+    r[n] = (uint32_t)(rate * interval);
+    hist[rate]++; if (++frames == 600) { char t[160]; int k = 0; for (int i = 10; i <= 60 && k < 140; i++) if (hist[i]) k += snprintf(t + k, sizeof t - (size_t)k, " %d fps x %u", i, hist[i]);
+        LOG("[framecap] rates handed to the game's frame-rate controller, last 600 frames:%s", t); frames = 0; memset(hist, 0, sizeof hist); }
+}
+__attribute__((constructor)) static void frame_cap_attach(void) { gate_obs_set(OBS_SEAD_RATE, sead_rate); gate_obs_set(OBS_FRAME_CAP, cap_measure); gate_obs_set(OBS_RES_PARAM, res_param_made); }

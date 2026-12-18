@@ -24,6 +24,16 @@ typedef struct { uint64_t lo, hi; } pool_ent;
 static pool_ent *g_pools; static int g_npool, g_poolcap;
 static pthread_rwlock_t g_pool_mu = PTHREAD_RWLOCK_INITIALIZER;
 void mtl_pool_addressed(const void *mem, uint64_t size) { (void)mem; (void)size; }   // (the Vulkan backend's is in gfx_vk_core.c: lazy pools)
+void mtl_nat_begin(const void *cmd) { (void)cmd; }
+void mtl_nat_end(const void *cmd) { (void)cmd; }
+uint32_t mtl_nat_gen(void) { return 0; }
+int mtl_nat_on(void) { return 0; }
+int mtl_nat_binds(const void *cmd, uint32_t *w, uint32_t cap, uint32_t *nbinds, uint32_t *dwords, void *chk, uint32_t *nchk) { (void)chk; (void)nchk; (void)cmd; (void)w; (void)cap; (void)nbinds; (void)dwords; return 0; }
+void mtl_nat_ubo(const void *cmd, int stage, int index, uint64_t addr, uint64_t size) { (void)cmd; (void)stage; (void)index; (void)addr; (void)size; }
+void mtl_nat_vbuf(const void *cmd, int index, uint64_t addr, uint64_t size) { (void)cmd; (void)index; (void)addr; (void)size; }
+void mtl_nat_prog(const void *cmd, const void *prog, int stages) { (void)cmd; (void)prog; (void)stages; }
+uint32_t mtl_nat_draw(const void *cmd, int plain, int indexed, int prim, int itype, uint32_t count, uint32_t instances, uint32_t first, int32_t base_vertex, uint32_t base_instance, uint64_t ibuf, uint32_t *w, uint32_t cap, uint32_t *nbinds, uint32_t *init_at, void *chk, uint32_t *nchk) {
+    (void)init_at; (void)chk; (void)nchk; (void)cmd; (void)plain; (void)indexed; (void)prim; (void)itype; (void)count; (void)instances; (void)first; (void)base_vertex; (void)base_instance; (void)ibuf; (void)w; (void)cap; (void)nbinds; return 0; }
 void mtl_pool_add(const void *mem, uint64_t size) {
     pthread_rwlock_wrlock(&g_pool_mu);
     if (g_npool == g_poolcap) { g_poolcap = g_poolcap ? 2 * g_poolcap : 256; g_pools = realloc(g_pools, g_poolcap * sizeof *g_pools); }

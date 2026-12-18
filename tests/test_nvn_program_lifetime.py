@@ -27,7 +27,7 @@ class ProgramLifetime(unittest.TestCase):
     def test_queued_finalize_and_replacement(self):
         source = (ROOT / 'nxnative/dm/gfx/nvn/hle_nvn.c').read_text(encoding='utf-8')
         parts = {
-            'WAIT': function(source, 'static int job_wait('),
+            'WAIT': function(source, 'static int job_wait(uint64_t id, uint64_t timeout_ns) {'),
             'DRAIN': function(source, 'static void nvn_drain(void) {'),
             'FINALIZE': function(source, 'NVN(nvnProgramFinalize,'),
             'SET': function(source, 'NVN(nvnProgramSetShaders,'),
@@ -44,6 +44,11 @@ class ProgramLifetime(unittest.TestCase):
         parts['CTLDEFS'] = '\n'.join(l for l in obj.splitlines() if l.startswith(('enum { CTL_CHUNK', '#define CTL_', 'static inline uint64_t ctl_e(', 'static inline unsigned ctl_kind(',
                                                                                   'static inline const uint8_t *ctl_addr(', 'static inline uint64_t ctl_len(', 'static inline size_t ctl_chunk_bytes(')))
         code = r'''
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wunused-but-set-global"
+#pragma clang diagnostic ignored "-Wself-assign"
+#endif
 #include <assert.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -66,7 +71,7 @@ typedef prog_t NVNprogram;
 typedef struct { uint8_t key[6][8],ok; } prog_keys_t;
 typedef struct { const prog_t *prog; int32_t stages; } p_bind_program;
 typedef struct { uint32_t op,size; } op_hdr;
-enum { OP_END,OP_JUMP,OP_CALL,OP_BIND_PROGRAM };
+enum { OP_END,OP_JUMP,OP_CALL,OP_BIND_PROGRAM,OP_NATIVE_HINT };
 CTLDEFS
 #define REC_EXPAND_MAX 64
 static int rec_compact(uint32_t op){(void)op;return 0;}

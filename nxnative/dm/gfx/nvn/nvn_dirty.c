@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <mach/mach_time.h>
 #include <sched.h>
+#include "range_index.h"
 
 // Order of page state and mprotect: the side changing protection first sets the state to BUSY and sets the final state only after mprotect has landed; other threads wait when they see BUSY.
 //   set read-only: NONE -> BUSY -> mprotect(read-only) -> PROT; unprotect: PROT -> BUSY -> mprotect(writable) -> NONE.
@@ -82,10 +83,29 @@ static int busy_wait(range_t *r, uintptr_t p) {
 }
 static int live_at(int i) { return atomic_load_explicit(&rg(i)->live, memory_order_acquire); }
 // The registered range that holds all of [a, a+len) (used for a texture's tracking / protection / dirty check)
+// The live ranges sorted by base (range_index.h, droidplay 6f51e15d), kept per thread and made again when g_rgen has moved: a host write the remembered sets miss
+// (prep_write) and a span the one-range memo misses (find_span) look their ranges up there instead of walking every one (Ocarina of Time registers about 4,500 ranges).
+// Never made from the fault handler (it allocates): on_fault walks. A range registered since the index was made holds nothing protected or stamped yet
+static _Atomic uint64_t g_rgen = 1;   // registrations and retirements so far, + 1 (nvn_dirty_add_range, nvn_dirty_remove_range)
+static __thread ri_t t_ri;
+static int ri_build(ri_t *x, uint64_t gen) {   // 0: no memory (the caller walks every range)
+    int n = atomic_load(&g_nr);
+    if (!ri_reserve(x, n)) return 0;
+    for (int i = 0; i < n; i++) if (live_at(i)) { range_t *r = rg(i); ri_add(x, r->base, r->end, i); }
+    ri_sort(x); x->gen = gen; return 1;
+}
+static ri_t *ri_now(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_DIRTY_INDEX"); on = !(e && *e == '0'); }   // DM_DIRTY_INDEX=0 (start-up): every range walked, as before
+    if (!on) return NULL; uint64_t gen = atomic_load_explicit(&g_rgen, memory_order_acquire); ri_t *x = &t_ri; return x->gen == gen || ri_build(x, gen) ? x : NULL; }
 static _Atomic int g_span_last;   // the last range found: looks come in runs over one pool, and a scan of Mario Kart World's 5,000 pools per look took a quarter of its submit thread's time
 static range_t *find_span(uintptr_t a, size_t len) {
     int n = atomic_load(&g_nr), k = atomic_load_explicit(&g_span_last, memory_order_relaxed);
     if (k < n) { range_t *r = rg(k); if (live_at(k) && a >= r->base && a + len <= r->end) return r; }
+    const ri_t *x = ri_now();
+    if (x) {
+        for (int j = ri_first(x, a); j < x->n && x->e[j].lo <= a; j++) { int i = x->e[j].idx; range_t *r = rg(i);
+            if (live_at(i) && a >= r->base && a + len <= r->end) { atomic_store_explicit(&g_span_last, i, memory_order_relaxed); return r; } }
+        return NULL;
+    }
     for (int i = 0; i < n; i++) { range_t *r = rg(i); if (live_at(i) && a >= r->base && a + len <= r->end) { atomic_store_explicit(&g_span_last, i, memory_order_relaxed); return r; } }
     return NULL;
 }
@@ -132,7 +152,26 @@ static int frozen_wait(uintptr_t a) {   // 1 = waited on a frozen range holding 
     }
 }
 void nvn_dirty_freeze(const void *addr, size_t len) { atomic_store(&g_frz_lo, (uintptr_t)addr); atomic_store(&g_frz_hi, (uintptr_t)addr + len); }
-void nvn_dirty_unfreeze(void) { atomic_store(&g_frz_hi, 0); atomic_store(&g_frz_lo, 0); }
+// The last ranges unfrozen: a write that faulted while its range was frozen may reach this handler only after the unfreeze (the backing thread finished in between),
+// when frozen_wait no longer sees it. Before, such a fault fell through to the crash handler: Animal Crossing: New Horizons with DM_NVN_ASYNC=1, once in about ten
+// launches ~9 s in, the main thread's cmd_alloc writing a record header into command memory in a pool the replay thread was backing (SIGSEGV in a read-only page of a
+// range that had just become the new, writable mapping). Such a write is now re-executed; a write that faults again and again at one address is not ours after all
+enum { FRZ_RECENT = 8 };
+static _Atomic uintptr_t g_frz_rlo[FRZ_RECENT], g_frz_rhi[FRZ_RECENT]; static _Atomic unsigned g_frz_rn;
+void nvn_dirty_unfreeze(void) {
+    uintptr_t lo = atomic_load(&g_frz_lo), hi = atomic_load(&g_frz_hi); unsigned k = atomic_fetch_add(&g_frz_rn, 1) % FRZ_RECENT;
+    atomic_store(&g_frz_rhi[k], 0); atomic_store(&g_frz_rlo[k], lo); atomic_store(&g_frz_rhi[k], hi);
+    atomic_store(&g_frz_hi, 0); atomic_store(&g_frz_lo, 0);
+}
+static __thread uintptr_t t_frz_addr; static __thread unsigned t_frz_tries;
+static int frozen_recent(uintptr_t a) {   // 1 = a lies in a range unfrozen lately and has not faulted there over and over: re-execute
+    int in = 0; for (int k = 0; k < FRZ_RECENT && !in; k++) { uintptr_t hi = atomic_load(&g_frz_rhi[k]), lo = atomic_load(&g_frz_rlo[k]); in = a >= lo && a < hi; }
+    if (!in) return 0;
+    if (t_frz_addr != a) { t_frz_addr = a; t_frz_tries = 0; }
+    if (++t_frz_tries > 64) return 0;
+    if (t_frz_tries == 1) { static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("dirty-page tracking: a write to %p faulted while its range was being remapped and is made again (seen once a run)", (void *)a); }
+    sched_yield(); return 1;
+}
 static int on_fault(void *addr, int is_write, void *uc) {
     (void)uc;
     if (!is_write) return 0;
@@ -148,7 +187,7 @@ static int on_fault(void *addr, int is_write, void *uc) {
         // mprotect failed, a faulting write was never let through, and the game hung (or an UnmapPhysicalMemory failed with ENOMEM)
         if (sp) { uintptr_t q = sp - 1; while (q < r->cap && q < ((r->end - r->base) >> g_shift) && atomic_load(&r->span[q]) == sp) q++; if (q > sp - 1) release_pages(r, sp - 1, q - 1, &g_faults); }
     }
-    return ours;
+    return ours || frozen_recent(a);
 }
 // Unprotect pages p..q of a range with one mprotect per run of protected pages (a host write over a whole texture, e.g. WriteTexels, used to make one system call per 16 KB page:
 // Link's Awakening, about 275 a frame). Pages another thread is changing are handled one by one after the run so far is finished, so no BUSY page is held while waiting
@@ -187,7 +226,6 @@ static void release_range(const void *addr, size_t len, _Atomic uint64_t *count)
 // 16 bytes each at the next address of one pool (about 30 ms a frame on that thread, which then retired chunks slower than the GPU finished them, and the GPU went idle between them).
 // A page's ranges change only at a registration or a retirement, and a range registered since has no protected page yet, so a set remembered before it is still right to release.
 // (A frozen range: the host's write waits for its mapping first)
-static _Atomic uint64_t g_rgen = 1;   // registrations and retirements so far, + 1 (nvn_dirty_add_range, nvn_dirty_remove_range)
 enum { PW_MAX = 4, PW_N = 32 };   // ranges a page can be in (adjacent pools share their rounded boundary pages; more are not remembered); page spans remembered, by their first page
 typedef struct { uint64_t gen; uintptr_t lo, hi; int n, idx[PW_MAX]; } pw_t;
 static __thread pw_t t_pw[PW_N];
@@ -199,8 +237,10 @@ static void prep_write(void *addr, size_t len) {
     pw_t *c = &t_pw[(lo >> g_shift) % PW_N];
     int n = atomic_load(&g_nr), cached = c->gen == gen && lo >= c->lo && hi <= c->hi;
     if (!cached) { c->gen = gen; c->lo = lo; c->hi = hi; c->n = 0; }
-    for (int k = 0; k < (cached ? c->n : n); k++) {
-        int i = cached ? c->idx[k] : k; range_t *r = rg(i);
+    ri_t *x = cached ? NULL : ri_now(); int ix = x != NULL;   // the walk goes through the index, from its first entry that can reach lo
+    for (int k = cached ? 0 : ix ? ri_first(x, lo) : 0; k < (cached ? c->n : ix ? x->n : n); k++) {
+        if (ix && x->e[k].lo >= hi) break;   // (sorted by base: no later entry reaches the write)
+        int i = cached ? c->idx[k] : ix ? x->e[k].idx : k; range_t *r = rg(i);
         if (!live_at(i) || hi <= r->base || lo >= r->end) continue;   // (base and end are page-aligned: the pages overlap when the bytes do)
         if (!cached) { if (c->n < PW_MAX) c->idx[c->n++] = i; else c->gen = 0; }
         uintptr_t l = a > r->base ? a : r->base, h = e < r->end ? e : r->end;

@@ -22,7 +22,7 @@ class SquareUpscaler(unittest.TestCase):
             c, exe = Path(folder) / "check.c", Path(folder) / "check"
             c.write_text(code, encoding='utf-8')
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
-                "-Wno-missing-field-initializers", "-Wno-unused-variable", "-Wno-unused-function",
+                "-Wno-missing-field-initializers", "-Wno-unused-variable", "-Wno-unused-function", "-Wno-misleading-indentation", "-Wno-missing-braces",
                 "-fsanitize=address,undefined", "-I" + str(ROOT / "nxnative/dm/third_party/vulkan-headers/include"),
                 str(c), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True, timeout=15)
@@ -44,7 +44,13 @@ class SquareUpscaler(unittest.TestCase):
             subprocess.run([str(p/"math")],check=True,timeout=10)
 
 PREAMBLE = r"""
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wunused-but-set-global"
+#pragma clang diagnostic ignored "-Wself-assign"
+#endif
 #include <vulkan/vulkan_core.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <assert.h>
@@ -53,8 +59,12 @@ PREAMBLE = r"""
 #define H(t,n) ((t)(uintptr_t)(n))
 typedef struct {VkImage img;VkFormat fmt;VkImageAspectFlags aspect;VkImageUsageFlags usage;VkImageViewType vtype;
  uint32_t w,h,d,levels,layers,samples;int gpu_w;} vkimg_t;
-static struct {VkDevice dev;VkPhysicalDevice pd;VkPipelineCache pcache;struct {VkPhysicalDeviceLimits limits;} props;} V;
+static struct {VkDevice dev;VkPhysicalDevice pd;VkPipelineCache pcache;int has_dynrender;struct {VkPhysicalDeviceLimits limits;} props;} V;
 static const uint32_t upscale_square_comp_spv[]={0x07230203};
+static const uint32_t upscale_sgsr_comp_spv[]={0x07230203};
+static const uint32_t upscale_square_vert_spv[]={0x07230203};
+static const uint32_t upscale_square_frag_spv[]={0x07230203};
+static const uint32_t upscale_square_exact_frag_spv[]={0x07230203};
 static uint32_t pic_w=1920,pic_h=1080;static int fail_image;
 static int phase, fail_set; static VkImageView source_view; static unsigned next_image=1,next_set=1,sets,dispatches,blits,registered,deferred_images,deferred_views;
 static unsigned set_written[256];static VkFormat image_format[1024];static VkImageBlit last_blit;
@@ -139,6 +149,36 @@ static VkResult create_sampler(VkDevice d,const VkSamplerCreateInfo *i,const VkA
  *s=H(VkSampler,1);return VK_SUCCESS;
 }
 #define vkCreateSampler create_sampler
+static uint64_t mtl_last_fence(void){return 1;}
+static uint64_t vk_fence_done(void){return 1;}
+static VkResult create_gpipe(VkDevice d,VkPipelineCache c,uint32_t n,const VkGraphicsPipelineCreateInfo *i,const VkAllocationCallbacks *a,VkPipeline *out){(void)d;(void)c;(void)n;(void)i;(void)a;*out=H(VkPipeline,2);return VK_SUCCESS;}
+static VkResult create_buf(VkDevice d,const VkBufferCreateInfo *i,const VkAllocationCallbacks *a,VkBuffer *out){(void)d;(void)i;(void)a;*out=H(VkBuffer,1);return VK_SUCCESS;}
+static void buf_req(VkDevice d,VkBuffer b,VkMemoryRequirements *r){(void)d;(void)b;*r=(VkMemoryRequirements){.size=4096,.alignment=256,.memoryTypeBits=1};}
+static VkResult bind_buf(VkDevice d,VkBuffer b,VkDeviceMemory m,VkDeviceSize o){(void)d;(void)b;(void)m;(void)o;return VK_SUCCESS;}
+static VkResult map_mem(VkDevice d,VkDeviceMemory m,VkDeviceSize o,VkDeviceSize sz,VkMemoryMapFlags f,void **p){(void)d;(void)m;(void)o;(void)sz;(void)f;*p=NULL;return VK_ERROR_UNKNOWN;}
+static void unmap_mem(VkDevice d,VkDeviceMemory m){(void)d;(void)m;}
+static void destroy_buf(VkDevice d,VkBuffer b,const VkAllocationCallbacks *a){(void)d;(void)b;(void)a;}
+static void copy_img_buf(VkCommandBuffer cb,VkImage i,VkImageLayout l,VkBuffer b,uint32_t n,const VkBufferImageCopy *r){(void)cb;(void)i;(void)l;(void)b;(void)n;(void)r;}
+static void begin_rend(VkCommandBuffer cb,const VkRenderingInfo *ri){(void)cb;(void)ri;}
+static void end_rend(VkCommandBuffer cb){(void)cb;}
+static void set_vp(VkCommandBuffer cb,uint32_t f,uint32_t n,const VkViewport *v){(void)cb;(void)f;(void)n;(void)v;}
+static void set_sc(VkCommandBuffer cb,uint32_t f,uint32_t n,const VkRect2D *r){(void)cb;(void)f;(void)n;(void)r;}
+static void draw_cmd(VkCommandBuffer cb,uint32_t vc,uint32_t ic,uint32_t fv,uint32_t fi){(void)cb;(void)vc;(void)ic;(void)fv;(void)fi;}
+#define vkCreateGraphicsPipelines create_gpipe
+#define vkCreateBuffer create_buf
+#define vkGetBufferMemoryRequirements buf_req
+#define vkBindBufferMemory bind_buf
+#define vkMapMemory map_mem
+#define vkUnmapMemory unmap_mem
+#define vkDestroyBuffer destroy_buf
+#define vkCmdCopyImageToBuffer copy_img_buf
+#define vkCmdBeginRendering begin_rend
+#define vkCmdEndRendering end_rend
+#define vkCmdSetViewport set_vp
+#define vkCmdSetScissor set_sc
+#define vkCmdDraw draw_cmd
+static VkResult dev_wait_idle(VkDevice d){(void)d;return VK_SUCCESS;}
+#define vkDeviceWaitIdle dev_wait_idle
 """
 MAIN = r"""
 int main(void) {
@@ -150,32 +190,32 @@ int main(void) {
  source_view=H(VkImageView,777);pic_w=out.w;pic_h=out.h;
  VkImageBlit r={.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.srcOffsets={{0,0,0},{1440,810,1}},
  .dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.dstOffsets={{0,0,0},{1920,1080,1}}};
- for(int i=0;i<12;i++)assert(vk_upscale_square(&in,source_view,&out,&r));
+ for(int i=0;i<12;i++)assert(vk_upscale_square(&in,source_view,&out,VK_NULL_HANDLE,&r));
  assert(dispatches==12&&sets==12&&blits==12&&registered==1&&out.gpu_w&&next_image==2);
  assert(pcache_changes==1); // the one pipeline build marked the pipeline cache for saving
  VkImage old=g_square.image.img;unsigned old_sets=sets,old_dispatch=dispatches,old_blits=blits;
- r.srcOffsets[0].x=1;assert(!vk_upscale_square(&in,source_view,&out,&r));r.srcOffsets[0].x=0;
- r.srcOffsets[1].x=1439;assert(!vk_upscale_square(&in,source_view,&out,&r));r.srcOffsets[1].x=1440;
- r.dstSubresource.layerCount=2;assert(!vk_upscale_square(&in,source_view,&out,&r));r.dstSubresource.layerCount=1;
- r.srcSubresource.mipLevel=32;assert(!vk_upscale_square(&in,source_view,&out,&r));r.srcSubresource.mipLevel=0;
- in.samples=4;assert(!vk_upscale_square(&in,source_view,&out,&r));in.samples=1;
- in.usage=0;assert(!vk_upscale_square(&in,source_view,&out,&r));in.usage=VK_IMAGE_USAGE_SAMPLED_BIT;
- out.fmt=VK_FORMAT_R8G8B8A8_SRGB;assert(!vk_upscale_square(&in,source_view,&out,&r));out.fmt=VK_FORMAT_B10G11R11_UFLOAT_PACK32;
- out.img=in.img;assert(!vk_upscale_square(&in,source_view,&out,&r));out.img=H(VkImage,501);
- assert(!vk_upscale_square(&in,VK_NULL_HANDLE,&out,&r));
- V.props.limits.maxComputeWorkGroupCount[0]=1;assert(!vk_upscale_square(&in,source_view,&out,&r));V.props.limits.maxComputeWorkGroupCount[0]=65535;
+ r.srcOffsets[0].x=1;assert(!vk_upscale_square(&in,source_view,&out,VK_NULL_HANDLE,&r));r.srcOffsets[0].x=0;
+ r.srcOffsets[1].x=1439;assert(!vk_upscale_square(&in,source_view,&out,VK_NULL_HANDLE,&r));r.srcOffsets[1].x=1440;
+ r.dstSubresource.layerCount=2;assert(!vk_upscale_square(&in,source_view,&out,VK_NULL_HANDLE,&r));r.dstSubresource.layerCount=1;
+ r.srcSubresource.mipLevel=32;assert(!vk_upscale_square(&in,source_view,&out,VK_NULL_HANDLE,&r));r.srcSubresource.mipLevel=0;
+ in.samples=4;assert(!vk_upscale_square(&in,source_view,&out,VK_NULL_HANDLE,&r));in.samples=1;
+ in.usage=0;assert(!vk_upscale_square(&in,source_view,&out,VK_NULL_HANDLE,&r));in.usage=VK_IMAGE_USAGE_SAMPLED_BIT;
+ out.fmt=VK_FORMAT_R8G8B8A8_SRGB;assert(!vk_upscale_square(&in,source_view,&out,VK_NULL_HANDLE,&r));out.fmt=VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+ out.img=in.img;assert(!vk_upscale_square(&in,source_view,&out,VK_NULL_HANDLE,&r));out.img=H(VkImage,501);
+ assert(!vk_upscale_square(&in,VK_NULL_HANDLE,&out,VK_NULL_HANDLE,&r));
+ V.props.limits.maxComputeWorkGroupCount[0]=1;assert(!vk_upscale_square(&in,source_view,&out,VK_NULL_HANDLE,&r));V.props.limits.maxComputeWorkGroupCount[0]=65535;
  assert(sets==old_sets&&dispatches==old_dispatch&&blits==old_blits);
  // A selected array mip has its own full extent; the conversion intermediate always starts at mip/layer zero.
  in.vtype=out.vtype=VK_IMAGE_VIEW_TYPE_2D_ARRAY;in.levels=out.levels=3;in.layers=out.layers=2;
  in.w*=2;in.h*=2;out.w*=2;out.h*=2;r.srcSubresource.mipLevel=r.dstSubresource.mipLevel=1;
  r.srcSubresource.baseArrayLayer=r.dstSubresource.baseArrayLayer=1;
- assert(vk_upscale_square(&in,source_view,&out,&r));
+ assert(vk_upscale_square(&in,source_view,&out,VK_NULL_HANDLE,&r));
  assert(last_blit.srcSubresource.mipLevel==0&&last_blit.srcSubresource.baseArrayLayer==0&&last_blit.dstSubresource.mipLevel==1&&last_blit.dstSubresource.baseArrayLayer==1);
  // Failed allocation leaves the prior image and all recorded output untouched.
  out.w=4096;out.h=2304;pic_w=2048;pic_h=1152;r.dstOffsets[1]=(VkOffset3D){2048,1152,1};old_sets=sets;
- fail_image=1;assert(!vk_upscale_square(&in,source_view,&out,&r)&&g_square.image.img==old&&sets==old_sets);fail_image=0;
- assert(vk_upscale_square(&in,source_view,&out,&r)&&g_square.image.img!=old&&deferred_views==1&&deferred_images==1);
- fail_set=1;old_dispatch=dispatches;old_blits=blits;assert(!vk_upscale_square(&in,source_view,&out,&r)&&dispatches==old_dispatch&&blits==old_blits);fail_set=0;
+ fail_image=1;assert(!vk_upscale_square(&in,source_view,&out,VK_NULL_HANDLE,&r)&&g_square.image.img==old&&sets==old_sets);fail_image=0;
+ assert(vk_upscale_square(&in,source_view,&out,VK_NULL_HANDLE,&r)&&g_square.image.img!=old&&deferred_views==1&&deferred_images==1);
+ fail_set=1;old_dispatch=dispatches;old_blits=blits;assert(!vk_upscale_square(&in,source_view,&out,VK_NULL_HANDLE,&r)&&dispatches==old_dispatch&&blits==old_blits);fail_set=0;
  // Only explicit, well-formed metadata selects the transfer; malformed tails invalidate the entire list.
  unsetenv("DM_VK_UPSCALER_SQUARE_CS");g_square_count=-1;assert(!vk_upscale_square_key(0xfa3033d05c0a41d6ULL));
  setenv("DM_VK_UPSCALER_SQUARE_CS","fa3033d05c0a41d6,0000000000000001",1);g_square_count=-1;

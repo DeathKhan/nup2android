@@ -62,6 +62,7 @@ static void vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice pd,VkFormat f,V
  p->optimalTilingFeatures=VK_FORMAT_FEATURE_BLIT_SRC_BIT|VK_FORMAT_FEATURE_BLIT_DST_BIT|(ok?VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT:0);
 }
 static void vk_end_pass_land(void){pass_open=0;ended++;}
+static void native_image_resize(vkimg_t *im,uint64_t bytes){(void)im;(void)bytes;}   // native image pin accounting (gfx_vk_tex.c): not this test's
 static vkimg_t *img_new(const tex_t *t,const vkfmt_t *f,VkImageUsageFlags extra,VkFormat storage_format){
  assert(!pass_open&&t->d.format==63&&t->d.flags==0&&f==&format&&extra==VK_IMAGE_USAGE_STORAGE_BIT);allocations++;
  if(alloc_fail)return NULL;

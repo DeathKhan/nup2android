@@ -101,6 +101,7 @@ typedef struct {
                                          // for the next record, so that the game's control-memory callback never runs inside its own command-memory callback (hle_nvn.c ctl_push)
     uint8_t *ctl_list;                   // The recording's first control entry once written: its handle (NULL before)
     uint8_t *chunk;                      // Start of the recording's piece of records in the current segment not yet in a CTL_CHUNK entry (NULL = none open)
+    void *native_builder; // Owned recording graph builder.
 } cmd_t;                                                                                   FITS(cmd_t, NVNcommandBuffer);
 
 // ---------- State objects (defaults follow the NVN / GL defaults) ----------
@@ -175,7 +176,7 @@ enum {
     OP_BIND_PROGRAM, OP_BIND_STATE, OP_BIND_VATTR, OP_BIND_VSTREAM, OP_BIND_VBUF,
     OP_BIND_UBO, OP_BIND_SSBO, OP_BIND_TEX, OP_BIND_SAMP,
     OP_STENCIL, OP_POLY_OFFSET, OP_DRAW, OP_DRAW_IDX, OP_DISPATCH, OP_BARRIER,
-    OP_SET_TEX_POOL, OP_SET_SAMP_POOL, OP_COPY_B2T, OP_COPY_STRIDE, OP_BLEND_COLOR, OP_COPY_T2B, OP_BIND_IMG, OP_COPY_T2T, OP_RESET_COUNTER, OP_CLEAR_TEX, OP_CLEAR_BUF, OP_DEPTH_CLAMP, OP_RENDER_COND, OP_FENCE_SYNC, OP_TF_BIND, OP_TF_STATE, OP_RAST_DISCARD, OP_VP_SWIZZLE, OP_BIND_TEX1, OP_PRIM_RESTART, OP_BIND_UBO_SMALL, OP_BIND_VBUF1, OP_DRAW_TEX, OP_ALPHA_REF, OP_PUSH_CONST, OP_DLSS, OP_MULTI_DRAW, OP_DRAW_TF, OP_WAIT_EVENT, OP_WAIT_SYNC, OP_COUNT_
+    OP_SET_TEX_POOL, OP_SET_SAMP_POOL, OP_COPY_B2T, OP_COPY_STRIDE, OP_BLEND_COLOR, OP_COPY_T2B, OP_BIND_IMG, OP_COPY_T2T, OP_RESET_COUNTER, OP_CLEAR_TEX, OP_CLEAR_BUF, OP_DEPTH_CLAMP, OP_RENDER_COND, OP_FENCE_SYNC, OP_TF_BIND, OP_TF_STATE, OP_RAST_DISCARD, OP_VP_SWIZZLE, OP_BIND_TEX1, OP_PRIM_RESTART, OP_BIND_UBO_SMALL, OP_BIND_VBUF1, OP_DRAW_TEX, OP_ALPHA_REF, OP_PUSH_CONST, OP_DLSS, OP_MULTI_DRAW, OP_DRAW_TF, OP_WAIT_EVENT, OP_WAIT_SYNC, OP_NATIVE_HINT, OP_COUNT_
 };
 // Payload (immediately follows op_hdr)
 typedef struct {
@@ -183,6 +184,21 @@ typedef struct {
     int64_t stride;
     int32_t max, prim, itype;  // itype is -1 for DrawArrays
 } p_multi_draw;
+// OP_NATIVE_HINT, in front of a draw record (Android, nx2android's Turnip; hle_nvn.c rec_draw / rec_draw_idx): the draw's own GPU packets, written when it was
+// recorded (gfx_vk_exec.c mtl_nat_draw) and kept here, with the recording: their words, and how many buffer binds they stand for (every uniform and vertex buffer
+// bound in this recording since its last draw, or its start, or its last call of other commands)
+// init_at: where in them the draw's first word is (the driver sets its geometry stage bit from the program bound at replay); NATIVE_BINDS_ONLY: no draw, the
+// buffers a recording had bound when it called other commands or ended, for the draw that comes next from another recording
+#define NATIVE_BINDS_ONLY 0xffffffffu
+// gen: the memory pools' generation the words were written under (vk_pool_gen): their buffer addresses hold while it does. nchk: the bound values the words were
+// written for (kind 0 a uniform buffer of stage st register reg, 1 a vertex buffer of stream reg), after which the words come. Only the replay's copy of a
+// submission holds these records (hle_nvn.c sub_flat joins them in from the host's table): the game's command memory is as NVN's
+// (kind 2: the draw itself: st its primitive, reg 1 + its index type (0 none), a its index buffer, n its count | first << 32; kind 3: a its base vertex, n its
+// base instance | instances << 32)
+typedef struct { uint8_t kind, st, reg, pad; uint32_t pad2; uint64_t a, n; } nat_chk;
+typedef struct { uint32_t dwords, nbinds, init_at, gen, nchk, pad; uint8_t data[]; } p_native_hint;   // data: nchk nat_chk, then dwords words
+static inline const nat_chk *nat_hint_chk(const p_native_hint *h) { return (const nat_chk *)(const void *)h->data; }
+static inline const uint32_t *nat_hint_words(const p_native_hint *h) { return (const uint32_t *)(const void *)(h->data + sizeof(nat_chk) * h->nchk); }
 typedef struct { int32_t n; const tex_t *color[8]; view_t cview[8]; uint8_t has_cview[8]; const tex_t *depth; view_t dview; uint8_t has_dview; } p_set_rt;
 typedef struct { int32_t index, mask; float rgba[4]; } p_clear_color;
 typedef struct { uint64_t h; NVNdrawTextureRegion d, s; } p_draw_tex;   // nvnCommandBufferDrawTexture: texture handle, destination (pixels) and source (texels) regions

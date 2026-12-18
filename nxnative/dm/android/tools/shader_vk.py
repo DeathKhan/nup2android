@@ -44,6 +44,7 @@ import dmsh_ampere, dmsh_meshstage    # noqa: E402  NVN2 (Switch 2) control sect
 import shader_pvgs                    # noqa: E402  the pass-through geometry shader of a fragment shader with per-vertex inputs (per_vertex = gs)
 import shader_meshwrap                # noqa: E402  task / mesh kernels wrapped for the compute emulation, and their pass-through vertex shaders
 import shader_padwave                 # noqa: E402  32-lane compute workgroups padded to 64 lanes for a 64-lane-wave GPU (android_pad_wave)
+import shader_cspack                  # noqa: E402  two 32-lane compute workgroups without barriers in one 64-lane workgroup (android_cs_pack)
 from shader_split import glslc_stage   # the package reader also recognizes headerless compute code
 
 ap = argparse.ArgumentParser()
@@ -74,16 +75,53 @@ SUBGROUP = int(GAME.get("android_subgroup_size", "128"))
 # android_pad_wave 32 (game.tsv): compute kernels of LocalSize 32xNx1 that use subgroup operations are padded to 64xNx1 (shader_padwave.py; see the header). Ocarina of Time's
 # NDVE kernels: Qualcomm's 512.800.72 compiler returns VK_ERROR_UNKNOWN (or throws std::bad_alloc) for them at 32 lanes and compiles the same code at 64. 0 (the default): off
 PAD_WAVE = int(GAME.get('android_pad_wave', '0'), 0)
+# android_cs_pack 1 (game.tsv; DMSH_CS_PACK=0/1 overrides it at port time): compute kernels of LocalSize 32 1 1 without barriers or shared memory run two of the game's
+# workgroups in one 64-lane workgroup (shader_cspack.py; the dispatch is the game's own, the halves past it return at once). 0 (the default): as translated
+CS_PACK = int(os.environ.get('DMSH_CS_PACK') or GAME.get('android_cs_pack', '0'), 0)
+# DMSH_MESH_FW=0 (port time): no firmware form of the mesh kernels (shader_meshwrap.wrap fw=True: nx2android's Turnip draws them through the Adreno 830's firmware mesh path)
+MESH_FW = os.environ.get('DMSH_MESH_FW', '1') != '0'
 if PAD_WAVE not in (0, 32): sys.exit(f'android_pad_wave {PAD_WAVE}: 32 (padded to 64) or 0')
 # Exact HMMA operand exchange without shared-memory barriers. Explicit per-job
 # selection preserves Metal's native matrix rewrite; opt-in until device A/B completes.
 HMMA_SHUFFLE = os.environ.get('DMSH_HMMA_SHUFFLE', '0') == '1'
+# android_warp_native clustered (game.tsv; DMSH_WARP_NATIVE=0/1 overrides it at port time): warp operations in the device's own subgroup forms (Program.cs
+# QueryHostUseWarpNative). A warp reduction (Ampere REDUX) is one OpGroupNonUniform<op> ClusteredReduce of cluster size 32 instead of a ballot and 32 shuffles, and
+# a shuffle from an immediate lane (SHFL.IDX, immediate mask without segment bits) is an OpGroupNonUniformBroadcast of that lane per warp of the wave, picked by
+# lane id >> 5, instead of an OpGroupNonUniformShuffle. MATCH.ALL (do the warp's lanes agree) is a UMin and a UMax reduction a word, and MATCH.ANY takes its 32
+# lanes from broadcasts (one kernel of Ocarina of Time, four MATCH.ALL: 7,700 instructions and 130 loops in Turnip's code as shuffles, 1,254 and 2 so, with 12
+# registers for 41 and so 16 waves a core for 4). Turnip compiles every shuffle with a non-uniform index (lane | the caller's warp) into a loop over the wave's
+# warps, a broadcast into one branch. Ocarina of Time's culling kernels do both all the time (264 compute, 10 task and 88 mesh kernels of its bundle shuffle; the
+# largest reads a named lane 132 times and reduces 3 times: 288 loops in Turnip's code without this). Needs the arithmetic and clustered subgroup classes from the
+# device: Turnip has both (ops 0x6ff on the Adreno 830), Qualcomm's 512.800 driver has no clustered class (0x2bf), where such a module falls to subgroups of one
+# invocation (gfx_vk_subgroup.c). So only for a port that packs Turnip
+WARP_NATIVE = os.environ.get('DMSH_WARP_NATIVE', '1' if GAME.get('android_warp_native', 'off') == 'clustered' else '0') == '1'
+if GAME.get('android_warp_native', 'off') not in ('off', 'clustered'): sys.exit(f"android_warp_native {GAME.get('android_warp_native')}: clustered or off")
+# android_ast_propagate off (game.tsv; DMSH_AST_PROPAGATE=0/1 overrides it at port time): the translator's AST optimizer does not move single-use expressions to
+# their uses (Program.cs QueryHostPropagateExpressions). Mesa copy-propagates and schedules anyway; moved, an expression keeps its operands alive to its use.
+# Ocarina of Time's grass mesh kernel eb021183bf9b0092 (NVIDIA: 128 registers): live words at its peak 260 -> 130, Turnip's spills 144 -> 0. Every stage: the host's pool read marks
+# (gfx_vk_shader.c spv_pool_mark) follow the clamp through the temporary the translator then stores it in; before that, every texture counted as read and the
+# pool tables were rewritten whole (6-8 ms of replay CPU a frame in Ocarina of Time)
+AST_PROPAGATE = os.environ.get('DMSH_AST_PROPAGATE', '0' if GAME.get('android_ast_propagate', 'on') == 'off' else '1') == '1'
+if GAME.get('android_ast_propagate', 'on') not in ('on', 'off'): sys.exit(f"android_ast_propagate {GAME.get('android_ast_propagate')}: on or off")
+# android_sb_fold on (game.tsv; DMSH_SB_FOLD=0/1 overrides it at port time; off by default): a storage buffer access made inline from a global address x + k (k a
+# multiple of 4) takes the word index ((x - base) >> 2) + k / 4 (IGpuAccessor.QueryHostStorageWordFold), the same word as before for any access inside a buffer
+# under 2 GiB. The words the guest reads off one pointer then share one index and Mesa merges them into vector loads with immediate offsets (Turnip isam.v):
+# Ocarina of Time's material pixel shaders read a light record in their light loop as 18 single words, each with its own add and shift. The job carries the
+# key only when on, so the jobs (and the translation cache) are the same as before when off
+SB_FOLD = os.environ.get('DMSH_SB_FOLD', '1' if GAME.get('android_sb_fold', 'off') == 'on' else '0') == '1'
+if GAME.get('android_sb_fold', 'off') not in ('on', 'off'): sys.exit(f"android_sb_fold {GAME.get('android_sb_fold')}: on or off")
 
 # Adreno rounds a gather coordinate that sits on a texel edge the other way from Maxwell, so a gather can pick the wrong 2x2 texels. Eden moves gather coordinates
 # 1/512 texel on Qualcomm and Turnip (#4565, TotK's large dark squares); Ryujinx's TexturePass does the same with 8 bits (Program.cs QueryHostGatherBiasPrecision).
 # Tears of the Kingdom on the Adreno 830 drew dark boxes of whole 16x16 tiles in its tiled lighting (607 shaders gather, 38 of them compute): in 2 of 12 camera
 # steps at the Great Sky Island pond and every frame at the Temple of Time's stone circle; with the bias, 0 in 24
 GATHER_BIAS = 8
+# DMSH_RECORD_ARRAYS=0 (port time): handle arrays read by record keep the byte-offset form (BindlessToArray.RecordWindows; the host's tables then reach only the first records)
+RECORD_ARRAYS = os.environ.get('DMSH_RECORD_ARRAYS', '1') == '1'
+# android_record_window <slot> <record shift> <lowest offset> <highest offset> (game.tsv): the game's window of handles read by record, which every shader whose own
+# window lies in it takes (BindlessToArray.RecordWindows), so all of them share one texture table layout on the host
+RECORD_WINDOW = [int(x, 0) for x in GAME.get('android_record_window', '').split()] or None
+if RECORD_WINDOW and len(RECORD_WINDOW) != 4: sys.exit(f"android_record_window {GAME.get('android_record_window')}: slot, record shift, lowest and highest handle offset")
 # How a fragment input read per vertex (Ampere LDTRAM) is declared (see the header): DM_PER_VERTEX, else the profile's android_per_vertex, else gs. "khr" needs
 # VK_KHR_fragment_shader_barycentric from the device (Turnip has it; Qualcomm's 512.800 driver does not)
 PER_VERTEX = os.environ.get('DM_PER_VERTEX') or GAME.get('android_per_vertex', 'gs')
@@ -150,7 +188,7 @@ def gs_variant_key(key, t):   # the bundle key of a geometry shader translated f
     return key ^ ((t + 1) * 0x9E3779B97F4A7C15 & 0xFFFFFFFFFFFFFFFF)
 
 def job_common(key, stage, cp, c1, **extra):   # the job every shader gets (the translation options are the Android chain's; see dmsh_xlate/Program.cs), then the per-shader facts
-    return {'key': key, 'stage': stage, 'code': cp, 'tex': {}, 'img': {}, 'attr': {}, 'fout': {}, 'c1': c1.hex(), 'debug': False, 'uniform_bounds': False, 'reduced': True, 'sb_align': SB_ALIGN, 'subgroup': SUBGROUP, 'hmma_shuffle': HMMA_SHUFFLE, 'gather_bias': GATHER_BIAS, 'gs_passthrough': False, **extra}
+    return {'key': key, 'stage': stage, 'code': cp, 'tex': {}, 'img': {}, 'attr': {}, 'fout': {}, 'c1': c1.hex(), 'debug': False, 'uniform_bounds': False, 'reduced': True, 'sb_align': SB_ALIGN, 'subgroup': SUBGROUP, 'hmma_shuffle': HMMA_SHUFFLE, 'warp_native': WARP_NATIVE, 'ast_propagate': AST_PROPAGATE, 'record_arrays': RECORD_ARRAYS, **({'record_window': RECORD_WINDOW} if RECORD_WINDOW else {}), 'gather_bias': GATHER_BIAS, 'gs_passthrough': False, **({'sb_fold': True} if SB_FOLD else {}), **extra}
 
 nvn2_notes = collections.Counter()
 mesh_jobs = {}   # key → (dmsh_meshstage.info, its stage memory layout, its bytes) of a task or mesh shader, for shader_meshwrap after the translation
@@ -196,7 +234,7 @@ def job_for(key, stage, rec, w):   # dmsh_build.py job_for; transform feedback i
     elif code[:4] == bytes.fromhex('79563412'): code = code[0x100:]
     cp = os.path.join(w, key + '.bin'); open(cp, 'wb').write(code)
     xfb = xfb_layout(key, rec[ci:]) if stage in ('vs', 'gs') else None   # a geometry shader captures what it emits (Xenoblade Chronicles 3's particle update, 293ecebc0136519b)
-    j = {'key': key, 'stage': stage, 'code': cp, 'tex': {}, 'img': {}, 'attr': {}, 'fout': {}, 'c1': c1.hex(), 'debug': False, 'uniform_bounds': False, 'reduced': True, 'sb_align': SB_ALIGN, 'subgroup': SUBGROUP, 'hmma_shuffle': HMMA_SHUFFLE, 'gather_bias': GATHER_BIAS, 'gs_passthrough': False, 'draw_parameters': True, **({'xfb': xfb} if xfb else {})}
+    j = {'key': key, 'stage': stage, 'code': cp, 'tex': {}, 'img': {}, 'attr': {}, 'fout': {}, 'c1': c1.hex(), 'debug': False, 'uniform_bounds': False, 'reduced': True, 'sb_align': SB_ALIGN, 'subgroup': SUBGROUP, 'hmma_shuffle': HMMA_SHUFFLE, 'warp_native': WARP_NATIVE, 'ast_propagate': AST_PROPAGATE, 'record_arrays': RECORD_ARRAYS, **({'record_window': RECORD_WINDOW} if RECORD_WINDOW else {}), 'gather_bias': GATHER_BIAS, 'gs_passthrough': False, **({'sb_fold': True} if SB_FOLD else {}), 'draw_parameters': True, **({'xfb': xfb} if xfb else {})}
     if stage == 'cs':   # Runtime captures have no facts-table row; their control section still declares the workgroup.
         x, y, z, shared = struct.unpack_from('<4I', rec, ci + 0x748)
         j.update(local=[x, y, z], shared=(shared + 15) // 16 * 16)
@@ -353,6 +391,8 @@ def classify(stage, b, res):
             else: e['samp_tex'] = True   # the sampler ID is in the same handle as the texture
             if t is not None and e['kind'] == 'tex' and t in set(res.get('fetch1d', ())): e['fetch1d'] = True
             return e
+        if 3 <= tb <= 16 and ty == 5 and kind == 't' and b['type'] != 'tbuf' and not slots >> 16:   # handles read by record (BindlessToArray.RecordWindows): o0 the window's first word, o1 shift | handles << 4
+            e.update(kind='tex_ubo', reg=tb - 3, off=o0 * 4, samp_tex=True, rec=(o1 & 15) | (o1 >> 4) << 16); return e
         if 3 <= tb <= 16 and ty in (0, 1, 3) and not (ty == 1 and not 3 <= sb <= 16):   # bindless: the handle is in the game's own uniform buffer
             e.update(kind=('img_ubo' if kind == 'i' else 'tbuf_ubo' if b['type'] == 'tbuf' else 'tex_ubo'), reg=tb - 3, off=o0 * 4)
             if ty == 3: e['samp_id'] = o1
@@ -365,7 +405,7 @@ def classify(stage, b, res):
     e.update(kind='?'); return e
 
 # Binary reflection (dm/android/gfx_vk.h dmsv_refl / dmsv_bind): header {u32 nbind, u32 c1_len, u32 local[3]}, nbind × 20-byte bindings, then c1.
-# binding: u8 kind, u8 desc (descriptor type), u8 dim (SPIR-V Dim, 0xff none), u8 flags (1 arrayed, 2 multisampled, 4 written), u16 binding, u16 count,
+# binding: u8 kind, u8 desc (descriptor type), u8 dim (SPIR-V Dim, 0xff none), u8 flags (1 arrayed, 2 multisampled, 4 written, 8 fetch1d, 16 read by record), u16 binding, u16 count,
 #          i16 reg, u8 samp (sampler source), u8 fmt (SPIR-V image format), i32 off, i32 samp_arg
 KIND = {'support': 0, 'cbuf': 1, 'c1': 2, 'drvcb': 3, 'sbuf': 4, 'ubo_ptr': 5, 'sbuf_ubo': 6, 'tex': 7, 'tbuf': 8, 'img': 9, 'img_tbuf': 10, 'tex_c2a': 11,
         'tex_ubo': 12, 'tbuf_ubo': 13, 'img_ubo': 14, 'texd': 15, 'sampd': 16, 'gmem_map': 17, 'gmem_log': 18,
@@ -399,7 +439,8 @@ def refl_bin(binds, c1, local):
         elif e.get('samp') is not None: samp, sarg = SAMP_SLOT, e['samp']
         elif e.get('samp_id') is not None: samp, sarg = SAMP_ID, e['samp_id']
         elif e.get('samp_ubo'): samp, sarg = SAMP_UBO, e['samp_ubo'][0] | e['samp_ubo'][1] << 8
-        flags = (1 if e.get('arrayed') else 0) | (2 if e.get('ms') else 0) | (4 if e.get('rw') else 0) | (8 if e.get('fetch1d') else 0)
+        flags = (1 if e.get('arrayed') else 0) | (2 if e.get('ms') else 0) | (4 if e.get('rw') else 0) | (8 if e.get('fetch1d') else 0) | (16 if e.get('rec') else 0)
+        if e.get('rec'): sarg = e['rec']   # flag 16, a tex_ubo array read by record: samp_arg = the record shift | the handles of a record's window << 16 (gfx_vk.h DMSV_REC)
         out.append(struct.pack('<BBBBHHhBBii', kind, DESC.get(e['type'], 255), 0xff if e.get('dim') is None else e['dim'], flags, e['binding'], e['count'],
                                reg, samp, e.get('fmt') or 0, off, sarg))
     return b''.join(out) + bytes(c1)
@@ -581,12 +622,18 @@ def main():
                 product = shader_products.output(w, k, STAGES[stages[k]])
                 if product is None: raise ValueError(batch_errors.get(k) or 'no output')
                 spv, res = product
-            mesh_vs = None
+            mesh_vs = None; fw_form = None
             if k in mesh_jobs:   # a task or mesh kernel: wrapped for the compute emulation, and a mesh shader's pass-through vertex shader beside it (shader_meshwrap.py)
                 mi, mlay, msize = mesh_jobs[k]
+                if MESH_FW and mi['kind'] == 'ms':   # the firmware form too (nx2android's Turnip, the Adreno 830's firmware mesh path), under shader_meshwrap.fw_key
+                    try: fmi = dict(mi); fw_form = (shader_meshwrap.wrap(spv, fmi, mlay, msize, fw=True), shader_meshwrap.vertex_shader_fw(fmi), fmi)
+                    except ValueError as e: nvn2_notes[f'mesh kernels without the firmware form: {e}'] += 1
                 try: mst = {}; spv = shader_meshwrap.wrap(spv, mi, mlay, msize, stats=mst); mesh_vs = shader_meshwrap.vertex_shader(mi) if mi['kind'] == 'ms' else None
                 except ValueError as e: raise ValueError(f'{stages[k]} kernel not drawn: mesh: {e}') from e
                 nvn2_notes['task / mesh kernels storing their outputs in place' if mst.get('direct') else 'task / mesh kernels with the stage memory whole in shared memory'] += 1
+            if CS_PACK and stages[k] == 'cs' and k not in mesh_jobs and shader_cspack.wants(spv):   # (before the reflection: the header carries the 64-lane local size)
+                try: spv, _ = shader_cspack.pack(spv); nvn2_notes['compute kernels of 32 lanes packed two workgroups a 64-lane workgroup (android_cs_pack)'] += 1
+                except ValueError as e: nvn2_notes[f'compute kernels of 32 lanes not packed: {e}'] += 1
             if PAD_WAVE and stages[k] == 'cs' and k not in mesh_jobs and shader_padwave.wants_pad(spv, PAD_WAVE):   # (before the reflection: the bundle header carries the padded local size)
                 try: spv, pst = shader_padwave.pad(spv, 2 * PAD_WAVE); padded[k] = pst
                 except ValueError as e: fails['pad_wave: ' + str(e)] += 1; print(f'[RED] {k} (cs): not padded to {2 * PAD_WAVE} lanes, left at {PAD_WAVE}: {e}', flush=True)
@@ -614,6 +661,15 @@ def main():
             hdr3 = shader_meshwrap.facts(mesh_jobs[k][0]) if k in mesh_jobs else (local or jobs[k].get('local') or [1, 1, 1]) if st == 'cs' else io[1] if st == 'vs' else io[3] if st == 'ps' else [0, 0, 0]
             if st == 'ps' and k not in mesh_jobs: hdr3 = ps_omap_words(hdr3, jobs[k].get('code'))
             entries.append((gs_var[k] if k in gs_var else int(k, 16), STAGES.get(st, 0), spv, refl_bin(cl, c1s[k], hdr3)))
+            if fw_form:   # the firmware form: its kernel (the same bindings and handles as the emulation's) and its pass-through vertex stage
+                fspv, fvs, fmi = fw_form; fk = shader_meshwrap.fw_key(int(k, 16))
+                if k in handle_remaps: fspv = remap_handles(fspv, *handle_remaps[k])
+                fb, _, _ = spirv_bindings(fspv)
+                entries.append((fk, STAGES[st], fspv, refl_bin([classify(st, b, res) for b in fb], c1s[k], shader_meshwrap.facts(fmi))))
+                expected.append([f'{fk:016x}', STAGES[st]])
+                vb, _, vio = spirv_bindings(fvs); entries.append((shader_meshwrap.mesh_vs_key(fk), STAGES['vs'], fvs, refl_bin([classify('vs', b, {}) for b in vb], b'', vio[1])))
+                expected.append([f'{shader_meshwrap.mesh_vs_key(fk):016x}', STAGES['vs']])
+                nvn2_notes['mesh kernels with the firmware form'] += 1
             if mesh_vs:
                 vb, _, vio = spirv_bindings(mesh_vs); entries.append((shader_meshwrap.mesh_vs_key(int(k, 16)), STAGES['vs'], mesh_vs, refl_bin([classify('vs', b, {}) for b in vb], b'', vio[1])))
                 expected.append([f'{shader_meshwrap.mesh_vs_key(int(k, 16)):016x}', STAGES['vs']])

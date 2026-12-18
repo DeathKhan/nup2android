@@ -20,7 +20,7 @@ class DescriptorPool(unittest.TestCase):
         start = source.index("enum { DP_SETS")
         capacities = source[start:source.index("static nvn_hmap g_dsl_need", start)]
         start = source.index("static VkDescriptorSet descriptor_alloc_set(")
-        allocate = source[start:source.index("VkDescriptorSet vk_alloc_set(", start)]
+        allocate = source[start:source.index("static VkDescriptorSet native_arena_alloc_set(", start)]
         start = source.index("static int descriptor_large_reuse(")
         reset = source[start:source.index("static void slot_recycle(", start)]
         lease = source[source.index("uint64_t vk_descriptor_lease("):source.index("// ---------------- submissions: begin, CPU-visible effects, commit")]
@@ -50,8 +50,10 @@ static void vklog(const char *f,...){(void)f;}
 DECLARATIONS
 OVERSIZED
 CAPACITIES
+struct dsr_ent { VkDescriptorSetLayout l; VkDescriptorSet *v; uint32_t n, cap, used; };
 typedef struct {
  VkDescriptorPool *dp; int ndp,capdp,dp_cur;
+ struct dsr_ent *dsr; uint32_t dsr_cap, dsr_n;
  uint32_t dp_used[DP_TYPES],dp_sets; int dp_counted;
  dpx_entry *dpx; int ndpx,capdpx;
 } vksub_t;
@@ -85,10 +87,13 @@ static VkResult vkAllocateDescriptorSets(VkDevice device,const VkDescriptorSetAl
 }
 static vksub_t *active_slot;
 static vksub_t *cur(void){return active_slot;}
+static void *g_native_arena;
 RESET
 ALLOCATE
 LEASE
 static void fresh(vksub_t *s) {
+ for(uint32_t i=0;i<s->dsr_cap;i++)free(s->dsr[i].v);
+ free(s->dsr);
  free(s->dp);free(s->dpx);memset(s,0,sizeof *s);s->dp_counted=-1;
  memset(needs,0,sizeof needs);memset(pools,0,sizeof pools);
  lookups=pool_count=next_set=fail_count=0;V.dyn_ssbo=1;
@@ -96,7 +101,7 @@ static void fresh(vksub_t *s) {
 }
 static VkDescriptorSet take(vksub_t *s,uint32_t layout){return descriptor_alloc_set(s,H(VkDescriptorSetLayout,layout));}
 int main(void) {
- unsetenv("DM_VK_DPX_REUSE");
+ unsetenv("DM_VK_DPX_REUSE"); setenv("DM_VK_DSET_REUSE", "0", 1);
  vksub_t s={0};fresh(&s);
  needs[1][VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC]=2;needs[1][VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER]=4;
  for(int i=0;i<32;i++)assert((uintptr_t)take(&s,1)==(uintptr_t)i+1);

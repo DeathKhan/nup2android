@@ -136,7 +136,7 @@ void dm_overlay_theme_done(const ov_theme *t);   // the pixels are on the GPU: t
 // rows (OVM_TAB_ITEMS). front_android.c keeps each row's value (dm_menu_value) and changes it (menu_set); gfx_vk_present.c draws a row by its kind.
 // A new choice row (one that cycles through values with left and right, "< value >"): an OVM_* item, its OVM_ROW entry, its place in a tab, and its value
 // in front_android.c dm_menu_value and menu_set ----
-enum { OVM_OVERLAY, OVM_OPACITY, OVM_EDIT, OVM_RUMBLE, OVM_FPS, OVM_MODE, OVM_EXPORT, OVM_IMPORT, OVM_ACCENT, OVM_FRAMECAP, OVM_FPSPOS, OVM_PADLABEL, OVM_TEMPS, OVM_MOUSE, OVM_THERMAL, OVM_GPUFLOOR, OVM_RESUME, OVM_TAB, OVM_N };   // OVM_TAB: the tabs' row;
+enum { OVM_OVERLAY, OVM_OPACITY, OVM_EDIT, OVM_RUMBLE, OVM_FPS, OVM_MODE, OVM_OOT_RES, OVM_UPSCALER, OVM_EXPORT, OVM_IMPORT, OVM_ACCENT, OVM_FRAMECAP, OVM_FPSPOS, OVM_PADLABEL, OVM_TEMPS, OVM_MOUSE, OVM_THERMAL, OVM_GPUFLOOR, OVM_GPUCEIL, OVM_SPRINT, OVM_DIST, OVM_SHADOW, OVM_FOLIAGE, OVM_VEG, OVM_LAYERS, OVM_RESUME, OVM_TAB, OVM_N };   // OVM_TAB: the tabs' row;
             // OVM_EDIT: the layout editor; OVM_MODE: Resolution, the level (host/dm.h DM_RES_*: Max is docked, the others handheld; a game without its own
             // dynamic-resolution settings has two, Balanced = handheld and Max = docked); OVM_EXPORT, OVM_IMPORT: the save manager (saves_android.c);
             // OVM_ACCENT: the menu's highlight colour (OVM_ACCENTS); OVM_FRAMECAP: the frame cap (Off, 60, 30 fps: OVM_CAPS; host/hle_framecap.c);
@@ -150,21 +150,46 @@ typedef struct { int kind; const char *label, *sub; const char *const *choices; 
             // na: what a choice shows, greyed and without its arrows, when the game cannot take it (dm_menu_value OVM_NA)
 #define OVM_NA (-2)   // dm_menu_value: the row does not apply to this game (its na text is shown; left, right and A do nothing)
 static const char *const OVM_RES_NAMES[] = {"Performance", "Balanced", "Quality", "Max"};   // DM_RES_* (front_android.c dm_menu_choice_name: Handheld, Docked for two)
-#define OVM_NCAPS 3
-static const int OVM_CAPS[OVM_NCAPS] = {0, 60, 30};   // the frame cap's values, fps (0 = off: the game's own rate; settings.txt fpscap=)
-static const char *const OVM_CAP_NAMES[OVM_NCAPS] = {"Off", "60 fps", "30 fps"};
+#define OVM_NCAPS 4
+static const int OVM_CAPS[OVM_NCAPS] = {0, 60, 40, 30};   // the frame cap's values, fps (0 = off: the game's own rate; 40 = 3 ticks on 120 Hz; settings.txt fpscap=)
+static const char *const OVM_CAP_NAMES[OVM_NCAPS] = {"Off", "60 fps", "40 fps", "30 fps"};
 // the frame rate counter's corner (settings.txt fpspos=; bit 0 right, bit 1 bottom): top left unless the player moves it (Welcome Tour draws its Area banner there)
 static const char *const OVM_FPSPOS_NAMES[4] = {"Top left", "Top right", "Bottom left", "Bottom right"};
 static const char *const OVM_FPSPOS_KEYS[4] = {"tl", "tr", "bl", "br"};
 static const char *const OVM_PADLABEL_NAMES[2] = {"Position", "Label"};
+static const char *const OVM_SPRINT_NAMES[5] = {"Original", "Hold stick", "Toggle stick", "Hold B", "Toggle B"};
 static const char *const OVM_MOUSE_NAMES[2] = {"Off", "Auto"};
 static const char *const OVM_THERMAL_NAMES[2] = {"Off", "On"};
+// the Visuals tab: Ocarina of Time's optional content levers (host/hle_oot_content.c, gfx_vk_exec.c), the game's own by default; settings.txt oot_dist= oot_shadow= oot_foliage=
+// oot_veg= oot_layers= (the value, or 0/1). Another game shows "Not for this game"
+// OoT internal render resolution levels (0..9 from Default.game__gfx__ModelSceneExtensionParam.bgyml; 10 = Auto dynamic resolution).
+// Handheld mode uses levels 0..7 + Auto (levels 8..9 are Docked-only and skipped in Handheld).
+#define OVM_NOOT_RES 11
+#define OVM_OOT_RES_AUTO 10
+static const char *const OVM_OOT_RES_DOCKED[OVM_NOOT_RES] = {"1536x864 (Full)", "1456x819", "1365x768", "1274x717", "1195x672", "1092x614", "1024x576", "910x512", "762x429", "683x384", "Dynamic (Auto)"};
+static const char *const OVM_OOT_RES_HANDHELD[OVM_NOOT_RES] = {"1440x810 (Full)", "1365x768", "1280x720", "1195x672", "1120x630", "1024x576", "960x540", "853x480", "762x429", "683x384", "Dynamic (Auto)"};
+static const char *const OVM_UPSCALER_NAMES[2] = {"Bilinear", "SGSR 1"};
+#define OVM_NDIST 5
+static const int OVM_DISTS[OVM_NDIST] = {0, 1000, 500, 250, 150};
+static const char *const OVM_DIST_NAMES[OVM_NDIST] = {"Game", "1000 m", "500 m", "250 m", "150 m"};
+#define OVM_NSHADOW 5
+static const int OVM_SHADOWS[OVM_NSHADOW] = {0, 400, 200, 100, 50};
+static const char *const OVM_SHADOW_NAMES[OVM_NSHADOW] = {"Game", "400 m", "200 m", "100 m", "50 m"};
+#define OVM_NFOLIAGE 4
+static const int OVM_FOLIAGES[OVM_NFOLIAGE] = {100, 75, 50, 25};
+static const char *const OVM_FOLIAGE_NAMES[OVM_NFOLIAGE] = {"Game", "75%", "50%", "25%"};
+static const char *const OVM_VEG_NAMES[2] = {"Full", "Lower"};
+static const char *const OVM_LAYERS_NAMES[2] = {"Drawn", "Skipped"};
 // OVM_GPUFLOOR: the GPU clock floor, the share of the top clock the governor may not go under (front_android.c gpu_floor_thread: the lowest clock the device has at
 // or above it; settings.txt gpufloor=<percent>, 0 = off). Without the row in settings.txt: the profile's DM_GPU_MIN_FREQ (shown as Custom), else 75%
 #define OVM_NFLOORS 4
 static const int OVM_FLOORS[OVM_NFLOORS] = {0, 50, 75, 100};
 #define OVM_FLOOR_DEFAULT 2
 static const char *const OVM_FLOOR_NAMES[OVM_NFLOORS] = {"Off", "50%", "75%", "100%"};
+// OVM_GPUCEIL: GPU max clock ceiling (front_android.c gpu_floor_thread: caps devfreq/max_freq to cut heat and watts; settings.txt gpuceil=<percent>, 0 = off)
+#define OVM_NCEILS 5
+static const int OVM_CEILS[OVM_NCEILS] = {0, 82, 76, 67, 56};
+static const char *const OVM_CEIL_NAMES[OVM_NCEILS] = {"Off", "82%", "76%", "67%", "56%"};
 int dm_overlay_fps_pos(void);   // front_android.c: the counter's corner, 0..3
 // the highlight colours (settings.txt accent=RRGGBB; another value is kept and shown as Custom). OVM_ACCENT_DEFAULT (Orange) is the colour of a settings.txt
 // without accent= (Neon pink, the first, was the menu's colour before there was a choice and stays one)
@@ -179,7 +204,9 @@ static const ov_mrow OVM_ROW[OVM_N] = {
     [OVM_RUMBLE]  = {OVR_TOGGLE, "Rumble", "Vibration and tap feedback"},
     [OVM_FPS]     = {OVR_TOGGLE, "Show FPS", "Frame rate in the corner"},
     [OVM_TEMPS]   = {OVR_TOGGLE, "Show temperatures", "Chip and battery, beside the FPS"},
-    [OVM_MODE]    = {OVR_CHOICE, "Resolution", "Render size; Max renders as docked", OVM_RES_NAMES, 4},
+    [OVM_MODE]    = {OVR_CHOICE, "Output mode", "Handheld or Docked output resolution", OVM_RES_NAMES, 4},
+    [OVM_OOT_RES] = {OVR_CHOICE, "Render resolution", "Internal 3D resolution, applied live", OVM_OOT_RES_DOCKED, OVM_NOOT_RES, NULL, NULL, "Not for this game"},
+    [OVM_UPSCALER] = {OVR_CHOICE, "Upscaler", "Scaling filter (Bilinear or SGSR 1)", OVM_UPSCALER_NAMES, 2, NULL, NULL, "Not for this game"},
     [OVM_EXPORT]  = {OVR_ACTION, "Export save", "Copy the save to the files folder", NULL, 0, "Export"},
     [OVM_IMPORT]  = {OVR_ACTION, "Import save", "Replace the save with an exported one", NULL, 0, "Import"},
     [OVM_ACCENT]  = {OVR_CHOICE, "Highlight colour", NULL, OVM_ACCENT_NAMES, OVM_ACCENTS_N, NULL, OVM_ACCENTS},
@@ -188,19 +215,31 @@ static const ov_mrow OVM_ROW[OVM_N] = {
     [OVM_MOUSE]   = {OVR_CHOICE, "Joy-Con mouse", "Right stick and touch move it when the game asks", OVM_MOUSE_NAMES, 2},
     [OVM_THERMAL] = {OVR_CHOICE, "Thermal throttle", "Hold 30 fps while Android reports the device hot", OVM_THERMAL_NAMES, 2},
     [OVM_GPUFLOOR] = {OVR_CHOICE, "GPU clock floor", "Lowest GPU speed; higher is steadier and warmer", OVM_FLOOR_NAMES, OVM_NFLOORS, NULL, NULL, "Not on this device"},
+    [OVM_GPUCEIL]  = {OVR_CHOICE, "GPU max clock", "Cap top GPU speed to cut heat and watts", OVM_CEIL_NAMES, OVM_NCEILS, NULL, NULL, "Not on this device"},
     [OVM_FRAMECAP] = {OVR_CHOICE, "Frame cap", "Hold the game to a steady rate", OVM_CAP_NAMES, OVM_NCAPS, NULL, NULL, "Not for this game"},
+    [OVM_SPRINT]  = {OVR_CHOICE, "Sprint", "Press the left stick or B, on foot and riding", OVM_SPRINT_NAMES, 5},
+    [OVM_DIST]    = {OVR_CHOICE, "Draw distance", "Far scenery cut off sooner (faster)", OVM_DIST_NAMES, OVM_NDIST, NULL, NULL, "Not for this game"},
+    [OVM_SHADOW]  = {OVR_CHOICE, "Shadow range", "How far shadows reach", OVM_SHADOW_NAMES, OVM_NSHADOW, NULL, NULL, "Not for this game"},
+    [OVM_FOLIAGE] = {OVR_CHOICE, "Foliage distance", "How far grass and small plants draw", OVM_FOLIAGE_NAMES, OVM_NFOLIAGE, NULL, NULL, "Not for this game"},
+    [OVM_VEG]     = {OVR_CHOICE, "Vegetation", "Lower leaves out some grass and leaves", OVM_VEG_NAMES, 2, NULL, NULL, "Not for this game"},
+    [OVM_LAYERS]  = {OVR_CHOICE, "Hidden layers", "Skip two sky layers the scene covers", OVM_LAYERS_NAMES, 2, NULL, NULL, "Not for this game"},
     [OVM_RESUME]  = {OVR_RESUME, "Resume"},
     [OVM_TAB]     = {OVR_TABS, ""},
 };
-#define OVM_TABS 4
-#define OVM_PER_TAB 5   // the most rows a tab has (every tab's panel is as tall); -1: no row there (up and down skip it)
-static const int OVM_TAB_ITEMS[OVM_TABS][OVM_PER_TAB] = {{OVM_FPS, OVM_TEMPS, OVM_FPSPOS, OVM_MOUSE, -1}, {OVM_FRAMECAP, OVM_MODE, OVM_GPUFLOOR, OVM_THERMAL, -1},
-                                                         {OVM_OVERLAY, OVM_OPACITY, OVM_EDIT, OVM_RUMBLE, OVM_PADLABEL}, {OVM_ACCENT, OVM_EXPORT, OVM_IMPORT, -1, -1}};
-static const char *const OVM_TAB_NAMES[OVM_TABS] = {"Game", "Performance", "Controls", "System"};
+#define OVM_TABS 5
+#define OVM_PER_TAB 6   // the most rows a tab has (every tab's panel is as tall); -1: no row there (up and down skip it)
+static const int OVM_TAB_ITEMS[OVM_TABS][OVM_PER_TAB] = {{OVM_FPS, OVM_TEMPS, OVM_FPSPOS, OVM_MOUSE, OVM_SPRINT, -1},
+                                                         {OVM_FRAMECAP, OVM_MODE, OVM_OOT_RES, OVM_GPUFLOOR, OVM_GPUCEIL, OVM_THERMAL},
+                                                         {OVM_OVERLAY, OVM_OPACITY, OVM_EDIT, OVM_RUMBLE, OVM_PADLABEL, -1},
+                                                         {OVM_ACCENT, OVM_EXPORT, OVM_IMPORT, -1, -1, -1},
+                                                         {OVM_UPSCALER, OVM_DIST, OVM_SHADOW, OVM_FOLIAGE, OVM_VEG, OVM_LAYERS}};
+static const char *const OVM_TAB_NAMES[OVM_TABS] = {"Game", "Performance", "Controls", "System", "Visuals"};
 #define OVM_ROWS (OVM_PER_TAB + 2)   // the tabs, a tab's rows, Resume
+int dm_menu_value(int item);
 static inline int ov_menu_item(int tab, int row) {
     if (tab < 0 || tab >= OVM_TABS) tab = 0;
-    return row == 0 ? OVM_TAB : row == OVM_ROWS - 1 ? OVM_RESUME : row > 0 && row < OVM_ROWS - 1 ? OVM_TAB_ITEMS[tab][row - 1] : -1;
+    int item = row == 0 ? OVM_TAB : row == OVM_ROWS - 1 ? OVM_RESUME : row > 0 && row < OVM_ROWS - 1 ? OVM_TAB_ITEMS[tab][row - 1] : -1;
+    return item == OVM_SPRINT && dm_menu_value(item) == OVM_NA ? -1 : item;
 }
 static inline int ov_menu_kind(int item) { return item >= 0 && item < OVM_N ? OVM_ROW[item].kind : -1; }
 int dm_menu_value(int item);   // front_android.c: a row's value: a switch 0 or 1, the slider's percent, a choice's index (-1: none of them, e.g. a custom colour;
@@ -220,11 +259,11 @@ int dm_game_title(char *out, int cap);   // front_android.c: the app's name (the
 #define OV_OPACITY_MIN 20    // the gamepad's opacity, percent (the Opacity slider, settings.txt opacity=)
 #define OV_OPACITY_MAX 80
 // what the menu shows (-1 = closed): bit 0 the gamepad is on, bit 1 rumble is on, bit 2 docked, bit 3 the frame rate shown, bits 4..7 the highlighted row + 1
-// (0 = none), bits 8..9 the open tab, bit 10 a finger is down on the highlighted row, bits 20..23 the last export's outcome (OVX_*), bits 24..27 a count of
+// (0 = none), bits 8..10 the open tab (0..7), bit 11 temperatures, bit 12 a finger is down on the highlighted row, bits 20..23 the last export's outcome (OVX_*), bits 24..27 a count of
 // exports (its name changes with each). The rows' values are dm_menu_value's. Bit 16: the text entry's panel instead (its edit count below); bit 17: the
 // layout editor (OVE_ST_* below); bit 18: the save picker (OVS_ST)
 int dm_menu_state(void);
-#define OVM_PRESSED 0x400
+#define OVM_PRESSED 0x1000
 enum { OVX_IDLE, OVX_BUSY, OVX_DONE, OVX_NOSAVE, OVX_FAILED };   // Export save: the button; copying; the export's name; the game has not saved yet; failed
 int dm_save_note(char *out, int cap);   // front_android.c: the outcome (OVX_*) and the last export's name, or why it failed
 static inline float ov_menu_scale(void) { float s = dm_overlay_scale(), fit = 0.86f / OV_MENU_H; return s < fit ? s : fit; }
@@ -335,3 +374,11 @@ static inline int ov_kb_move(int i, int dx, int dy) {   // the d-pad's move from
     if (row == 4) return 40 + (i - 40 + dx + 4) % 4;
     return row * 10 + (col + dx + 10) % 10;
 }
+
+// ---- the warm-up's loading screen (front_android.c warm_screen, before the game: gfx_vk_exec.c vk_warm_prelaunch), drawn in the pause menu's panel rectangle by
+// gfx_vk_present.c ov_warm_panel over a black window. dm_menu_state: bit 30, bits 0..15 its redraw count. dm_warm_view: the screen's numbers (gfx_vk_exec.c
+// vk_warm_status's: [0] made, [1] of, [2] left in all, [3] seconds left, [4] ready, [5] finished, [6] threads at work, [7] late ones compiling); returns 0 when the
+// screen is not up, 2 while its button is held. p is the panel's rectangle (the window's for touches, the raster's for drawing): the button under the bar ----
+#define OVW_ST 0x40000000
+int dm_warm_view(int v[10]);   // (and [8] cooling: paused while the chip is over its limit, [9] the chip's temperature, C)
+static inline void ov_warm_button(const float p[4], float r[4]) { r[2] = p[2] * 0.70f; r[3] = p[3] * 0.13f; r[0] = p[0] + (p[2] - r[2]) / 2; r[1] = p[1] + p[3] * 0.70f; }

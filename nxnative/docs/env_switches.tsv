@@ -63,6 +63,7 @@ DM_GL_STUBS	diagnostic	`=1` gives every GL function the layer lacks a stub that 
 DM_GPU_CAPTURE	diagnostic	`=<frame>[:<frames>]` or `gpu:<ms>[:<after frame>]` writes a Metal GPU trace of those frames for Xcode's Metal debugger; can be set while running through `DM_CTL`
 DM_GPU_CAPTURE_DIR	path	Folder for `DM_GPU_CAPTURE`'s traces (default `gpu_captures/` in the working directory)
 DM_GPU_CAPTURE_KEEP	diagnostic	Before each GPU capture, prunes the capture folder's `dm_*.gputrace` entries so that the newest `KEEP - 1` stay (default 2)
+DM_GPU_FLOOR_AUTO	switch	`1`: the GPU clock floor follows the load (front_android.c floor_auto): up when a frame's GPU time passes 82 % of the frame period, down a clock after three calm seconds; starts from the menu's or the profile's floor
 DM_GUEST_FILE	switch	`1` puts the guest's memory in sparse, unlinked files mapped shared over the guest block, `0` keeps it anonymous (`hle_svc.c`): file pages are out of `phys_footprint`, the figure iOS ends an app at, and the kernel can write them out when it needs the room. Unset: on iOS when the game's memory pool is larger than the room to the memory limit at start (the log's `[mem] guest memory` line says which), off on the Mac. The guest stays anonymous, with a `[RED]` line, when the files cannot be made, or the disk has less than `DM_GUEST_FILE_MIN_FREE` free (on the Mac that plus 8 GB)
 DM_GUEST_FILE_CHUNK	switch	`=<size>` (whole MB, K / M / G; default 1G, at least 64M, at most 1024 files): the size of each guest file; one file when it is not under the block's size. The stall at the system's periodic flush grows with the file (on a 16 GB M5 Mac up to 148 ms with one 20 GB file, 4 ms with 20 files of 1 GB)
 DM_GUEST_FILE_DIR	path	Folder for `DM_GUEST_FILE`'s files (default the user's temporary folder; the iOS app sets it to `NSTemporaryDirectory()`)
@@ -95,6 +96,7 @@ DM_LAUNCH_PARAM	path	File whose bytes `oe::TryPopLaunchParameter` returns once; 
 DM_LINK_VTICK	switch	`0` keeps the system's display-link rate on 144 or 165 Hz Mac screens; by default the link counts only the refreshes nearest a steady 1/60 s clock
 DM_LOADHASH	diagnostic	`=1` logs an address-independent SHA-256 per module after loading
 DM_LONGFRAME	diagnostic	`0` turns off the long-frame log (on by default), a line for a frame over 20 ms or with GPU time over 16.7 ms that is clearly above recent frames
+DM_LUA_STEP	switch	`0` leaves a patched Lua script's frame-step constants at 1 (hle_luastep.c; Pokémon Legends: Arceus's player script counts 30 fps frames at any frame rate otherwise)
 DM_MEASURE_LOCK	path	`=<file>`: `scripts/regress.py`'s default `--lock`, the measuring lock `scripts/bench.py --lock` shares: held only while a game runs, and the harness's shader builds pause while another process holds it
 DM_MEMSTAT	diagnostic	`=<tsv>` writes one line per second of memory accounting: footprint, Metal allocation and resident and charged memory by region class (guest, code, malloc, gpu, …)
 DM_MEMSTAT_DUMP	diagnostic	`=<seconds>`: with `DM_MEMSTAT`, at that second writes every VM region of 1 MiB or more to `<tsv>.regions`
@@ -252,6 +254,13 @@ DM_PAD_PRESS_TO_JOIN	player	`1`: a controller is no player until one of its butt
 DM_PATCH_FRONT	switch	`=<bytes>`: the size of the patch area right before the module base for a long text (`BIG_TEXT`); set only by the rewriter's own rerun with the size it needs
 DM_PHONE_MOTION	switch	On iOS, whether the phone's own device motion drives player 1's six-axis sensor: `auto` (default) while no controller supplies fresh motion, `1` phone only, `0` never; each source keeps its own orientation
 DM_PICTURE_FIT	player	`fill` scales the 16:9 picture on the iPhone and iPad until it covers the screen in landscape and crops the edges (a portrait or tabletop split and a TV stay fitted); `fit` or unset, the largest 16:9 rectangle with black bars. Launcher and in-game menu setting
+DM_PIN_REPLAY	switch	`prime` / `big` (start-up, Android): keeps the replay thread (`DM_NVN_ASYNC` or logical queues) and the two-stage replay's recorder thread (`DM_VK_MT_REPLAY`) on the cores of the highest maximum clock / on every core above the lowest; `0` or unset leaves them to the scheduler
+DM_PLA_CONTROLS	switch	Arceus 1.1.1 rewrite-time native sprint bindings, Dash hints and preferred ground-mount memory: 1 by default, 0 omits these hooks; rebuild matching player overlays as a coherent set
+DM_PLA_CUTSCENE_SKIP	switch	Arceus 1.1.1 rewrite-time native scene, evolution-result and credits skip hooks: 1 by default, 0 preserves native permissions; event-script overlays are built separately
+DM_PLA_DIRECT_TRAVEL	switch	Arceus 1.1.1 rewrite-time scoped field-to-field travel hooks: 1 by default, 0 omits them; requires matching report/trigger/destination overlays
+DM_PLA_FAVORITES	switch	Arceus 1.1.1 rewrite-time field throw-item filtering: 1 by default filters to eligible carried favorites when any exist, 0 keeps the original selector
+DM_PLA_PASTURES	switch	Arceus 1.1.1 rewrite-time selected-pasture sorting, compaction and next-search-match hooks: 1 by default, 0 omits them; requires matching menu-label overlays
+DM_PLA_RESEARCH_SHORTCUT	switch	Arceus 1.1.1 rewrite-time party/pasture View research hooks: 1 by default, 0 omits them; requires matching menu-label overlays
 DM_PREEMPT	switch	`0` / `1` overrides the profile's `core_preempt`: also check already-runnable higher-priority peers on the caller's core after every thread SVC
 DM_PRELOAD	diagnostic	Set: on the Mac, runs the host's early background loading (`dm_host_preload_start`) as the iOS app does, to exercise that path
 DM_PRESENT_FIFO	switch	`0` makes the display link take the newest queued frame each tick, as before; by default it shows frames in order, at most one tick behind
@@ -343,7 +352,12 @@ DM_SLOWFRAME	diagnostic	`=1` writes the per-frame timing breakdown to the log on
 DM_SPIN	switch	`0` makes the rewriter's spin gate return at once, so guest poll loops spin with no sleep; the gate stays (on by default)
 DM_SPIN_LIST	diagnostic	`=1` makes `patch_nso.py` print every guest poll loop it found and sends through a spin gate
 DM_SPIN_POLL	switch	`=<µs>`: how long a spin-gate wait polls before it sleeps with the yield back-off (default 2000; `0` yields on every pass)
+DM_SPRINT_BUTTON	player	For profiles opting into DM_SPRINT_MODE with matching native hooks, stick (default) or button (B) chooses the sprint binding; an invalid value disables the preference
+DM_SPRINT_MODE	player	Opt-in profile default for Android Sprint preference: original, hold or toggle; absent or invalid disables the row and state writes. The per-app saved menu choice takes precedence; matching native hooks are required
 DM_SVC	diagnostic	`=1` logs memory SVCs (`SetHeapSize`, `MapMemory`, `Map`/`UnmapPhysicalMemory`) with their addresses and sizes
+DM_SVC_SPIN	switch	`0` (live): a contended guest synchronization SVC sleeps at once, with no spin for the host lock or for the wake (`block()`)
+DM_SVC_SPIN_ADAPT	switch	`0` (live): every wait spins the whole `DM_SVC_SPIN_US` before it parks; by default a thread spins 4x the average of its spins a wake ended (at least 2 µs) and every 16th wait the whole time
+DM_SVC_SPIN_US	switch	`=<µs>` (live): the longest spin of a guest wait before it parks (default 30)
 DM_SW2	player	`=1` turns on Switch 2 controllers over Bluetooth LE (Joy-Con 2, Pro Controller 2): the settings window's Switch 2 controllers. Off, no Bluetooth client is created and macOS asks nothing. The host also stays off when the app's Info.plist has no NSBluetoothAlwaysUsageDescription, without which macOS ends the process at the first Bluetooth scan
 DM_SW2_GYRO_DPS	diagnostic	`=<degrees per second per count>` is the Switch 2 controllers' gyro scale (default 0.0607, measured on a left and a right Joy-Con 2; the Switch family's nominal 0.070 turned a 90 degree tilt into 104)
 DM_SW2_HOST	switch	`=aa:bb:cc:dd:ee:ff` names this Mac's Bluetooth address when the Mac's Bluetooth host controller does not give it (IOBluetooth): a paired Switch 2 controller wakes with an advertisement addressed to it, and pairing gives it this address
@@ -385,7 +399,21 @@ DM_UE_SHADERS	path	Folder of the Unreal shader code archives decoded by `uepak.p
 DM_UE_TEXTURE_POOL	switch	Megabytes Unreal's texture streaming pool (`r.Streaming.PoolSize`) is raised to, overriding the profile's `ue_texture_pool`; `0` keeps the game's own pool. On iOS only this switch turns it on (`Documents/env.txt`)
 DM_UPSCALER	player	`metalfx` draws the game's own upscaler shaders (agl's NDSR network, found by the shader map) with MetalFX's spatial scaler; `game` (the default) runs them
 DM_VK_CAPTURE	path	`=<dir>` (Mac) writes every SPIR-V module the game creates to `<dir>/<key>.spv`; the NSP script's Vulkan shader capture stage sets it
+DM_VK_COMPUTE_WARM_MAX	switch	`=<n>` (default 256) the most compute shaders a bundle may have for them to be made ahead (compute_warm and the warm-up); a bundle with more leaves them to the replay
+DM_VK_GPL_WARM	switch	`0` no warm-up (no pipeline library part or compute pipeline made ahead into the pipeline cache); `2` again even if `vk_gpl_warm.done` says it was done for this bundle and driver
 DM_VK_LOG	diagnostic	`=1` logs Vulkan object creation in the Vulkan-on-Metal layer
+DM_VK_SPV_REPLACE	path	`=<dir>`: `<dir>/<shader key>.spv` replaces that shader's code, under every variant made from it (a profile's rewritten shaders; start from the code `DM_VK_SPV_DUMP_DIR` writes)
+DM_VK_WARM_BG_THREADS	switch	`=<n>` warm-up threads in the game, after a Skip or with no loading screen (default 1; low priority, on the cores below the fastest)
+DM_VK_WARM_BIG	switch	`=<bytes>` (default 1048576) shaders with more SPIR-V than this are warmed last, after the loading screen offers Play
+DM_VK_WARM_LATE	switch	`=<keys>` shader keys (or hex prefixes of them), comma-separated, warmed last: a profile's known slow compiles
+DM_VK_WARM_LIST	switch	`0` the warm-up makes every bundle shader first, as before; default: when the port has its pair lists (shader_pairs.tsv, pso_pairs.tsv), the shaders they and the programs met in play name first, the rest last in the background
+DM_VK_WARM_PRELAUNCH	switch	`0` no loading screen: the warm-up (pipeline library parts with our Turnip) runs in the background of the game as before; default on: when one is due it runs before the game starts, on every core, behind a loading screen with a Skip button
+DM_VK_WARM_READY_S	switch	`=<s>` (default 15) the loading screen offers Play when every part before the late ones is made or has been compiling longer than this
+DM_VK_WARM_READY_WAIT	switch	`=<s>` (default 10) once only the late parts are left, the loading screen starts the game by itself after this many seconds; `0` waits for the Play button
+DM_VK_WARM_SLOW_S	switch	`=<s>` (default 20) a part that takes longer is written to `vk_gpl_warm.slow` and warmed last from then on; `0` none recorded
+DM_VK_WARM_START	switch	`=<n>` (default 2) warm-up threads working at first before the game; the loading screen adds more while the chip stays 5 degrees under DM_VK_WARM_TEMP
+DM_VK_WARM_TEMP	switch	`=<C>` (default 85) the loading screen pauses every warm-up worker while the hottest CPU zone is at or over this, until it is 5 degrees under (read every second; one thread fewer after each pause, one more after 5 s at 5 degrees under)
+DM_VK_WARM_THREADS	switch	`=<n>` warm-up threads before the game, on any core, all working from the start (default: one per core, the first ones on the cores below the fastest and only those working at first)
 DM_VSYNC_HZ	switch	`=<Hz>`: rate at which a host thread fires the vi vsync event when the display link does not drive it (default 60)
 DM_WATCH	diagnostic	`=<s>` dumps all threads after that many seconds (SIGALRM) and turns on the stall watchdog; off unless set
 DM_WATCH_SAMPLE	diagnostic	`=<path>` (Mac): when the stall watchdog fires, samples the process for 1 s with `/usr/bin/sample` and writes the thread stacks to that path

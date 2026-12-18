@@ -32,7 +32,12 @@ Workgroup array of the stage memory's size."""
 import bisect
 import collections
 import struct
+import os
 import dmsh_meshstage as ms
+import shader_meshpack
+
+# DMSH_MESH_PACK=0 (port time): task and mesh kernels stay 32 lanes a workgroup; default: two workgroups a 64-lane kernel workgroup where shader_meshpack.pack takes them
+PACK = os.environ.get('DMSH_MESH_PACK', '1') != '0'
 
 MESH_VS_SALT = 0x2545F4914F6CDD1D   # the pass-through vertex shader's key: the mesh key XOR this (not a multiple of shader_vk.py's gs_variant_key salt, nor shader_pvgs.PV_GS_SALT)
 def mesh_vs_key(ms_key): return ms_key ^ MESH_VS_SALT
@@ -51,6 +56,13 @@ BI_POSITION, BI_WORKGROUP_ID, BI_LOCAL_INDEX, BI_VERTEX_INDEX = 0, 26, 29, 42
 SC_INPUT, SC_UNIFORM, SC_OUTPUT, SC_WORKGROUP, SC_FUNCTION = 1, 2, 3, 4, 7
 OP_CONST_NULL = 46
 OP_PARAM, OP_INBOUNDS, OP_COPY, OP_ISUB = 55, 66, 83, 130
+OP_EXTENSION, OP_UDIV, OP_UMOD, OP_OR = 10, 134, 137, 197
+SC_PUSH, SC_PSB = 9, 5349   # PushConstant, PhysicalStorageBuffer
+CAP_PSB, ADDR_PSB64, MEM_ALIGNED = 5347, 5348, 2
+FW_ENTRY, FW_VS_ENTRY = 'dm_fwmesh', 'dm_fwmesh_vs'   # the entry points nx2android's Turnip draws through the Adreno 830's firmware mesh path (tu_x_fwmesh_draw)
+FW_SALT = 0x6A09E667F3BCC909   # the firmware form's key: the mesh key XOR this; its pass-through vertex shader's: mesh_vs_key of that
+def fw_key(ms_key): return ms_key ^ FW_SALT
+def fw_stride(i): return (len(i['vertex']) * 4 + 15) // 16 * 16   # a vertex's bytes in the firmware's on-chip area: its components, whole vec4s
 SC_PRIVATE = 6
 SEM_WORKGROUP, SEM_WORKGROUP_UNIFORM = 0x108, 0x148   # AcquireRelease | WorkgroupMemory; with UniformMemory too: a barrier that orders the buffer stores
 DEC_NO_CONTRACTION = 42
@@ -179,9 +191,10 @@ def _check(i):
 
 def facts(i):
     """The three header words of a task or mesh entry (the backend reads them in place of a compute shader's local size: gfx_vk_shader.c mesh_facts):
-    word 0: threads (bits 0-9) | payload words (10-19) | has a task (20) | vertices a primitive (21-23) | kind 1 task 2 mesh (24-25);  word 1: max vertices | max primitives << 16;  word 2: vertex components"""
-    kind = 1 if i['kind'] == 'ts' else 2; pay = (i['payload'] + 3) >> 2
-    w0 = (i['threads'] & 0x3ff) | (pay & 0x3ff) << 10 | (1 if i.get('task') else 0) << 20 | (i.get('verts', 3) & 7) << 21 | kind << 24
+    word 0: threads (bits 0-9) | payload words (10-19) | has a task (20) | vertices a primitive (21-23) | kind 1 task 2 mesh (24-25) | two workgroups a kernel workgroup (26:
+    wrap() packed it, shader_meshpack.py; threads then the kernel's 64);  word 1: max vertices | max primitives << 16;  word 2: vertex components"""
+    kind = 1 if i['kind'] == 'ts' else 2; pay = (i['payload'] + 3) >> 2; packed = 1 if i.get('packed') else 0
+    w0 = ((i['threads'] << packed) & 0x3ff) | (pay & 0x3ff) << 10 | (1 if i.get('task') else 0) << 20 | (i.get('verts', 3) & 7) << 21 | kind << 24 | packed << 26
     return [w0, (i.get('max_v', 0) & 0xffff) | (i.get('max_p', 0) & 0xffff) << 16, len(i.get('vertex', ()))]
 
 
@@ -205,7 +218,14 @@ def no_contraction(m):
     compute kernel has no such output. The translator writes the shader's own fused multiply-adds as Fma, and what it left as a multiply and an add the Adreno
     compiler fused in one kernel and not in the other: Ocarina of Time's grass (65a079a285d693a0 then eb021183bf9b0092) lost a few blades of the colour pass to
     the depth test, which the lighting showed as saturated white specks (1-6 speck cells in each of 5 runs; 0 in 6 screenshots of 2 runs with this; GPU time alike)"""
-    ids = [a[1] for o, a in m.ins if o in FLOAT_ARITH]
+    # GLSL Fma without NoContraction is weak: a driver may split it in one
+    # shader but fuse it in another. Protect the guest's explicit FMAs too;
+    # decorating only OpFAdd/OpFMul left the paired foliage kernels divergent.
+    glsl = {a[0] for o, a in m.ins if o == OP_EXT_IMPORT and
+            struct.pack(f'<{len(a) - 1}I', *a[1:]).split(b'\0', 1)[0] == b'GLSL.std.450'}
+    done = {a[0] for o, a in m.ins + m.new_dec if o == OP_DECORATE and a[1] == DEC_NO_CONTRACTION}
+    ids = [a[1] for o, a in m.ins if (o in FLOAT_ARITH or
+           (o == OP_EXT_INST and a[2] in glsl and a[3] == 50)) and a[1] not in done]
     for x in ids: m.decorate(x, DEC_NO_CONTRACTION)
     return len(ids)
 
@@ -350,6 +370,13 @@ def _rewrite(m, k):
         if o == OP_STORE and a[0] in pending:   # an output word: at the word the stage memory had past its output area, in the workgroup's part of vtx (a task's of taskout)
             _, dyn, cb = pending.pop(a[0]); off = c(cb - k['out_b'])
             at = off if dyn is None else val(OP_IADD, uint, as_uint(dyn), off)
+            if k.get('fw'):   # the word of the attribute blocks → vertex v, component j → the on-chip area: vbase + v * stride + j * 4
+                f = k['fw']; wd = val(OP_SHR, uint, at, c(2)); blk = c(f['ncomp'] * BLOCK)
+                v = val(OP_IADD, uint, val(OP_IMUL, uint, val(OP_UDIV, uint, wd, blk), c(BLOCK)), val(OP_AND, uint, wd, c(BLOCK - 1)))
+                j = val(OP_UDIV, uint, val(OP_UMOD, uint, wd, blk), c(BLOCK))
+                lo = val(OP_IADD, uint, val(OP_LOAD, uint, f['vbase']), val(OP_IADD, uint, val(OP_IMUL, uint, v, c(f['stride'])), val(OP_SHL, uint, j, c(2))))
+                ptr = val(OP_BITCAST, f['p_psb'], val(OP_CONSTRUCT, f['v2u'], lo, val(OP_LOAD, uint, f['vhi'])))
+                out.append((OP_STORE, [ptr, as_uint(a[1]), MEM_ALIGNED, 4])); continue
             at = val(OP_IADD, uint, val(OP_LOAD, uint, k['pbase_v']), val(OP_SHR, uint, at, c(2)))
             out.append((OP_STORE, [val(OP_ACCESS, p_u, k['dst'], c(0), at), a[1]])); continue
         out.append((o, a))
@@ -357,10 +384,14 @@ def _rewrite(m, k):
     return n
 
 
-def wrap(spv, i, lay, size, direct=None, stats=None):
+def wrap(spv, i, lay, size, direct=None, stats=None, fw=False):
     """The translated kernel (job stage_memory = lay, shared = size bytes; dmsh_meshstage.memory) wrapped as described above → SPIR-V. direct: None for _direct_ok's
-    answer, False for the copy form (a test); stats: a dict that gets 'direct' and the shared array's words"""
+    answer, False for the copy form (a test); stats: a dict that gets 'direct' and the shared array's words. fw: the firmware form (nx2android's Turnip on the Adreno 830,
+    tu_x_fwmesh_draw; docs/ADRENO830_MESH.md): entry point dm_fwmesh, the firmware's constants c0-c3 as push constants; the workgroup is c0.x * c0.y + the chunk's own;
+    vertex outputs go to the on-chip area (c1 + the chunk's workgroup * max_v * fw_stride + v * fw_stride + component * 4), indices to c2.xy (4 16-bit a triangle), the
+    primitive and vertex counts to c2.zw. Only a triangle mesh kernel in the direct form (ValueError otherwise)"""
     _check(i)
+    if fw and (i['kind'] != 'ms' or i.get('verts', 3) != 3): raise ValueError('the firmware form is for triangle mesh kernels')
     m = _Mod(spv); words = size // 4
     init_locals(m)
     if i['kind'] == 'ms': no_contraction(m)
@@ -400,6 +431,21 @@ def wrap(spv, i, lay, size, direct=None, stats=None):
     launched = i['kind'] == 'ms' and bool(i['task'])
     areas = _areas([[o] + a for o, a in m.ins], mem, lay, words)
     if direct is None: direct = _direct_ok(areas, i)
+    if fw and not direct: raise ValueError('the firmware form needs the direct stores')
+    fwc = None
+    if fw:   # pointer stores, the firmware's constants as push constants, the entry point's name
+        if not any(o == OP_CAPABILITY and a == [CAP_PSB] for o, a in m.ins): m.ins.insert(0, (OP_CAPABILITY, [CAP_PSB]))
+        ext = _string('SPV_KHR_physical_storage_buffer')   # (after the capabilities: extensions come before the extended instruction imports)
+        if not any(o == OP_EXTENSION and a == ext for o, a in m.ins):
+            at_ext = max(n for n, (o, a) in enumerate(m.ins) if o == OP_CAPABILITY) + 1; m.ins.insert(at_ext, (OP_EXTENSION, ext))
+        next(a for o, a in m.ins if o == OP_MEMORY_MODEL)[0] = ADDR_PSB64
+        v2u = m.type(OP_TYPE_VECTOR, uint, 2); p_psb = m.type(OP_TYPE_PTR, SC_PSB, uint)
+        arr16 = m.new_type(OP_TYPE_ARRAY, uint, m.const(uint, 16)); m.decorate(arr16, DEC_ARRAY_STRIDE, 4)
+        pcs = m.new_type(OP_TYPE_STRUCT, arr16); m.decorate(pcs, DEC_BLOCK); m.member_decorate(pcs, 0, DEC_OFFSET, 0)
+        v_pc = m.var(m.type(OP_TYPE_PTR, SC_PUSH, pcs), SC_PUSH, 'dm_fw'); p_pc_u = m.type(OP_TYPE_PTR, SC_PUSH, uint)
+        p_pv = m.type(OP_TYPE_PTR, SC_PRIVATE, uint); vbase, vhi = m.var(p_pv, SC_PRIVATE, 'dm_fw_vbase'), m.var(p_pv, SC_PRIVATE, 'dm_fw_vhi')
+        if m.hdr[1] >= 0x10400: ep.extend([v_pc, vbase, vhi])
+        fwc = dict(v2u=v2u, p_psb=p_psb, v_pc=v_pc, p_pc_u=p_pc_u, vbase=vbase, vhi=vhi, ncomp=len(i['vertex']), stride=fw_stride(i))
     tail_w = prim >> 2 if i['kind'] == 'ms' else lay[3] >> 2
     shift, nwords = (tail_w - inp_w, inp_w + words - tail_w) if direct else (0, words)
     area_w = (lay[3] - lay[2]) >> 2   # a mesh workgroup's attribute blocks
@@ -409,7 +455,7 @@ def wrap(spv, i, lay, size, direct=None, stats=None):
         if launched: task_v, k_v = m.var(p_pv, SC_PRIVATE, 'dm_task'), m.var(p_pv, SC_PRIVATE, 'dm_k'); priv += [task_v, k_v]
         if m.hdr[1] >= 0x10400: ep.extend(priv)   # 1.4 lists every global the entry point uses
         _rewrite(m, dict(uint=uint, bool=bool_, p_u=p_u, mem=mem, areas=areas, shift=shift, inp=inp_w, out_b=lay[2], taskout=taskout, dst=vtx if i['kind'] == 'ms' else taskout,
-                         pbase_v=pbase_v, task_v=task_v, k_v=k_v))
+                         pbase_v=pbase_v, task_v=task_v, k_v=k_v, fw=fwc))
         mem_arr = next(ptr_ty[a[0]][1] for o, a in m.ins if o == OP_VARIABLE and a[1] == mem)   # the shared array's size, by a constant of its own
         at = next(n for n, (o, a) in enumerate(m.ins) if o == OP_TYPE_ARRAY and a[0] == mem_arr)
         nc = m.id(); m.ins.insert(at, (OP_CONST, [uint, nc, nwords])); m.ins[at + 1][1][2] = nc
@@ -418,6 +464,10 @@ def wrap(spv, i, lay, size, direct=None, stats=None):
     f.emit(OP_FUNCTION, void, new_main, 0, fn_void); f.block()
     c = f.c
     lid = f.load(uint, v_lid); wg = f.val(OP_EXTRACT, uint, f.load(v3, v_wg), 0)
+    if fw:   # the game's workgroup: the firmware's chunk (c0.x) * its size (c0.y) + the chunk's own; the vertex area: c1 + the chunk's workgroup's part
+        pc = lambda n: f.load(uint, f.chain(fwc['p_pc_u'], fwc['v_pc'], c(0), c(n)))
+        lw = wg; wg = f.add(f.mul(pc(0), pc(1)), lw)
+        f.store(fwc['vbase'], f.add(pc(4), f.mul(lw, c(i['max_v'] * fw_stride(i))))); f.store(fwc['vhi'], pc(5))
     f.loop(lid, c(nwords), c(thr), lambda k: f.store(f.chain(p_wg_uint, mem, k), c(0)))   # the stage memory starts at zero
     f.barrier()
     if i['kind'] == 'ts' or not i['task']:
@@ -460,6 +510,35 @@ def wrap(spv, i, lay, size, direct=None, stats=None):
             abase = f.mul(wg, c(area_w))
             f.loop(lid, c(area_w), c(thr), lambda n: f.store(f.chain(p_u, vtx, c(0), f.add(abase, n)), f.load(uint, f.chain(p_wg_uint, mem, f.add(c(out_w), n)))))
         else: f.loop(lid, c(max_v), c(thr), vertex)
+        if fw:   # indices to c2.xy + the chunk's workgroup * max_p * 8: (i0 | i1 << 16, i2) a triangle; counts to c2.zw: primitives, and vertices c0.y words on
+            def psb_store(lo, hi, v): f.emit(OP_STORE, f.val(OP_BITCAST, fwc['p_psb'], f.val(OP_CONSTRUCT, fwc['v2u'], lo, hi)), v, MEM_ALIGNED, 4)
+            def byte_at(b):
+                word = f.load(uint, f.chain(p_wg_uint, mem, f.shr(b, c(2)))); return f.band(f.shr(word, f.shl(f.band(b, c(3)), c(3))), c(0xff))
+            ib = f.add(pc(8), f.mul(lw, c(max_p * 8)))
+            def tri(p):
+                at = f.add(c(prim + 4), f.mul(p, c(3)))
+                # each index within the workgroups vertices: a culling kernel can leave stale or larger bytes, harmless in the emulations
+                # buffers but outside the workgroups slot of the firmwares on-chip area (the GPU hung in Ocarina of Time)
+                vmax = c(max_v - 1)
+                i0, i1, i2 = (f.val(OP_EXT_INST, uint, glsl, GLSL_UMIN, byte_at(b), vmax) for b in (at, f.add(at, c(1)), f.add(at, c(2))))
+                lo = f.add(ib, f.shl(p, c(3)))
+                psb_store(lo, pc(9), f.val(OP_OR, uint, i0, f.shl(i1, c(16)))); psb_store(f.add(lo, c(4)), pc(9), i2)
+            f.loop(lid, np_, c(thr), tri)
+            def counts():
+                psb_store(f.add(pc(10), f.shl(lw, c(2))), pc(11), np_)
+                psb_store(f.add(pc(10), f.shl(f.add(pc(1), lw), c(2))), pc(11), c(max_v))
+            f.if_zero(lid, counts)
+            f.emit(OP_RETURN); f.emit(OP_FUNCTION_END)
+            m.new_fn = f.code; ep[1] = new_main
+            for o, a in m.ins:
+                if o == OP_EXEC_MODE and a[0] == old_main: a[0] = new_main
+            # the entry point's name (OpEntryPoint and the function's OpName)
+            sl = 1
+            while not any(((ep[2 + sl - 1] >> s) & 0xff) == 0 for s in (0, 8, 16, 24)): sl += 1
+            ep[2:2 + sl] = _string(FW_ENTRY)
+            m.new_dec.append((OP_NAME, [new_main] + _string(FW_ENTRY))); m.new_dec.append((OP_NAME, [old_main] + _string('dm_stage_body')))
+            i['packed'] = 0
+            return m.bytes()
         nidx = f.mul(np_, c(verts)); ibase = f.mul(wg, c(max_p * verts))
         def index(n):
             at = f.add(c(prim + 4), n); word = f.load(uint, f.chain(p_wg_uint, mem, f.shr(at, c(2))))
@@ -474,6 +553,44 @@ def wrap(spv, i, lay, size, direct=None, stats=None):
     for o, a in m.ins:
         if o == OP_EXEC_MODE and a[0] == old_main: a[0] = new_main
     m.new_dec.append((OP_NAME, [new_main] + _string('main'))); m.new_dec.append((OP_NAME, [old_main] + _string('dm_stage_body')))
+    out = m.bytes(); i['packed'] = 0
+    if PACK and thr == 32:
+        try: out, pst = shader_meshpack.pack(out, launched); i['packed'] = 1
+        except ValueError as e: pst = {'unpacked': str(e)}
+        if stats is not None: stats.update(pack=pst)
+    return out
+
+
+def vertex_shader_fw(i):
+    """The pass-through vertex stage of the firmware form (entry point dm_fwmesh_vs): component k of the vertex is word k of its fw_stride bytes, read as vec4 inputs at
+    locations 0.. (input k // 4, component k % 4; the host's vertex input: binding 0, stride fw_stride, R32G32B32A32_UINT at 16 * n) → SPIR-V 1.3"""
+    _check(i)
+    comps = i['vertex']; ncomp = len(comps); nvec = (ncomp + 3) // 4
+    m = _Mod()
+    m.ins += [(OP_CAPABILITY, [1]), (OP_MEMORY_MODEL, [0, 1])]
+    void = m.type(OP_TYPE_VOID); uint = m.type(OP_TYPE_INT, 32, 0); int_ = m.type(OP_TYPE_INT, 32, 1); float_ = m.type(OP_TYPE_FLOAT, 32); bool_ = m.type(OP_TYPE_BOOL)
+    v4 = m.type(OP_TYPE_VECTOR, float_, 4); u4 = m.type(OP_TYPE_VECTOR, uint, 4); fn_void = m.type(OP_TYPE_FN, void)
+    p_in_u4 = m.type(OP_TYPE_PTR, SC_INPUT, u4)
+    ins_ = [m.var(p_in_u4, SC_INPUT, f'in{n}', [(DEC_LOCATION, n)]) for n in range(nvec)]
+    pv = m.new_type(OP_TYPE_STRUCT, v4); m.decorate(pv, DEC_BLOCK); m.member_decorate(pv, 0, DEC_BUILTIN, BI_POSITION)
+    p_out_pv = m.type(OP_TYPE_PTR, SC_OUTPUT, pv); v_pv = m.var(p_out_pv, SC_OUTPUT, 'gl_PerVertex')
+    p_out_v4 = m.type(OP_TYPE_PTR, SC_OUTPUT, v4)
+    locs = sorted({n for n, _ in comps if isinstance(n, int)})
+    outs = {n: m.var(p_out_v4, SC_OUTPUT, f'out{n}', [(DEC_LOCATION, n)]) for n in locs}
+    main = m.id(); m.ins.append((OP_ENTRY, [0, main] + _string(FW_VS_ENTRY) + ins_ + [v_pv] + [outs[n] for n in locs]))
+    m.new_dec.append((OP_NAME, [main] + _string(FW_VS_ENTRY)))
+    f = _Fn(m, uint, bool_); f.emit(OP_FUNCTION, void, main, 0, fn_void); f.block()
+    vals = [f.load(u4, v) for v in ins_]
+    f0, f1 = m.const(float_, 0), m.const(float_, 0x3f800000)
+    def value(n):
+        parts = []
+        for k in range(4):
+            if (n, k) in comps: j = comps.index((n, k)); parts.append(f.val(OP_BITCAST, float_, f.val(OP_EXTRACT, uint, vals[j // 4], j % 4)))
+            else: parts.append(f1 if k == 3 else f0)
+        return f.val(OP_CONSTRUCT, v4, *parts)
+    f.store(f.chain(p_out_v4, v_pv, m.const(int_, 0)), value(None))
+    for n in locs: f.store(outs[n], value(n))
+    f.emit(OP_RETURN); f.emit(OP_FUNCTION_END); m.new_fn = f.code
     return m.bytes()
 
 

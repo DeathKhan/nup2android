@@ -21,6 +21,11 @@ class CopyBack(unittest.TestCase):
         start = core.index('static void pools_readback_barrier(VkCommandBuffer cb) {')
         function = core[start:core.index('\n}\n', start)+3]
         harness = r'''
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wunused-but-set-global"
+#pragma clang diagnostic ignored "-Wself-assign"
+#endif
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan_core.h>
 #include <assert.h>
@@ -80,6 +85,7 @@ int main(void) {
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#include "range_index.h"
 typedef struct { uint32_t numer, denom; } mach_timebase_info_data_t;
 static void mach_timebase_info(mach_timebase_info_data_t *t) { t->numer = t->denom = 1; }
 static uint64_t mach_absolute_time(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec; }
@@ -437,12 +443,12 @@ int main(int argc, char **argv) {
     assert(munmap(mem, size * 5) == 0);
     return 0;
 }
-'''.replace('DIRTY', dirty).replace('CACHE_SYNC', cache_sync).replace('SYNC', sync).replace('COPY_BACK', copy_back)
+'''.replace('\nCOPY_BACK\n', '\n' + copy_back + '\n').replace('\nSYNC\n', '\n' + sync + '\n').replace('\nCACHE_SYNC\n', '\n' + cache_sync + '\n').replace('\nDIRTY\n', '\n' + dirty + '\n')
         with tempfile.TemporaryDirectory(prefix='nx2a-copyback-') as tmp:
             c, exe = Path(tmp) / 'check.c', Path(tmp) / 'check'
             c.write_text(harness, encoding='utf-8')
             subprocess.run(['cc', '-std=gnu11', '-pthread', '-Wall', '-Wextra', '-Werror',
-                            '-Wno-misleading-indentation', str(c), '-o', str(exe)], check=True)
+                            '-Wno-misleading-indentation', '-I', str(dm / 'gfx/nvn'), str(c), '-o', str(exe)], check=True)
             subprocess.run([str(exe)], check=True, timeout=15)
             for case in ('4', '5', '6', '7', '8', '9', '10', '11', '12', '15', '16', '17', '18', '19'):
                 subprocess.run([str(exe), case], check=True, timeout=15)

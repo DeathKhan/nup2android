@@ -29,9 +29,14 @@ class DescriptorCapacity(unittest.TestCase):
         cases = between(stage, '        case RK_TEX: case RK_TEX_UBO:',
                         '        case RK_TBUF: case RK_TBUF_UBO:')
         fallback = between(stage, '        default: {   // unknown:',
-                           '        wr->pBufferInfo = &bi[nw];')
+                           '        int ro_ubo =')
         # The fallback slice includes the switch's closing brace.
         code = r'''
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wunused-but-set-global"
+#pragma clang diagnostic ignored "-Wself-assign"
+#endif
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan_core.h>
 #include <assert.h>
@@ -51,6 +56,9 @@ static VkSampler samp_dynamic_slot(int st, int slot, int dynslots) { (void)st; (
 ''' + between(header, 'enum { RK_SUPPORT', '_Static_assert(sizeof(dmsv_bind)') + r'''
 static struct { uint64_t tex[6][256], img[6][32], samp[6][32], tex_sseq[6][256]; } S;
 static uint64_t g_tex_sseq, g_num_um, g_num_im;
+// The native table compile (gfx_vk_native_cache.inc) watches stage_set's textures: not this test's, off
+static int g_native_compiling;
+static void nc_observe_texture(int st, const dmsv_bind *b, uint64_t h, const VkDescriptorImageInfo *ii, int number) { (void)st; (void)b; (void)h; (void)ii; (void)number; }
 // GCC: the harness keeps the address of stage_set's scratch array to check the writes into it, and reads it only while that call runs
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic ignored "-Wdangling-pointer"

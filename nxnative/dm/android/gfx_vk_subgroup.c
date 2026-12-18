@@ -14,7 +14,8 @@
 // predicate, all-equal and elect are true. That is exact for warp code that finds its lanes with a ballot (the scalarizing patterns met: one lane does the work
 // for those that agree); code that assumes all 32 lanes are there (a butterfly sum) gets the lane's own share. The built-in variables become Private variables
 // that hold those values, so loads through access chains read them too (Legends: Z-A's compute shaders read SubgroupLtMask a word at a time), and the
-// subgroup capabilities and extensions go. Ballot counts and finds, inverse ballots, arithmetic, rotates and partitions are not covered (none in Pokopia's
+// subgroup capabilities and extensions go. A reduction or inclusive scan (the translator's native warp reductions: clustered, a class Qualcomm's 512.800
+// driver lacks) is the invocation's own value. Ballot counts and finds, inverse ballots, exclusive scans, rotates and partitions are not covered (none in Pokopia's
 // or Legends: Z-A's bundles, which use all, any, ballot, shuffle, the invocation ID and the less mask): such a module is left as it is, and *why names the opcode.
 #include <stdint.h>
 #include <stdio.h>
@@ -25,8 +26,9 @@ uint32_t *spv_one_lane(const uint32_t *w, uint32_t nw, uint32_t ops, uint32_t *o
 
 // the class a subgroup opcode needs (VkSubgroupFeatureFlagBits: basic 1, vote 2, arithmetic 4, ballot 8, shuffle 0x10, shuffle relative 0x20, clustered 0x40,
 // quad 0x80, partitioned 0x100, rotate 0x200), 0 for any other opcode; *to: what it becomes in a subgroup of one ('v' its operand *arg, 't' true, 'b' its predicate
-// *arg as bit 0 of a ballot, 0 not covered)
-static uint32_t sg_op(uint32_t op, char *to, uint32_t *arg) {
+// *arg as bit 0 of a ballot, 0 not covered). x, n: the instruction (an arithmetic operation's class depends on its group operation)
+static uint32_t sg_op(const uint32_t *x, uint32_t n, char *to, uint32_t *arg) {
+    uint32_t op = x[0] & 0xffff;
     *to = 0; *arg = 4;   // OpGroupNonUniform*: result type, result, scope, then the value or predicate
     switch (op) {
     case 333: *to = 't'; return 1;                          // Elect
@@ -42,7 +44,10 @@ static uint32_t sg_op(uint32_t op, char *to, uint32_t *arg) {
     case 4428: case 4429: *to = 'v'; *arg = 3; return 2;    // SubgroupAllKHR, SubgroupAnyKHR,
     case 4430: *to = 't'; return 2;                         // SubgroupAllEqualKHR
     }
-    return op >= 340 && op <= 344 ? 8 : op >= 349 && op <= 364 ? 4 : op == 4431 ? 0x200 : op == 5296 ? 0x100 : op == 5110 || op == 5111 ? 0x80 : 0;   // inverse ballot, bit extract / count, find LSB / MSB; arithmetic; RotateKHR; PartitionNV; QuadAll / QuadAnyKHR
+    // arithmetic (result type, result, scope, group operation, value): Reduce 0 and InclusiveScan 1 of one invocation are its value, ClusteredReduce 3 too and
+    // needs the clustered class as well; an ExclusiveScan 2 (the operation's identity) is not covered
+    if (op >= 349 && op <= 364) { uint32_t g = n > 4 ? x[4] : 2; *arg = 5; if (g != 2) *to = 'v'; return g == 3 ? 0x44 : 4; }
+    return op >= 340 && op <= 344 ? 8 : op == 4431 ? 0x200 : op == 5296 ? 0x100 : op == 5110 || op == 5111 ? 0x80 : 0;   // inverse ballot, bit extract / count, find LSB / MSB; RotateKHR; PartitionNV; QuadAll / QuadAnyKHR
 }
 // what a subgroup built-in holds in a subgroup of one: 1 the value 1 (SubgroupSize), 2 bit 0 (SubgroupEq / Ge / LeMask), 3 zero (SubgroupLocalInvocationId,
 // SubgroupGt / LtMask), -1 not covered (SubgroupMaxSize, NumSubgroups, SubgroupId: compute only, which every device gives subgroups), 0 not a subgroup built-in
@@ -81,7 +86,7 @@ uint32_t *spv_one_lane(const uint32_t *w, uint32_t nw, uint32_t ops, uint32_t *o
     if (nw < 5 || w[0] != 0x07230203 || w[3] > 1u << 22) return NULL;   // (a module that is not SPIR-V is the driver's to refuse)
     uint32_t used = 0, bad = 0, badbi = 0, nops = 0, a; char to;
     for (uint32_t i = 5; i < nw;) { uint32_t n = w[i] >> 16, op = w[i] & 0xffff; if (!n || i + n > nw) return NULL;
-        uint32_t cl = sg_op(op, &to, &a); if (cl) { used |= cl; nops++; if ((!to || (to != 't' && n <= a)) && !bad) bad = op; }
+        uint32_t cl = sg_op(&w[i], n, &to, &a); if (cl) { used |= cl; nops++; if ((!to || (to != 't' && n <= a)) && !bad) bad = op; }
         if (op == 71 && n >= 4 && w[i + 2] == 11) { int k = sg_builtin(w[i + 3]); if (k) used |= w[i + 3] >= 4416 ? 8 : 1; if (k < 0 && !badbi) badbi = w[i + 3]; }   // OpDecorate BuiltIn
         i += n; }
     if (!(used & ~ops)) return NULL;
@@ -109,7 +114,7 @@ uint32_t *spv_one_lane(const uint32_t *w, uint32_t nw, uint32_t ops, uint32_t *o
             if (t[x[1]].sc != 1 || t[x[1]].to >= bound) { snprintf(why, nwhy, "opcode %u into built-in", op); goto out; }
             p_priv(&c, t[x[1]].to); t[x[2]].mark = 2; }
         else if (op == 57 || op == 169 || op == 245) { for (uint32_t k = 3; k < n; k++) if (x[k] < bound && t[x[k]].mark) { snprintf(why, nwhy, "opcode %u with a built-in's pointer", op); goto out; } }   // a call, select or phi of one
-        else if (sg_op(op, &to, &a)) {
+        else if (sg_op(x, n, &to, &a)) {
             if (to == 't') { if (!ID(1)) { snprintf(why, nwhy, "opcode %u of an unexpected type", op); goto out; } k_true(&c, x[1]); }
             else if (to == 'b') { if (!ID(1) || t[x[1]].ncomp != 4 || t[x[1]].comp >= bound || !t[t[x[1]].comp].isint) { snprintf(why, nwhy, "opcode %u of an unexpected type", op); goto out; }
                                   k_int(&c, t[x[1]].comp, 1); k_int(&c, t[x[1]].comp, 0); } } }
@@ -128,7 +133,7 @@ uint32_t *spv_one_lane(const uint32_t *w, uint32_t nw, uint32_t ops, uint32_t *o
             for (; k < n; k++) if (!(x[k] < bound && t[x[k]].mark == 1)) o[no++] = x[k];
             o[at] = (no - at) << 16 | 15; continue; }
         if ((op == 65 || op == 66 || op == 83) && ID(2) && t[x[2]].mark == 2) { memcpy(o + no, x, (size_t)n * 4); o[no + 1] = t[t[x[1]].to].priv; no += n; continue; }   // a pointer into it: Private
-        if (sg_op(op, &to, &a)) {
+        if (sg_op(x, n, &to, &a)) {
             // a ballot: OpSelect(predicate, 1, 0) into word 0 of an OpCompositeConstruct (a scalar condition with vector results is SPIR-V 1.4's, and the translator writes 1.3)
             if (to == 'b') { uint32_t ct = t[x[1]].comp, k0 = t[ct].k0, b = c.nb++, y[13] = {6u << 16 | 169, ct, b, x[a], t[ct].k1, k0, 7u << 16 | 80, x[1], x[2], b, k0, k0, k0};
                              memcpy(o + no, y, sizeof y); no += 13; }

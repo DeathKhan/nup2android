@@ -32,3 +32,7 @@ setting	docked=0
 env	DM_VK_FDZ=0
 env	DM_NVN_ASYNC=1
 env	DM_PIN_REPLAY=prime
+# 2026-11-19 (Odin 3, Qualcomm driver, beneath Hyrule Castle, update 1.4.2): DM_VK_MT_REPLAY=1 (vkCmd* calls on a recorder thread): replay thread 9.4-10.9 -> 4.3-5.5 ms
+# of CPU a frame (recorder 4.6-5.9 ms beside it), frames held at one vsync 819 -> 1,472 of 1,800 (the spot moved by an autosave between the runs). Turnip (nx2android Mesa,
+# 2896a404d1 and 68b053b389) lost the GPU within seconds at a one-draw full-screen pass (vertex 532eac61d849394f), with and without the recorder: not in the profile
+env	DM_VK_MT_REPLAY=1

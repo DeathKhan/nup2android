@@ -1,0 +1,44 @@
+# ACNH 2.0.0 main timing fixes (patches.py timing_fixes): site, kind, word, what
+0x23993dc	fscale0	bd400100	the animation system update (main+0x2c8c140, from main+0x23990c0) steps every animation by a static step of 1.0 a 30 fps frame (main+0x43a4b30): times the step in 30 fps frames
+0x63040	step30	bd4ea501	a library update (main+0x2cadab0, the animation library region) takes 1/30 s an update: the host step
+0x63060	step30	bd4ea500	the same update without its second object (main+0x2cad800): the host step
+0xc8fc84	step30	bd4ea508	velocity x 1/30 added to +0x410 an update (main+0xc8fc60): the host step
+0x14f2c18	step30	bd4ea503	velocity x 1/30 added to +0x2dc / +0x2e4 an update (main+0x14f2b..): the host step
+0x28b2ba8	fscale0	bd44d260	the environment manager hands its step (+0x4d0, 1.0 an update) to the sky / water scroll timers (main+0x2834ed0 → main+0x2853440): times the step in 30 fps frames
+0x7ec74	tickhold	71000508	countdown clamped at 0 (subs #1; b.lt past the store), live every update in the audit (audit slot 37)
+0x1b23e0	tickhold	71000508	countdown clamped at 0 (subs #1; b.lt past the store), live every update in the audit (audit slot 177)
+0x1c9120	tickhold	71000529	countdown clamped at 0 (subs #1; b.lt past the store), live every update in the audit (audit slot 202)
+0x2a7a78	tickhold	71000508	countdown clamped at 0 (subs #1; b.lt past the store), live every update in the audit (audit slot 319)
+0x8177f4	tickhold	71000508	countdown clamped at 0 (subs #1; b.lt past the store), live every update in the audit (audit slot 476)
+0xa4308c	tickhold	71000529	countdown clamped at 0 (subs #1; b.lt past the store), live every update in the audit (audit slot 742)
+0xa43170	tickhold	71000508	countdown clamped at 0 (subs #1; b.lt past the store), live every update in the audit (audit slot 743)
+0x1265d94	tickhold	71000508	countdown clamped at 0 (subs #1; b.lt past the store), live every update in the audit (audit slot 1747)
+0x126979c	tickhold	71000529	countdown clamped at 0 (subs #1; b.lt past the store), live every update in the audit (audit slot 1749)
+0x17b6d30	tickhold	71000509	countdown clamped at 0 (subs #1; b.lt past the store), live every update in the audit (audit slot 2645)
+0x1d10728	tickhold	71000508	countdown clamped at 0 (subs #1; b.lt past the store), live every update in the audit (audit slot 3156)
+0x29e1fd4	tickhold	71000508	countdown clamped at 0 (subs #1; b.lt past the store), live every update in the audit (audit slot 4647)
+0x20a6ff8	tickhold	7100054a	countdown of three flags in main+0x20a6c40 (subs #1; b.lt; cmp #0 / #1; flag set when it runs out) (audit slot 3437)
+0x20a7048	tickhold	7100054a	countdown of three flags in main+0x20a6c40 (subs #1; b.lt; cmp #0 / #1; flag set when it runs out) (audit slot 3438)
+0x20a709c	tickhold	71000529	countdown of three flags in main+0x20a6c40 (subs #1; b.lt; cmp #0 / #1; flag set when it runs out) (audit slot 3439)
+0xb7f3a0	tick	51000508	countdown at +0xba0 while above 0 (main+0xb7f280) (audit slot 837)
+0xd18584	tick	11000508	count-up clamped at its limit (+0x158..+0x174) in main+0xd183f0 (audit slot 1036)
+0xd185a8	tick	11000508	count-up clamped at its limit (+0x158..+0x174) in main+0xd183f0 (audit slot 1037)
+0xd185cc	tick	11000508	count-up clamped at its limit (+0x158..+0x174) in main+0xd183f0 (audit slot 1038)
+0xd185f0	tick	11000508	count-up clamped at its limit (+0x158..+0x174) in main+0xd183f0 (audit slot 1039)
+0x1379610	tick	11000508	count-up at +0x1b4 compared with the limit at +0x1b8 (main+0x1379450) (audit slot 1865)
+0x146e704	tick	11000529	count-up while below 1349 (main+0x146dfc0) (audit slot 2033)
+0x1a0fe94	tick	11000508	count-up to 6, then reset (main+0x1a0f4b0) (audit slot 2880)
+0x29fb580	tick	11000509	count-up compared with 2 (main+0x29fb560) (audit slot 4670)
+0x985edc	scale1	1e212800	float timer + 1.0 an update, acts at 5.0 (main+0x985ec0) (audit slot 669)
+0x29f9a74	scale0	1e212800	progress += its rate (+0xd0) an update until 1.0 (main+0x29f9780) (audit slot 4665)
+0x4c448	fscale8	bc785b28	a simulation in the animation library (main+0x2cc3ea0, its substeps from main+0x4c290) takes its step from a table {0.1, 1/30} (main+0x397bb38) an update: times the step in 30 fps frames
+0x15593a0	wscale10	b957ea6a	the player's move (main+0x15592d0): its forward speed (+0x17e8, distance an update) is moved into the move vector; times the step in 30 fps frames (audit slot 6010)
+0x1605eac	lerpstore0	bd17ea60	the walk state (main+0x1605ad0) stores the forward speed it stepped towards its target this update (main+0x1604ce0): the change times the step in 30 fps frames (audit slot 6011)
+0x1605e00	scale0	1e212800	the walk state steps +0x1784 up by its rate an update: the rate times the step in 30 fps frames (audit slot 6012)
+0x1605e18	scale0	1e203820	the walk state steps +0x1784 down by its rate an update: the rate times the step in 30 fps frames (audit slot 6013)
+0x358f0	iscale2	b9400008	the angle chase (main+0x358f0, 87 callers: an angle at [x0] moved towards a target by a step an update; the player's turn at actor +0x2b4 from the walk state) takes its step times the step in 30 fps frames (audit slot 6020)
+0x1605f04	scale9	1e222921	the walk state steps +0x1804 (an animation rate it hands on) up by its rate an update: the rate times the step in 30 fps frames (audit slot 6021)
+0x1605f1c	scale9	1e293841	the walk state steps +0x1804 down by its rate an update: the rate times the step in 30 fps frames (audit slot 6022)
+0x28cf868	premul0	f9403e76	the layout animator update (main+0x28cf840) takes the step its owner returns (virtual +0x128; main+0x2a57de0 for the dialogue box, other getters for other layouts) and updates each animator (main+0x28cdf6c) by it: the step times the step in 30 fps frames, for every owner class (audit slot 6031)
+0x107c318	premul0	1e220800	the text budget (main+0x107c2e0: characters emitted this update at [t] against a float budget at [t+4], refilled by rate x [t+8] when spent; used by the dialogue typewriter gate main+0x10740f0 and by the controller sequencers at +0x1488 / +0x1af8 through main+0x1025328): the refill rate times the step in 30 fps frames, so a line reveals as many characters a second at 60 as at 30 (audit slot 6040)
+0x107430c	tick	51000929	the dialogue typewriter gate (controller vtable main+0x42b4a48 slot +0x28, main+0x10740f0 / main+0x10741d0) counts its pause wait at +0x21a8 down by 2 an update: by 2 on updates with a 30 fps tick only (audit slot 6041)
