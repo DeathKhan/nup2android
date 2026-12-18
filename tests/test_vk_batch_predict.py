@@ -32,6 +32,7 @@ def between(text, start, end):
 
 
 @unittest.skipUnless(shutil.which('cc'), 'a host C compiler is required')
+@unittest.skipUnless(host_cc.sanitizers(), 'a host C compiler with ASan and UBSan is required (MinGW has neither)')
 class BatchPredict(unittest.TestCase):
     def test_read_ahead_across_render_targets(self):
         src = (ROOT / 'nxnative/dm/android/gfx_vk_exec.c').read_text(encoding='utf-8')
