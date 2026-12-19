@@ -1,0 +1,51 @@
+# Rapid A/B Benchmarking on Android Devices
+
+Any agent or developer testing host (`libdmhost.so`), Turnip driver (`libvulkan_freedreno.so`), or `IR3_X_*` / `DM_*` optimizations **must** use the isolated benchmark profile runner (`devtools/bench_profile.py`) so the device's daily-driver shader cache and configuration are never invalidated or polluted.
+
+## Why Isolation Matters
+
+- A full pre-warmed `vk_pipeline_cache.bin` (for example, Ocarina of Time Remake's 40,629-shader `v2` cache at ~674 MB) takes ~45 minutes to compile on-device.
+- **Any Mesa/Turnip commit changes `driver_uuid` (`MESA_GIT_SHA1`)**, which invalidates `vk_pipeline_cache.bin` on launch.
+- Running `cp` as root onto `vk_pipeline_cache.bin` changes its owner to `root:ext_data_rw` (`0600`), making it unreadable by the app UID.
+- Leaving `DM_VK_PREWARM=0`, `DM_VK_COMPUTE_FILL=0`, or `svc power stayon true` behind breaks normal gameplay (causing 200-1200 ms first-sight hitches or screen burn-in).
+
+## Standard Workflow (`devtools/bench_profile.py`)
+
+Set the target device via `devtools/device.json` or `NX2A_DEVICE` / `NX2A_PACKAGE` (on the `arch` dev host, use the `~/bin/odin-bench --game oot|dk|smo` wrapper):
+
+```sh
+# 1. Check that the device is in clean DAILY-DRIVER mode
+python3 devtools/bench_profile.py status
+
+# 2. Run an isolated A/B test (stashes daily-driver files via atomic mv, runs, restores on exit)
+python3 devtools/bench_profile.py run \
+  --tag fix20-exp1 \
+  --driver /path/to/libvulkan_freedreno.so \
+  --host /path/to/libdmhost.so \
+  --gpu-freq 1100 \
+  --warm-s 55 \
+  --measure-s 45 \
+  --cool-to 65 \
+  --screenshot /tmp/exp1.png
+
+# 3. Re-run with the already-warmed isolated bench cache for fast host/env A/B (--warm-s 0)
+python3 devtools/bench_profile.py run \
+  --tag fix20-exp1 \
+  --host /path/to/libdmhost_v2.so \
+  --gpu-freq 1100 \
+  --measure-s 45 \
+  --screenshot /tmp/exp2.png
+
+# 4. Emergency manual restore if a hard device reboot interrupted a run
+python3 devtools/bench_profile.py restore
+```
+
+## Non-Negotiable Benchmarking Rules
+
+1. **Never touch daily-driver caches directly.** Always use `devtools/bench_profile.py` (which atomically `mv`s `vk_pipeline_cache.bin`, `vk_gpl_warm.done`, `vk_gpl_warm.at`, `vk_compute_fill.done`, and `env.txt` into `.bench_daily_stash/` and restores them unconditionally in a `finally:` block).
+2. **Never commit bench-only flags to `android.tsv`.** Flags like `DM_VK_PREWARM=0`, `DM_VK_NOPREWARM=1`, `DM_VK_GPL_WARM=0`, `DM_VK_COMPUTE_FILL=0`, and `DM_VK_FAST_DRAW=2` are strictly temporary test-profile overrides.
+3. **Always compare at the same GPU clock and cool SoC temperature.** Lock or verify `gpuclk` (`--gpu-freq 900` or `1100`) and wait for SoC cooldown (`--cool-to 65`) between runs — back-to-back 1100 MHz runs throttle past 95 C and skew timings.
+4. **Always warm before measuring.** When testing a new Turnip binary or new `IR3_X_*` / `TU_*` codegen flag, run a `--warm-s` pass first so pipeline compilation does not pollute steady-state `replay`, `recorder`, or `GPU` timings.
+5. **Always visually inspect screenshots.** Pull `--screenshot` and inspect it before claiming a win. Zero visual cuts, zero lighting/foliage regressions, and zero memo/fast-draw differences (`0 differences`).
+6. **Keep `adb shell` calls short.** Sleep on the host between short `adb shell` commands; long silent `adb shell` sessions drop over wireless ADB/Termux SSH.
+7. **Bundle Turnip promotions.** Only update the daily-driver Turnip driver (triggering a full `v2` re-warm) when a bundled release delivers a clear, verified win across target games.
