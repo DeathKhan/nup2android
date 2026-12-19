@@ -150,7 +150,11 @@ def stash_daily(bench_tag, host_so, driver_so, extra_envs, gpu_freq_mhz):
         "DM_VK_COMPUTE_FILL=0",
     ]
     if gpu_freq_mhz:
-        env_lines.append(f"DM_GPU_MIN_FREQ={int(gpu_freq_mhz) * 1000000}")
+        env_lines.extend([
+            "DM_GPU_FLOOR_AUTO=0",
+            "DM_GPU_FLOOR_HOLD=0",
+            f"DM_GPU_MIN_FREQ={int(gpu_freq_mhz) * 1000000}",
+        ])
     env_lines.extend(extra_envs)
     env_append = "\n".join(env_lines)
 
