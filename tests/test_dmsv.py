@@ -224,7 +224,7 @@ static void *index_only_mmap(void *addr, size_t len, int prot, int flags, int fd
     }
     return p;
 }
-typedef void *VkShaderModule, *VkDescriptorSetLayout, *VkBuffer;
+typedef void *VkShaderModule, *VkDescriptorSetLayout, *VkPipelineLayout, *VkBuffer;
 typedef uint64_t VkDeviceSize;
 ''' + pools + '\n' + types + r'''
 #define mmap index_only_mmap
