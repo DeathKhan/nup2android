@@ -59,7 +59,7 @@ env	DM_VK_ROT_DIRECT=1
 env	DM_VK_CS_NARROW_BAR=3
 env	DM_VK_BAR_NARROW=3
 env	DM_VK_PASS_BAR_DEDUP=2
-env	DM_VK_ORDER_KEEP=1
+env	DM_VK_ORDER_KEEP=0x27
 
 # Bundled Mesa Turnip A830 (OOT-fix18) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
 env	DM_VK_PCACHE_SAVE_RSS_MB=9000

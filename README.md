@@ -29,12 +29,12 @@ Screenshots from the Odin 3 (the game's own picture, overlay off); frame rates a
 | Game | State on the Odin 3 (bundled [Turnip A830 `OOT-fix18`](https://github.com/DeathKhan/mesa-turnip-a830)) |
 |---|---|
 | The Legend of Zelda: Ocarina of Time (Switch 2) | **40–60 fps** (locked 40 fps in Kokiri Village, 60 fps in interiors like the Deku Tree), zero visual cuts, mailbox presentation, low-latency stick input, and live pause-menu resolution/SGSR/40 fps cap controls |
-| Donkey Kong Bananza (Switch 2, with DLC) | **40–60 fps** (60 fps in most play, movies at 30; heavy Peel Peak 15.8k-draw scene GPU cut **18.58 → 15.44 ms (-16.9%)**, CPU replay **-18.4%**); handheld mode by default |
+| Donkey Kong Bananza (Switch 2, with DLC) | **40–60 fps** (60 fps in most play, movies at 30; heavy Peel Peak 15.8k-draw scene GPU cut **18.58 → 14.94 ms (-19.6%)**, CPU replay **15.53 → 11.01 ms (-29.1%)**, NVN submit+present **-30.7%** with `DM_VK_ORDER_KEEP=0x27`); handheld mode by default |
 | Nintendo Switch 2 Welcome Tour (Switch 2) | **Locked 60 fps** (intro video, expo hall, and mouse exhibits; steady-state GPU cut **3.16 → 2.57 ms (-18.7%)**, CPU replay **-29%**) |
 | Pokémon Legends: Arceus (Switch) | **Locked 60 fps** at real-time speed (Obsidian Fieldlands GPU cut **6.67 → 6.01 ms (-9.9%)**); pause menu picks 60 or 30 |
-| The Legend of Zelda: Breath of the Wild (Switch) | **Locked 60 fps** outdoors in Hyrule Field (`7.2 ms` GPU p50, `17.0 ms` p95 frame time, zero visual cuts) |
-| The Legend of Zelda: Tears of the Kingdom (Switch) | **Locked 60 fps** in caves/interiors (`7.2 ms` GPU p50, two-stage replay `DM_VK_MT_REPLAY=2`, `-4.2%` title GPU) |
-| Super Mario Odyssey (Switch) | **Locked 60 fps** in Cascade Kingdom (GPU cut **9.54 → 6.64 ms (-30.4%, -17.5%/MHz)**, `54 °C` SoC); shake to throw Cappy |
+| The Legend of Zelda: Breath of the Wild (Switch) | **Locked 60 fps** outdoors in Hyrule Field (`9.7–10.6 ms` GPU p50 at `607 MHz` / `51 °C`, `7.2 ms` at `832 MHz`, `4.1 ms` Turnip recorder, zero visual cuts) |
+| The Legend of Zelda: Tears of the Kingdom (Switch) | **Locked 60 fps** in caves/interiors (`10.4 ms` GPU p50 at `607 MHz` / `54 °C`, `3.5 ms` Turnip recorder, two-stage replay `DM_VK_MT_REPLAY=2`, alias-region exhaustion fixed) |
+| Super Mario Odyssey (Switch) | **Locked 60 fps** in Cascade Kingdom (`7.6–9.2 ms` GPU p50 at `443 MHz` / `43 °C`, **-30.4%** vs stock; let first-launch shader prewarm finish after driver updates); shake to throw Cappy |
 | Kirby and the Forgotten Land (Switch) | **Locked 60 fps** in Waddle Dee Town (GPU cut **7.89 → 7.51 ms (-4.8%)**) |
 | Animal Crossing: New Horizons (Switch) | **Locked 60 / 30 fps** (Isabelle broadcast GPU cut **4.13 → 2.75 ms (-33.4%)**) |
 | Tomodachi Life: Living the Dream (Switch) | **Locked 30 fps** (native cap; GPU cut **5.37 → 5.24 ms (-2.4%)**) |
