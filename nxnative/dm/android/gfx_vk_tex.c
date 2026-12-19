@@ -1106,6 +1106,7 @@ int vk_droplog_take(uint64_t from, const void **out, int max, uint64_t *to) {
 }
 static void vk_tex_view_drop_all(vkimg_t *im) {
     pthread_mutex_lock(&g_view_mu);
+    im->last_view = NULL;
     native_image_changed(im);
     g_droplog[g_droplog_seq % DROPLOG_N] = im; __atomic_store_n(&g_droplog_seq, g_droplog_seq + 1, __ATOMIC_RELEASE);
     vview *v = nvn_hm_get(&g_views, &im); g_tex_gen++; { extern uint64_t g_tex_gen_why[4]; g_tex_gen_why[2]++; } vk_tex_diag_native(TEX_DIAG_VIEW_DROP, NULL, im);
@@ -1246,10 +1247,15 @@ VkImageView vk_tex_view_as(const tex_t *t, const view_t *vw, int dim, int arraye
     // image allows it: its format list (fixed_fmt) names it, else the image is MUTABLE_FORMAT
     if (vfmt && !as_attachment && !im->promoted && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && (!im->fixed_fmt || vfmt == im->fmt_cls[0] || vfmt == im->fmt_cls[1])) { fmt = vfmt; swz = (VkComponentMapping){0}; }
     if (im->fixed_fmt && fmt != im->fmt && fmt != srgb_twin(im->fmt) && fmt != im->fmt_cls[0] && fmt != im->fmt_cls[1]) { fmt = im->fmt; static int n; if (n++ < 8) VKLOG("[RED] view format %d of a format-listed image (%d, DM_VK_UBWC): the image's own used", f->vk, im->fmt); }
+    { static int vlog_en = -1; if (vlog_en < 0) { const char *e = getenv("DM_VK_VIEW_LOG_SIZE"); vlog_en = e && *e ? 1 : 0; }
+      vview *lv = !vlog_en ? (vview *)im->last_view : NULL;
+      if (lv && lv->type == type && lv->fmt == fmt && lv->lv0 == lv0 && lv->nlv == nlv && lv->ly0 == ly0 && lv->nly == nly && lv->aspect == aspect && lv->attach == view_kind && !memcmp(&lv->swz, &swz, sizeof swz)) {
+          vk_view_fmt = fmt; vk_view_layers = nly; return lv->v;
+      } }
     pthread_mutex_lock(&g_view_mu);
     vview *head = nvn_hm_get(&g_views, &im);
     for (vview *v = head; v; v = v->next)
-        if (v->type == type && v->fmt == fmt && v->lv0 == lv0 && v->nlv == nlv && v->ly0 == ly0 && v->nly == nly && v->aspect == aspect && v->attach == view_kind && !memcmp(&v->swz, &swz, sizeof swz)) { view_log_selected(t,vw,im,dim,arrayed,view_kind,v,1); pthread_mutex_unlock(&g_view_mu); vk_view_fmt = fmt; vk_view_layers = nly; return v->v; }
+        if (v->type == type && v->fmt == fmt && v->lv0 == lv0 && v->nlv == nlv && v->ly0 == ly0 && v->nly == nly && v->aspect == aspect && v->attach == view_kind && !memcmp(&v->swz, &swz, sizeof swz)) { im->last_view = v; view_log_selected(t,vw,im,dim,arrayed,view_kind,v,1); pthread_mutex_unlock(&g_view_mu); vk_view_fmt = fmt; vk_view_layers = nly; return v->v; }
     VkImageViewUsageCreateInfo uci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, NULL, 0};
     VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(V.pd, fmt, &fp);
     uci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -1261,6 +1267,7 @@ VkImageView vk_tex_view_as(const tex_t *t, const view_t *vw, int dim, int arraye
     if (r) { pthread_mutex_unlock(&g_view_mu); VKRED_ONCE(15, "vkCreateImageView failed (%d): type %d format %d levels %u+%u layers %u+%u of image %ux%ux%u", r, type, fmt, lv0, nlv, ly0, nly, im->w, im->h, im->layers); return VK_NULL_HANDLE; }
     vview *nv = calloc(1, sizeof *nv); *nv = (vview){view, type, fmt, lv0, nlv, ly0, nly, swz, aspect, view_kind, head};
     nvn_hm_put(&g_views, &im, nv);
+    im->last_view = nv;
     view_log_selected(t,vw,im,dim,arrayed,view_kind,nv,0);
     pthread_mutex_unlock(&g_view_mu);
     vk_view_fmt = fmt; vk_view_layers = nly;

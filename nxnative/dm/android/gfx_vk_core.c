@@ -1529,6 +1529,11 @@ static vkpool_t *vk_pool_of_(uint64_t addr, uint64_t len, int back) {
     if (g_pool_slots && cs.gen == g && addr >= cs.s[ck].lo && addr + len <= cs.s[ck].hi && !__atomic_load_n(&cs.s[ck].p->has_inner, __ATOMIC_ACQUIRE)) return cs.s[ck].p;
     if (c.gen == g) for (int i = 0; i < 16; i++) if (addr >= c.e[i].lo && addr + len <= c.e[i].hi && !__atomic_load_n(&c.e[i].p->has_inner, __ATOMIC_ACQUIRE)) {
         if (g_pool_slots) { if (cs.gen != g) { memset(&cs, 0, sizeof cs); cs.gen = g; } cs.s[ck].lo = c.e[i].lo; cs.s[ck].hi = c.e[i].hi; cs.s[ck].p = c.e[i].p; } return c.e[i].p; }
+    // 256-slot hashed 4 KiB negative cache for single-page addresses outside every pool (avoids rwlock + search on repeated misses)
+    enum { PN = 256 }; static __thread struct { uint32_t gen; uint64_t pg[PN]; } cn;
+    uint64_t pg0 = addr >> 12, pg1 = (len ? addr + len - 1 : addr) >> 12;
+    unsigned nk = (unsigned)((pg0 * 0x9E3779B97F4A7C15ull) >> 56);
+    if (g_pool_slots && pg0 == pg1 && cn.gen == g && cn.pg[nk] == (pg0 | (1ull << 63))) return NULL;
     vkpool_t *r = NULL; int across = 0;
     pthread_rwlock_rdlock(&g_pool_mu);
     r = pool_find_locked(addr, len, &across);
@@ -1537,6 +1542,7 @@ static vkpool_t *vk_pool_of_(uint64_t addr, uint64_t len, int back) {
     if (unbacked && back) { r = pool_back_at(addr, len); g = __atomic_load_n(&g_pool_gen, __ATOMIC_ACQUIRE) + 1; }
     if (r && (r->backed || !back)) { if (c.gen != g) { memset(&c, 0, sizeof c); c.gen = g; } if (r->backed) { unsigned k = c.at++ & 15; c.e[k].lo = r->lo; c.e[k].hi = r->hi; c.e[k].p = r;
         if (g_pool_slots) { if (cs.gen != g) { memset(&cs, 0, sizeof cs); cs.gen = g; } cs.s[ck].lo = r->lo; cs.s[ck].hi = r->hi; cs.s[ck].p = r; } } }
+    if (!r && !across && g_pool_slots && pg0 == pg1) { if (cn.gen != g) { memset(&cn, 0, sizeof cn); cn.gen = g; } cn.pg[nk] = pg0 | (1ull << 63); }
     if (!r && across) { static uint64_t n; uint64_t k = ++n; if (!(k & (k - 1))) LOG("[RED] [vk] %llu ranges across two chunks of a memory pool (ZC_CHUNK; this one %#llx +%#llx, for %s): no buffer for them", (unsigned long long)k, (unsigned long long)addr, (unsigned long long)len, vk_pool_tag ? vk_pool_tag : "other"); }
     return r;
 }

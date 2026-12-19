@@ -230,6 +230,7 @@ struct vkimg {
     uint64_t wseq, rseen;             // when it was last rendered to (gfx_vk_tex.c g_wseq); the newest overlapping write already reported
     uint64_t vkbytes;                 // the image's device memory (vkGetImageMemoryRequirements size): what the texture budget counts (gfx_vk_budget.c)
     uint64_t zc_gen;                  // a texture over a movie picture slot (movie_zc_vk.c zc_tex_refresh): the slot's change count last converted into it
+    void *last_view;                  // most recently returned vview* (cleared in vk_tex_view_drop_all); skips g_view_mu + hash lookup on replay
 };
 int vk_rt_predict(const tex_t *t, const view_t *vw, VkFormat *fmt, uint32_t *samples, VkImageAspectFlags *aspect, vkimg_t **img_out);   // a render target's attachment format, samples and aspect, its image if made (nothing made; gfx_vk_exec.c predict_rest)
 void *dm_loaded_symbol(const char *lib, const char *sym);         // a symbol of a library loaded in any linker namespace (kgsl_capture.c)
@@ -285,7 +286,7 @@ _Static_assert(sizeof(dmsv_bind) == 20, "dmsv_bind");
 typedef struct {
     uint64_t key; int stage;          // NVN stage: 0 vertex 1 fragment 2 geometry 3 tess control 4 tess eval 5 compute
     VkShaderModule mod;
-    VkDescriptorSetLayout dsl; int set;   // the set this stage's bindings were moved to (vertex 1, fragment 2, geometry 3; compute 0: set 0 of a graphics layout is the texture table, vk_tbl_dsl)
+    VkDescriptorSetLayout dsl; VkPipelineLayout comp_layout; int set;   // the set this stage's bindings were moved to (vertex 1, fragment 2, geometry 3; compute 0: set 0 of a graphics layout is the texture table, vk_tbl_dsl)
     int nbind; const dmsv_bind *b;
     int tbl_rec;   // the table arrays' record form (dmsv_bind flags DMSV_REC: samp_arg), 0: one handle every 8 bytes
     uint8_t tbl[96]; int ntbl, tbl_reg, tbl_off;   // bindings moved to the texture table set (1 + slot: 2D, 2D array, cube; gfx_vk_exec.c tbl_set), their count, and the uniform buffer (register, byte offset) the handles come from

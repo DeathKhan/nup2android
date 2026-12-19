@@ -60,7 +60,7 @@ env	DM_VK_MT_REPLAY=2
 env	DM_GPU_FLOOR_AUTO=1
 env	DM_GPU_FLOOR_HOLD=1
 
-# Bundled Mesa Turnip A830 (OOT-fix18) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
+# Bundled Mesa Turnip A830 (OOT-fix19) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
 env	DM_VK_PCACHE_SAVE_RSS_MB=9000
 env	TU_DEBUG=hiprio,nocb
 env	IR3_X_HALFSPILL=2

@@ -32,7 +32,7 @@ env	DM_VK_LRZ_TOUCH=18
 # but with 7af0a70b9 its drain waited over 1 s eight times in 60 s (game time 0.786 of real time; 30c6514fa addresses that, not measured here yet).
 # DM_NVN_ASYNC=1 was worse (368 frames at 30 fps, 75 dropped)
 
-# Bundled Mesa Turnip A830 (OOT-fix18) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
+# Bundled Mesa Turnip A830 (OOT-fix19) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
 env	DM_VK_PCACHE_SAVE_RSS_MB=9000
 env	TU_DEBUG=hiprio,nocb
 env	IR3_X_HALFSPILL=2

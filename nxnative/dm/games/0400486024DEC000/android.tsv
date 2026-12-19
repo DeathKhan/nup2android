@@ -1,9 +1,9 @@
 # The Legend of Zelda: Ocarina of Time (Nintendo Switch 2 Edition; NVN2, Ampere shaders) on Android.
-# Tuned on AYN Odin 3 (Snapdragon 8 Elite / Adreno 830) with the bundled Mesa Turnip A830 driver (OOT-fix18):
+# Tuned on AYN Odin 3 (Snapdragon 8 Elite / Adreno 830) with the bundled Mesa Turnip A830 driver (OOT-fix19):
 # locked 40 fps in Kokiri Village (1536x864 -> 2048x1152 docked or 1440x810 -> 1920x1080 handheld) and 60 fps in interiors (Deku Tree) with zero visual cuts.
 # Pause menu provides live internal resolution levels, Bilinear/SGSR 1 upscaler toggle, 60/40/30 fps cap, and optional visuals sliders.
 status	wip
-tested	v131072 AYN Odin 3 (Snapdragon 8 Elite, Adreno 830, Turnip A830 OOT-fix18, 40-60 fps)
+tested	v131072 AYN Odin 3 (Snapdragon 8 Elite, Adreno 830, Turnip A830 OOT-fix19, 40-60 fps)
 package	org.nx2a.t0400486024dec000
 orientation	landscape
 driver	turnip-a830
@@ -65,7 +65,7 @@ env	DM_VK_MT_REPLAY=2
 env	DM_VK_OCCLUSION=0
 env	DM_GPU_FLOOR_AUTO=1
 env	DM_GPU_FLOOR_HOLD=1
-# Bundled Mesa Turnip A830 (OOT-fix18) zero-cut compiler and driver optimizations (harmlessly ignored on non-Turnip drivers)
+# Bundled Mesa Turnip A830 (OOT-fix19) zero-cut compiler and driver optimizations (harmlessly ignored on non-Turnip drivers)
 env	TU_DEBUG=nolrz,hiprio,nocb
 env	TU_X_STORES_EARLYZ=1
 env	IR3_X_HALFSPILL=2
@@ -95,3 +95,5 @@ env	IR3_X_EARLY_PREAMBLE_FS=2
 env	IR3_X_PRIVATE_LDS=1
 env	IR3_X_SQRT_FROM_RSQ=1
 env	IR3_X_BYTE_REPACK=1
+env	IR3_X_TILE_OPT=31
+env	IR3_X_ATOMIC_ZEROSKIP=1

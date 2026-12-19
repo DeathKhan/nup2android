@@ -27,7 +27,7 @@ env	DM_VK_ASYNC_PIPE=0
 env	DM_YIELD_BACKOFF=0
 env	DM_LAN=1
 
-# Bundled Mesa Turnip A830 (OOT-fix18) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
+# Bundled Mesa Turnip A830 (OOT-fix19) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
 env	DM_VK_PCACHE_SAVE_RSS_MB=9000
 env	TU_DEBUG=hiprio,nocb
 env	IR3_X_HALFSPILL=2

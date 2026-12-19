@@ -38,7 +38,7 @@ env	DM_VK_XUBO=1
 env	TU_X_UBO_STATE=0
 env	DM_VK_NATIVE_REC=0
 
-# Bundled Mesa Turnip A830 (OOT-fix18) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
+# Bundled Mesa Turnip A830 (OOT-fix19) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
 env	DM_VK_PCACHE_SAVE_RSS_MB=9000
 env	TU_DEBUG=hiprio,nocb
 env	IR3_X_HALFSPILL=2

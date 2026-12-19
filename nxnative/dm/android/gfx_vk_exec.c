@@ -6535,7 +6535,9 @@ static VkPipeline compute_build_f(vkshader_t *cs, uint64_t um, uint64_t im, VkPi
     if (bs >= 0) { snprintf(g_build[bs].what, sizeof g_build[bs].what, "compute pipeline, shader %016llx, integer-texel views %#llx/%#llx", (unsigned long long)cs->key, (unsigned long long)um, (unsigned long long)im); g_build[bs].phase = 1; }
     // DM_VK_SPV_ALT=1 in env.txt (with DM_VK_SPV_DIR): compute shaders take the alternative code too, from the start (compute_warm builds them all then, and they are kept)
     static int alt = -1; if (alt < 0) { const char *e = getenv("DM_VK_SPV_ALT"); alt = e && atoi(e); }
-    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, flags, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, vk_sg_pin(VK_SHADER_STAGE_COMPUTE_BIT, cs->local), 0, VK_SHADER_STAGE_COMPUTE_BIT, vk_shader_module(cs, um, im, alt && !um && !im ? 1u << 31 : 0, 0), cs->fwmesh ? "dm_fwmesh" : "main", NULL}, cs->fwmesh ? fw_layout(cs->dsl) : vk_pipeline_layout(dsl, 1), VK_NULL_HANDLE, -1};   // (pNext: DM_VK_SUBGROUP_PIN)
+    VkPipelineLayout cl = cs->fwmesh ? fw_layout(cs->dsl) : __atomic_load_n(&cs->comp_layout, __ATOMIC_ACQUIRE);
+    if (!cl) { cl = vk_pipeline_layout(dsl, 1); __atomic_store_n(&cs->comp_layout, cl, __ATOMIC_RELEASE); }
+    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, flags, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, vk_sg_pin(VK_SHADER_STAGE_COMPUTE_BIT, cs->local), 0, VK_SHADER_STAGE_COMPUTE_BIT, vk_shader_module(cs, um, im, alt && !um && !im ? 1u << 31 : 0, 0), cs->fwmesh ? "dm_fwmesh" : "main", NULL}, cl, VK_NULL_HANDLE, -1};   // (pNext: DM_VK_SUBGROUP_PIN)
     // DM_VK_X_MISS_KEY=<key>:<n> (start-up, a test switch): that compute shader's pipelines carry a specialization constant no shader declares (ID 0x7fff0000 = n),
     // so the pipeline cache has none of them for a new n: a pipeline missed in play on purpose (the cache-save and compute-fill test); the code compiled is the same
     static uint64_t xmk; static uint32_t xms; static int xmo = -1; if (xmo < 0) { const char *e = getenv("DM_VK_X_MISS_KEY"); xmo = 0; if (e && *e) { char *c; xmk = strtoull(e, &c, 16); xms = *c == ':' ? (uint32_t)strtoul(c + 1, NULL, 10) : 1; xmo = xmk != 0; } }
@@ -7122,7 +7124,8 @@ static void dispatch(const p_dispatch *d) {
     stage_storage_prepare(5, cs);
     extern int g_cs_chain, g_cs_in_disp; extern uint64_t g_cs_free, g_cs_first; int vk_cs_game(void), vk_cs_chained(VkCommandBuffer cb); void vk_cs_chain_open(VkCommandBuffer cb);
     g_cs_in_disp = 1; VkCommandBuffer cb = vk_cmd(); g_cs_in_disp = 0;   // (a run of dispatches stays open across this one: gfx_vk_core.c vk_cmd; anything the set-up below records closes it)
-    VkDescriptorSetLayout dsl[VK_NSETS] = {cs->dsl}; VkPipelineLayout layout = vk_pipeline_layout(dsl, 1);
+    VkPipelineLayout layout = __atomic_load_n(&cs->comp_layout, __ATOMIC_ACQUIRE);
+    if (!layout) { VkDescriptorSetLayout dsl[VK_NSETS] = {cs->dsl}; layout = vk_pipeline_layout(dsl, 1); __atomic_store_n(&cs->comp_layout, layout, __ATOMIC_RELEASE); }
     // the group counts before the descriptors: the driver segment stage_set builds carries them at c0 + 0x200 (drv_segment), as nvn_mtl.m's does. Set after it, every
     // dispatch read the previous one's: Link's Awakening's light culling (tile = workgroup y × c0[0x200] + workgroup x) ran after a 2x1x1 dispatch, so of its 30x17
     // tiles it wrote only 0-61. Indirect counts are copied on the GPU into a fresh c0 segment below
@@ -8160,12 +8163,13 @@ static void prof_tick(void) {
 void mtl_exec(const uint8_t *p) {   // timed at the top level only (OP_CALL nests)
     static int depth; uint64_t t0 = depth ? 0 : tnow(); depth++; if (depth == 1) { prof_tick(); vk_dq_replay_thread(); g_la_depth = 0; g_la_epoch++; g_la_span = 0; }
     exec_ops(p, NULL);
-    if (!--depth) { if (g_mb_n) mesh_batch_flush(74); g_vkst.ns_exec += tnow() - t0; }
+    if (!--depth) { g_la_at = NULL; if (g_mb_n) mesh_batch_flush(74); g_vkst.ns_exec += tnow() - t0; }
 }
 // A piece of a recording's control list replayed where the game recorded it (hle_nvn.c sub_inplace): the records from p up to end, which no OP_END closes
 void mtl_exec_span(const uint8_t *p, const uint8_t *end) {
     uint64_t t0 = tnow(); prof_tick(); vk_dq_replay_thread(); g_la_depth = 0; g_la_epoch++; g_la_span = 1;   // (no OP_END closes a span: occ_reset_next does not read ahead of it)
     exec_ops(p, end);
+    g_la_at = NULL;
     if (g_mb_n) mesh_batch_flush(75);
     g_vkst.ns_exec += tnow() - t0;
 }
@@ -8308,7 +8312,7 @@ static void exec_ops(const uint8_t *p, const uint8_t *end) {
             }
         }
         g_state_gen++;   /* every command; the binds of uniform buffers, uniform updates and draws count it back (draw runs) */ switch (h.op) {
-        case OP_END: return;
+        case OP_END: g_la_at = NULL; return;
         case OP_BEGIN: break;
         case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8); p = t; continue; }
         case OP_CALL: { uint64_t t; memcpy(&t, a, 8); if (g_la_depth < 16) g_la_ret[g_la_depth] = p + h.size; g_la_depth++; exec_ops((const uint8_t *)(uintptr_t)t, NULL); g_la_depth--; break; }
