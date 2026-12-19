@@ -49,7 +49,7 @@ env	DM_VK_MESH_INPASS=0
 env	DM_VK_CS_NARROW_BAR=3
 env	DM_VK_BAR_NARROW=3
 env	DM_VK_PASS_BAR_DEDUP=2
-env	DM_VK_ORDER_KEEP=1
+env	DM_VK_ORDER_KEEP=0x27
 env	DM_SPV_PACK96=1
 # Movies (AV1 decoded via MediaCodec; NDVE enhancement shaders skipped on Adreno 830, title output via movie-fill)
 env	DM_VK_SKIP_CS=c2fc2ddd604c25e7,4f41ccf24f163e0d,ba079f68ae288dba,a8b4fb48fee0ccf8,e2eebd7ba18fe35f,e6be82d835fbe4d3,9442573ee4ace011,0a56002cdc7e1fce,d15370a382630d4e,7f7ff0f36b54d90f,5a7d69b067a7f011,329e4b0f0b3f2bc6,7653fe5f6ef0b2f2,b6e34b46dea44278,3f18f89630c05813,539ad3b353758de0,d72077c4b6cc264f,ab9a92b55950ec02,c41f451b88a050f6,55ee6dc89a2b64e2,49dff010b9832251,8e98d86c0e4a7b53

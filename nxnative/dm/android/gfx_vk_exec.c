@@ -5331,7 +5331,8 @@ static enum table_reuse_reason fd_table_reuse_reason(void) {
 }
 static void fd_init(void) {
     const char *e = getenv("DM_VK_FAST_DRAW"); g_fd_mode = e && *e ? atoi(e) : V.tu_x_ubos ? 1 : 0; if (!V.tu_x_ubos) g_fd_mode = 0;
-    static const uint8_t keep[] = {OP_END, OP_BEGIN, OP_JUMP, OP_CALL, OP_VIEWPORTS, OP_SCISSOR, OP_DEPTH_RANGE, OP_BIND_PROGRAM, OP_BIND_STATE, OP_BIND_VATTR, OP_BIND_VSTREAM, OP_BIND_VBUF, OP_BIND_VBUF1,
+    static const uint8_t keep[] = {OP_END, OP_BEGIN, OP_JUMP, OP_CALL, OP_SIGNAL_EVENT, OP_REPORT_COUNTER, OP_RESET_COUNTER, OP_FENCE_SYNC, OP_WAIT_EVENT, OP_WAIT_SYNC, OP_RENDER_COND,
+                                   OP_VIEWPORTS, OP_SCISSOR, OP_DEPTH_RANGE, OP_BIND_PROGRAM, OP_BIND_STATE, OP_BIND_VATTR, OP_BIND_VSTREAM, OP_BIND_VBUF, OP_BIND_VBUF1,
                                    OP_BIND_UBO, OP_BIND_UBO_SMALL, OP_BIND_SSBO, OP_BIND_TEX, OP_BIND_SAMP, OP_BIND_IMG, OP_BIND_TEX1, OP_STENCIL, OP_POLY_OFFSET, OP_ALPHA_REF, OP_PUSH_CONST, OP_DRAW, OP_DRAW_IDX,
                                    OP_BLEND_COLOR, OP_DEPTH_CLAMP, OP_RAST_DISCARD, OP_PRIM_RESTART, OP_VP_SWIZZLE};   // (state in S between vp and rt_col, compared: the blend colour was the record that ended most runs)
     for (size_t i = 0; i < sizeof keep; i++) if (keep[i] < 64) g_fd_keeps[keep[i]] = 1;
