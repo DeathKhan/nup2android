@@ -50,6 +50,15 @@ static void nq_live_del(nq_job *j) {
     pthread_mutex_unlock(&nq_live_mu);
 }
 static uint64_t nvn_jobs_oldest(void) { pthread_mutex_lock(&nq_live_mu); uint64_t s=nq_live_first?nq_live_first->id:UINT64_MAX; pthread_mutex_unlock(&nq_live_mu); return s; }
+static pthread_mutex_t nq_id_mu = PTHREAD_MUTEX_INITIALIZER;
+static int nq_enq_fast(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_ENQ_FAST"); on = e && atoi(e) > 0 ? atoi(e) : 0; } return on; }
+static void nq_id_assign(nq_job *j) {
+    pthread_mutex_lock(&nq_id_mu);
+    j->id = atomic_fetch_add(&g_nq_enqueued, 1) + 1;
+    vk_registry_job_pin(j->id);
+    nq_live_add(j);
+    pthread_mutex_unlock(&nq_id_mu);
+}
 #endif
 static void nq_job_free(nq_job *j) {
     for(nq_owned *o=j->owned,*next;o;o=next) { next=o->next; if(o->kind==CAP_K_PROG) mtl_prog_unpin((prog_t *)o->data); else if(o->kind==CAP_K_TEX) mtl_tex_unpin(((tex_t *)o->data)->serial); free(o); }
@@ -426,12 +435,18 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     SEQ("submit enter queue %llu frame %llu receipt %p handles %d", (unsigned long long)q->serial, (unsigned long long)j->frame, (void *)j->receipt, count);
 #endif
     // No scheduler lock while copying descriptors or resolving shader libraries.
-    dm_host_mutex_lock(&g_sub_mu); void *pool=nq_pool_push(); dm_host_work++; mtl_prepare(); dm_host_work--; nq_cost cost=nq_cost_begin();
 #ifdef __ANDROID__
-    j->id=atomic_fetch_add(&g_nq_enqueued,1)+1; vk_registry_job_pin(j->id); nq_live_add(j);
-#endif
+    int fast_sub = nq_enq_fast() >= 2;
+    if (!fast_sub) dm_host_mutex_lock(&g_sub_mu);
+    void *pool=nq_pool_push(); if (!fast_sub) { dm_host_work++; mtl_prepare(); dm_host_work--; } nq_cost cost=nq_cost_begin();
+    nq_id_assign(j);
+    for(int i=0;i<count;i++) nq_flatten(j,(const uint8_t *)(uintptr_t)handles[i]); nq_end(j);
+    nq_cost_end(cost); nq_pool_pop(pool); if (!fast_sub) pthread_mutex_unlock(&g_sub_mu);
+#else
+    dm_host_mutex_lock(&g_sub_mu); void *pool=nq_pool_push(); dm_host_work++; mtl_prepare(); dm_host_work--; nq_cost cost=nq_cost_begin();
     for(int i=0;i<count;i++) nq_flatten(j,(const uint8_t *)(uintptr_t)handles[i]); nq_end(j);
     nq_cost_end(cost); nq_pool_pop(pool); pthread_mutex_unlock(&g_sub_mu);
+#endif
     int waits=0; for(nq_node *node=j->first;node;node=node->next) waits|=node->kind==NQ_EVENT || node->kind==NQ_SYNC;
     nvn_cap_queue(q->serial,waits);
     pthread_mutex_lock(&nq_mu);
@@ -448,12 +463,13 @@ uint64_t nvn_queue_present(queue_t *q,const tex_t *t,double period,const int cro
     pthread_once(&nq_once,nq_start); nq_job *j=calloc(1,sizeof *j); if(!j) die("queue present allocation failed");
     j->receipt=nq_new(); j->frame=dm_nvn_frame_count(); nq_node *n=nq_append(j,NQ_PRESENT);
 #ifdef __ANDROID__
-    dm_host_mutex_lock(&g_sub_mu);
-    j->id=atomic_fetch_add(&g_nq_enqueued,1)+1; vk_registry_job_pin(j->id); nq_live_add(j);
-#endif
+    int fast_pres = nq_enq_fast() >= 1;
+    if (!fast_pres) dm_host_mutex_lock(&g_sub_mu);
+    nq_id_assign(j);
     nq_tex_snapshot(&n->texture,t);
-#ifdef __ANDROID__
-    pthread_mutex_unlock(&g_sub_mu);
+    if (!fast_pres) pthread_mutex_unlock(&g_sub_mu);
+#else
+    nq_tex_snapshot(&n->texture,t);
 #endif
     n->period=period; if(crop) memcpy(n->crop,crop,sizeof n->crop);
     pthread_mutex_lock(&nq_mu); j->receipt->refs++; uint64_t ticket=(uintptr_t)j->receipt;

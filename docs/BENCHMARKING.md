@@ -25,7 +25,7 @@ python3 devtools/bench_profile.py run \
   --gpu-freq 1100 \
   --warm-s 55 \
   --measure-s 45 \
-  --cool-to 65 \
+  --cool-to 55 \
   --screenshot /tmp/exp1.png
 
 # 3. Re-run with the already-warmed isolated bench cache for fast host/env A/B (--warm-s 0)
@@ -44,7 +44,7 @@ python3 devtools/bench_profile.py restore
 
 1. **Never touch daily-driver caches directly.** Always use `devtools/bench_profile.py` (which atomically `mv`s `vk_pipeline_cache.bin`, `vk_gpl_warm.done`, `vk_gpl_warm.at`, `vk_compute_fill.done`, and `env.txt` into `.bench_daily_stash/` and restores them unconditionally in a `finally:` block).
 2. **Never commit bench-only flags to `android.tsv`.** Flags like `DM_VK_PREWARM=0`, `DM_VK_NOPREWARM=1`, `DM_VK_GPL_WARM=0`, `DM_VK_COMPUTE_FILL=0`, and `DM_VK_FAST_DRAW=2` are strictly temporary test-profile overrides.
-3. **Always compare at the same GPU clock and cool SoC temperature.** Lock or verify `gpuclk` (`--gpu-freq 900` or `1100`) and wait for SoC cooldown (`--cool-to 65`) between runs — back-to-back 1100 MHz runs throttle past 95 C and skew timings.
+3. **Always compare at the same GPU clock and cool SoC temperature.** Lock or verify `gpuclk` (`--gpu-freq 900` or `1100`) and wait for SoC cooldown (`--cool-to 55`, reading `gpuss-*`/`cpu-*` zones only so charger PMIC temps don't stall cooldown) between runs — warm LPDDR5X/chassis states (>55 C start or >28 C battery) can add +0.5 ms of fake GPU regression even with `gpuclk` locked.
 4. **Always warm before measuring.** When testing a new Turnip binary or new `IR3_X_*` / `TU_*` codegen flag, run a `--warm-s` pass first so pipeline compilation does not pollute steady-state `replay`, `recorder`, or `GPU` timings.
 5. **Always visually inspect screenshots.** Pull `--screenshot` and inspect it before claiming a win. Zero visual cuts, zero lighting/foliage regressions, and zero memo/fast-draw differences (`0 differences`).
 6. **Keep `adb shell` calls short.** Sleep on the host between short `adb shell` commands; long silent `adb shell` sessions drop over wireless ADB/Termux SSH.

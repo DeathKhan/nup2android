@@ -953,7 +953,13 @@ int prog_key(const prog_t *p, unsigned st, uint8_t key[8]) {
     // a program already Finalized (replayed after its Finalize under asynchronous replay, or submitted after it) gets no entry: pk_drop has run, nothing would drop one
     // made now (its keys are hashed again at each of its binds in that one submission; cheaper than an entry kept for good; upstream nx2android e69473622)
     prog_keys_t tmp = {0}, *k = p->magic == MAGIC('P', 'R', 'O', 'G') ? pk_get(p->serial) : &tmp;
-    if (!(k->ok >> st & 1)) { if (!keys_hash(&p->sd[st], 0, k->key[st])) return 0; k->ok |= (uint8_t)(1u << st); }
+    if (!(__atomic_load_n(&k->ok, __ATOMIC_ACQUIRE) >> st & 1)) {
+        uint8_t h[8]; if (!keys_hash(&p->sd[st], 0, h)) return 0;
+        static pthread_mutex_t pk_fill_mu = PTHREAD_MUTEX_INITIALIZER;
+        pthread_mutex_lock(&pk_fill_mu);
+        if (!(k->ok >> st & 1)) { memcpy(k->key[st], h, 8); __atomic_store_n(&k->ok, (uint8_t)(k->ok | (1u << st)), __ATOMIC_RELEASE); }
+        pthread_mutex_unlock(&pk_fill_mu);
+    }
     memcpy(key, k->key[st], 8);
     return 1;
 }

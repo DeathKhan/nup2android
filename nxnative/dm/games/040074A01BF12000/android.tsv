@@ -61,9 +61,10 @@ env	DM_VK_BAR_NARROW=3
 env	DM_VK_PASS_BAR_DEDUP=2
 env	DM_VK_ORDER_KEEP=0x27
 
-# Bundled Mesa Turnip A830 (OOT-fix19) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
+# Bundled Mesa Turnip A830 (OOT-fix20) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
 env	DM_VK_PCACHE_SAVE_RSS_MB=9000
-env	TU_DEBUG=hiprio,nocb
+env	TU_DEBUG=hiprio,nocb,sysmem
+env	TU_X_SYSMEM_LEAN=1
 env	IR3_X_HALFSPILL=2
 env	IR3_X_NO_TXS_PREAMBLE=1
 env	IR3_X_NOVEC_CS=1
@@ -91,3 +92,6 @@ env	IR3_X_SQRT_FROM_RSQ=1
 env	IR3_X_BYTE_REPACK=1
 env	IR3_X_TILE_OPT=31
 env	IR3_X_ATOMIC_ZEROSKIP=1
+env	IR3_X_SCHED_READY_PRIO=1
+env	IR3_X_FS_SAM_HOIST=1
+env	IR3_X_SAM_CLUSTER=3

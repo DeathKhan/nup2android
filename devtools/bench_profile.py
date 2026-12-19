@@ -61,7 +61,7 @@ def app_lib_dir():
 
 def device_temp_c():
     out = sh(
-        "cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -nr | head -n 1"
+        "for z in /sys/class/thermal/thermal_zone*; do t=$(cat $z/type 2>/dev/null); case \"$t\" in gpuss*|cpu-*) cat $z/temp 2>/dev/null;; esac; done | sort -nr | head -n 1"
     ).strip()
     try:
         v = int(out)
@@ -281,7 +281,7 @@ def main():
     rp.add_argument("--press-interval", type=int, default=3, help="Seconds between A presses")
     rp.add_argument("--warm-s", type=int, default=0, help="Optional cold-cache warm pass seconds before measured pass")
     rp.add_argument("--measure-s", type=int, default=45, help="Steady-state measurement seconds")
-    rp.add_argument("--cool-to", type=float, default=65.0, help="Wait for SoC temp <= C before each pass (0 disables)")
+    rp.add_argument("--cool-to", type=float, default=55.0, help="Wait for SoC temp <= C before each pass (0 disables)")
     rp.add_argument("--screenshot", help="Local path to save end-of-run PNG screenshot for visual verification")
 
     args = ap.parse_args()
