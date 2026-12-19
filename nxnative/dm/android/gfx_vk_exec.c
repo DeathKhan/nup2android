@@ -570,7 +570,7 @@ static void x_read(void) { { extern void vk_tsg_poll(void) __attribute__((weak))
     const char *fy = getenv("DM_VK_FLIPY"); g_flipy = !(fy && !atoi(fy));   // on unless DM_VK_FLIPY=0
     if (g_x_listpasses) { g_x_listpasses = 0; setenv("DM_VK_TRACE_PASS", "-1", 1); }
     const char *tp = getenv("DM_VK_TRACE_PASS"); g_x_tracepass = tp ? atoi(tp) : -1;
-    { const char *e = getenv("DM_VK_ORDER_KEEP"); g_order_keep = e ? atoi(e) != 0 : DM_GAME_ORDER_KEEP; g_order_pending = g_order_check = 0; }
+    { const char *e = getenv("DM_VK_ORDER_KEEP"); long m = e ? strtol(e, NULL, 0) : DM_GAME_ORDER_KEEP; g_order_keep = m == 1 ? 0x7 : (int)(m & 0x27); g_order_pending = g_order_check = 0; }
     { static uint64_t until; static int done; const char *la = getenv("DM_VK_LIST_AT");   // DM_VK_LIST_AT=<present>: the pass list of every submission over two presents from there
       if (la && !done && g_tex_frame >= (uint64_t)atoll(la)) { done = 1; until = g_tex_frame + 2; }
       // DM_VK_LIST_FILE=<path>: the same list when that file appears (checked every 10 presents; removed when taken), for a screen reached by hand at an unknown present.
@@ -8392,8 +8392,12 @@ static void exec_ops(const uint8_t *p, const uint8_t *end) {
         case OP_DISPATCH: dispatch((const p_dispatch *)a); break;
         case OP_BARRIER: {   // the pass ends at every barrier: kept across XC3's fragment- and primitive-order barriers (0x1 0x2 0x4) its characters drew torn in some frames
             int32_t bits = *(const int32_t *)a;
-            if (g_x_listpasses) VKLOG("    barrier %#x%s", bits, g_order_keep && S.pass_open == 1 && !(bits & ~0x7) ? " (order only: decided at the next draw)" : "");
-            if (g_order_keep && S.pass_open == 1 && !(bits & ~0x7)) { g_order_pending = 1; break; }   // (g_order_keep)
+            if (g_x_listpasses) VKLOG("    barrier %#x%s", bits,
+                S.pass_open == 2 ? " (deferred pass: barrier recorded before loadOp clear)" :
+                g_order_keep && S.pass_open == 1 && !(bits & ~g_order_keep) ? " (order only: decided at the next draw)" : "");
+            // A deferred pass (pass_open == 2) holds only folded loadOp clears and has not begun yet: record the barrier before the pass begins and keep the pass deferred so clears fold into the first draw instead of forcing a GMEM clear-store-load round trip (upstream 78f32031d / 4032aba81).
+            if (S.pass_open == 2) { vk_img_barrier_all(vk_cmd()); break; }
+            if (g_order_keep && S.pass_open == 1 && !(bits & ~g_order_keep)) { g_order_pending = 1; break; }   // (g_order_keep)
             vk_end_pass();
             { static int bn = -1; if (bn < 0) { const char *e = getenv("DM_VK_BAR_NARROW"); bn = e ? atoi(e) : 0; }
               if (bn && bits == 0x28) {
