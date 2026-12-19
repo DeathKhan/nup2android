@@ -34,10 +34,12 @@ package	org.nx2a.supermarioodyssey
 orientation	landscape
 driver	turnip-a830
 
-# Bundled Mesa Turnip A830 (OOT-fix20) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
+# Bundled Mesa Turnip A830 (OOT-fix21) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
 env	DM_VK_PCACHE_SAVE_RSS_MB=9000
 env	DM_VK_PRESENT_MODE=mailbox
 env	DM_VK_ROT_DIRECT=1
+env	DM_NVN_ENQ_FAST=2
+env	DM_VK_BAR_OPT=3
 env	TU_DEBUG=hiprio,nocb,sysmem
 env	TU_X_SYSMEM_LEAN=1
 env	IR3_X_HALFSPILL=2
@@ -60,10 +62,10 @@ env	IR3_X_SUBWARP_REDUCE=1
 env	IR3_X_UBO_COALESCE=1
 env	IR3_X_SUBWARP_SHFL=1
 env	IR3_X_FTZ_ELIDE=1
-env	IR3_X_WAVE_OPT=2
+env	IR3_X_WAVE_OPT=3
 env	IR3_X_UBO_CONST_KEEP=1
 env	IR3_X_PRIVATE_LDS=1
-env	IR3_X_SQRT_FROM_RSQ=1
+env	IR3_X_SQRT_FROM_RSQ=2
 env	IR3_X_BYTE_REPACK=1
 env	IR3_X_TILE_OPT=31
 env	IR3_X_ATOMIC_ZEROSKIP=1

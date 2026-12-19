@@ -382,7 +382,6 @@ static uint64_t g_fs_buffer_key, g_fs_buffer_start, g_fs_buffer_last;
 static unsigned g_fs_buffer_frames, g_fs_buffer_seen, g_fs_buffer_copies;
 static uint32_t g_fs_buffer_w, g_fs_buffer_h, g_fs_buffer_count;
 static int g_fs_buffer_mesh;
-static int g_bar_since_pass;
 static int g_mb_n, g_mb_flushing;
 static void mesh_batch_flush(int why);
 static void mesh_submission_begin(void);
@@ -1414,7 +1413,7 @@ void vk_end_pass(void) {
     if (S.pass_open == 2 && P_cleared) (void)pass_commit();   // only clears: the pass still runs, for its load ops
     if (S.pass_open == 1) { extern uint32_t g_vk_pass_flags; g_vk_pass_flags = (uint32_t)(S.ncol & 15) | (S.daspect ? 16u : 0) | (S.daspect && P_da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ? 32u : 0) | (S.ncol && P_ca[0].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ? 64u : 0) | (P_split ? 128u : 0); }
     if (S.pass_open == 1) { extern void vk_tsg_end(void) __attribute__((weak)); if (vk_tsg_end) vk_tsg_end(); }
-    if (S.pass_open == 1) { pass_journal_pass("end"); vk_occ_end(); if (S.rp_pass) vkCmdEndRenderPass(vk_cmd()); else vkCmdEndRendering(vk_cmd()); if (P_sm.dst) self_mrt_copy(vk_cmd(), 1); void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws); vk_pass_ts(1, S.pass_w, S.pass_h, (uint32_t)S.cfmt[0], (uint32_t)g_pass_draws | (g_pass_draws ? (uint32_t)((g_pass_bb[2] - g_pass_bb[0]) & 0xffff) << 16 : 0));  pass_dump(); if (g_x_tracepass >= 0 && g_sub_pass - 1 == g_x_tracepass) { setenv("DM_VK_TRACE_PASS", "-1", 1); g_x_tracepass = -1; } }
+    if (S.pass_open == 1) { pass_journal_pass("end"); vk_occ_end(); if (S.rp_pass) vkCmdEndRenderPass(vk_cmd()); else vkCmdEndRendering(vk_cmd()); if (P_sm.dst) self_mrt_copy(vk_cmd(), 1); { extern uint64_t g_vk_pass_key; g_vk_pass_key = S.sh[1] ? S.sh[1]->key : 0; } void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws); vk_pass_ts(1, S.pass_w, S.pass_h, (uint32_t)(S.cfmt[0] & 0xffff) | ((uint32_t)(S.cfmt[1] & 0xffff) << 16), (uint32_t)g_pass_draws | (g_pass_draws ? (uint32_t)((g_pass_bb[2] - g_pass_bb[0]) & 0xffff) << 16 : 0));  pass_dump(); if (g_x_tracepass >= 0 && g_sub_pass - 1 == g_x_tracepass) { setenv("DM_VK_TRACE_PASS", "-1", 1); g_x_tracepass = -1; } }
     if (S.pass_open == 1 && g_lin_back && g_pass_draws) lin_back();
     if (S.pass_open == 1) crumb_mark(0);
     S.pass_open = 0; S.bound_pipe = VK_NULL_HANDLE; g_tf_in_pass = 0; P_sm.dst = NULL;
@@ -1662,7 +1661,31 @@ static int begin_pass(void) {
       if (da.imageView) { cs[8] = dim->samples; if (cs[8] > 1) any = 1; if (s0 && cs[8] != s0) mis = 1; }
       if ((any || mis) && n < 10) { n++; VKLOG("pass %ux%u samples: colour %u %u %u %u, depth %u%s", w, h, cs[0], cs[1], cs[2], cs[3], cs[8], mis ? " MISMATCH" : ""); } }
     static int pbd = -1; if (pbd < 0) { const char *e = getenv("DM_VK_PASS_BAR_DEDUP"); pbd = e ? atoi(e) : 0; if (pbd) VKLOG("pass barrier dedup: on (DM_VK_PASS_BAR_DEDUP=1)"); }
-    if (!g_x_nobar && !(pbd && g_fs_buffer_mesh) && !(pbd >= 2 && g_bar_since_pass)) { cb = vk_cmd_for_full_bar(); vk_img_barrier_all(cb); } else { cb = vk_cmd(); }
+    static int x_bopt_bp = -1; if (x_bopt_bp < 0) { const char *e = getenv("DM_VK_BAR_OPT"); x_bopt_bp = e ? atoi(e) : 0; }
+    static vkimg_t *g_prev_att[9];
+    if (g_bar_since_pass) memset(g_prev_att, 0, sizeof g_prev_att);
+    if (!g_x_nobar && !(pbd && g_fs_buffer_mesh) && !(pbd >= 2 && g_bar_since_pass)) {
+        if (x_bopt_bp >= 3) {
+            int overlap = 0;
+            for (int i = 0; i < 9 && !overlap; i++) {
+                vkimg_t *im = i < 8 ? (i < ncol && ca[i].imageView ? P_att[i].im : NULL) : (da.imageView ? P_att[8].im : NULL);
+                if (!im) continue;
+                for (int j = 0; j < 9; j++) if (g_prev_att[j] == im) { overlap = 1; break; }
+            }
+            cb = vk_cmd();
+            if (overlap) {
+                VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+                                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                     VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
+                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, 0, 1, &b, 0, NULL, 0, NULL);
+            }
+        } else {
+            cb = vk_cmd_for_full_bar(); vk_img_barrier_all(cb);
+        }
+    } else { cb = vk_cmd(); }
+    for (int i = 0; i < 8; i++) g_prev_att[i] = (i < ncol && ca[i].imageView) ? P_att[i].im : NULL;
+    g_prev_att[8] = da.imageView ? P_att[8].im : NULL;
     g_bar_since_pass = 0;
     P_sm.dst = NULL;
     if (ncol > 1 && ncol <= 8 && samples == 1 && layers == 1 && !da.imageView && self_mrt_on()) {   // (self_mrt_scratch)
@@ -7284,7 +7307,7 @@ static void mesh_reserve(VkDeviceSize total) {
         VkDeviceSize half = (g_mesh_arena.size / 2) & ~255ull;
         VkDeviceSize limit = g_mesh_pp_half ? g_mesh_arena.size : half;
         if (g_mesh_arena.used + total <= limit) return;
-        if (g_mb_n) { mesh_batch_flush(71); vk_end_pass_land(); return; }
+        if (g_mb_n) { mesh_batch_flush(71); vk_end_pass_land(); }
         g_mesh_pp_half ^= 1;
         g_mesh_arena.used = g_mesh_pp_half ? half : 0;
         { VkMemoryBarrier wb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, 0, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
@@ -8035,17 +8058,30 @@ static void copy_t2t(const p_copy_t2t *c) {
         vkCmdBlitImage(cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r, (c->flags & 1) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
     vk_img_barrier_all(cb);
+    { static int x_bopt = -1; if (x_bopt < 0) { const char *e = getenv("DM_VK_BAR_OPT"); x_bopt = e ? atoi(e) : 0; } if (x_bopt >= 1) g_bar_since_pass = 1; }
 }
 static void clear_tex(const p_clear_tex *c) {
     vk_end_pass();
     vkimg_t *im = vk_tex(c->tex); if (!im) return;
-    VkCommandBuffer cb = vk_cmd_for_full_bar(); vk_tex_prepare(cb, im); vk_img_barrier_all(cb); im->gpu_w = 1;
+    static int x_bopt = -1; if (x_bopt < 0) { const char *e = getenv("DM_VK_BAR_OPT"); x_bopt = e ? atoi(e) : 0; }
+    VkCommandBuffer cb = x_bopt >= 1 ? vk_cmd() : vk_cmd_for_full_bar(); vk_tex_prepare(cb, im);
     VkImageSubresourceLayers l = sub_of(im, &c->view, c->has_view, c->r.zoffset);
     VkImageSubresourceRange rg = {l.aspectMask, l.mipLevel, 1, l.baseArrayLayer, im->layers > 1 ? (uint32_t)(c->r.depth ? c->r.depth : 1) : 1};
+    if (!(im->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) rg.aspectMask = im->aspect;
+    if (x_bopt >= 1) {
+        VkImageMemoryBarrier ib = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                   VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im->img, rg};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
+    } else vk_img_barrier_all(cb);
+    im->gpu_w = 1;
     if (c->r.xoffset || c->r.yoffset || (uint32_t)c->r.width < (im->w >> l.mipLevel) || (uint32_t)c->r.height < (im->h >> l.mipLevel)) VKRED_ONCE(71, "partial texture clear: the whole level is cleared");
     if (im->aspect & VK_IMAGE_ASPECT_COLOR_BIT) { VkClearColorValue v; memcpy(&v, c->c.u, 16); vkCmdClearColorImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &rg); }
-    else { VkClearDepthStencilValue v = {c->c.f[0], c->c.u[1]}; rg.aspectMask = im->aspect; vkCmdClearDepthStencilImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &rg); }
-    vk_img_barrier_all(cb);
+    else { VkClearDepthStencilValue v = {c->c.f[0], c->c.u[1]}; vkCmdClearDepthStencilImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &rg); }
+    if (x_bopt >= 1) {
+        VkImageMemoryBarrier ib2 = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                                    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im->img, rg};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &ib2);
+    } else { vk_img_barrier_all(cb); g_bar_since_pass = 1; }
 }
 
 // ---------------- the record walker ----------------
@@ -8428,24 +8464,27 @@ static void exec_ops(const uint8_t *p, const uint8_t *end) {
             if (g_order_keep && S.pass_open == 1 && !(bits & ~g_order_keep)) { g_order_pending = 1; break; }   // (g_order_keep)
             vk_end_pass();
             { static int bn = -1; if (bn < 0) { const char *e = getenv("DM_VK_BAR_NARROW"); bn = e ? atoi(e) : 0; }
+              int cs_open = vk_cs_chained(vk_cmd_peek());
+              VkAccessFlags cs_dst_a = cs_open ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : 0;
+              VkPipelineStageFlags cs_dst_s = cs_open ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : 0;
               if (bn && bits == 0x28) {
                   VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT};
-                  vkCmdPipelineBarrier(vk_cmd(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &b, 0, NULL, 0, NULL);
+                                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | cs_dst_a};
+                  vkCmdPipelineBarrier(vk_cmd_for_full_bar(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | cs_dst_s, 0, 1, &b, 0, NULL, 0, NULL);
               } else if (bn && bits == 0x8) {
-                  VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT};
-                  vkCmdPipelineBarrier(vk_cmd(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &b, 0, NULL, 0, NULL);
+                  VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT | cs_dst_a};
+                  vkCmdPipelineBarrier(vk_cmd_for_full_bar(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | cs_dst_s, 0, 1, &b, 0, NULL, 0, NULL);
               } else if (bn && bits == 0x10) {
-                  VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
-                  vkCmdPipelineBarrier(vk_cmd(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b, 0, NULL, 0, NULL);
+                  VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | cs_dst_a};
+                  vkCmdPipelineBarrier(vk_cmd_for_full_bar(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | cs_dst_s, 0, 1, &b, 0, NULL, 0, NULL);
               } else if (bn >= 2 && (bits == 0x12 || bits == 0x11)) {
                   VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
                                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT};
-                  vkCmdPipelineBarrier(vk_cmd(),
+                                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | cs_dst_a};
+                  vkCmdPipelineBarrier(vk_cmd_for_full_bar(),
                                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                       VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b, 0, NULL, 0, NULL);
+                                       VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | cs_dst_s, 0, 1, &b, 0, NULL, 0, NULL);
               } else {
                   vk_img_barrier_all(vk_cmd_for_full_bar());
               }

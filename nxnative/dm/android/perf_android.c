@@ -254,13 +254,17 @@ static int pin_fast(const char *what, cpu_set_t *out);
 static int g_pin_rec_tid;
 void dm_perf_replay_thread(void) {
     cpu_set_t set; if (!pin_fast("replay thread", &set)) return;
+    const char *e = getenv("DM_PIN_REPLAY");
+    if (e && !strcmp(e, "prime_split")) return;
     int tid = __atomic_load_n(&g_pin_rec_tid, __ATOMIC_ACQUIRE);
     if (tid && !sched_setaffinity(tid, sizeof set, &set)) LOG("[perf] the recorder thread follows it");
 }
 void dm_perf_recorder_thread(void) { __atomic_store_n(&g_pin_rec_tid, (int)gettid(), __ATOMIC_RELEASE); pin_fast("recorder thread", NULL); }
 static int pin_fast(const char *what, cpu_set_t *out) {
     const char *e = getenv("DM_PIN_REPLAY"); if (!e || !*e || !strcmp(e, "0")) return 0;
-    int prime = !strcmp(e, "prime"); long n = sysconf(_SC_NPROCESSORS_CONF); if (n > 32) n = 32;
+    int force = !strcmp(e, "prime_force") || !strcmp(e, "prime_split");
+    int split = !strcmp(e, "prime_split");
+    int prime = !strcmp(e, "prime") || force; long n = sysconf(_SC_NPROCESSORS_CONF); if (n > 32) n = 32;
     long mhz[32] = {0}, fl[32] = {0}, hi = 0, lo = 0;
     for (long c = 0; c < n; c++) { char p[96]; snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", c); FILE *f = fopen(p, "r");
         if (f) { if (fscanf(f, "%ld", &mhz[c]) != 1) mhz[c] = 0; fclose(f); } mhz[c] /= 1000; if (mhz[c] > hi) hi = mhz[c]; if (mhz[c] && (!lo || mhz[c] < lo)) lo = mhz[c];
@@ -271,9 +275,16 @@ static int pin_fast(const char *what, cpu_set_t *out) {
     // thread ran at 1.02 GHz. Then the floored cores are the fast ones: the threads go there, for as long as the floor (read at the thread's start) stays
     long sel_floor = -1, best_floor = 0;
     for (long c = 0; c < n; c++) { if (fl[c] > best_floor) best_floor = fl[c]; if ((prime ? mhz[c] == hi : mhz[c] > lo) && (sel_floor < 0 || fl[c] < sel_floor)) sel_floor = fl[c]; }
-    int floored = sel_floor >= 0 && best_floor > sel_floor + sel_floor / 4 && best_floor > 0;
+    int floored = !force && sel_floor >= 0 && best_floor > sel_floor + sel_floor / 4 && best_floor > 0;
     cpu_set_t set; CPU_ZERO(&set); char l[96]; size_t o = 0;
-    for (long c = 0; c < n; c++) if (floored ? fl[c] == best_floor : prime ? mhz[c] == hi : mhz[c] > lo) { CPU_SET(c, &set); o += snprintf(l + o, sizeof l - o, " %ld", c); }
+    long pcpus[32]; int np = 0;
+    for (long c = 0; c < n; c++) if (floored ? fl[c] == best_floor : prime ? mhz[c] == hi : mhz[c] > lo) pcpus[np++] = c;
+    if (split && np >= 2) {
+        long c = !strcmp(what, "recorder thread") ? pcpus[1] : pcpus[0];
+        CPU_SET(c, &set); o += snprintf(l + o, sizeof l - o, " %ld", c);
+    } else {
+        for (int i = 0; i < np; i++) { CPU_SET(pcpus[i], &set); o += snprintf(l + o, sizeof l - o, " %ld", pcpus[i]); }
+    }
     if (sched_setaffinity(0, sizeof set, &set)) { LOG("[perf] DM_PIN_REPLAY: sched_setaffinity refused"); return 0; }
     if (out) *out = set;
     if (floored) LOG("[perf] %s on CPUs%s: their clock is held at %ld MHz at least, the %s cores' only at %ld MHz", what, l, best_floor, prime ? "prime" : "big", sel_floor);

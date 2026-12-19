@@ -24,6 +24,7 @@ env	DM_GPU_MIN_FREQ=967000000
 # Outdoors (2026-11-08, handheld, Ingotis gate, 12,200 draws a frame): the backend now paces its 32 command-buffer parts over the frame (DM_VK_PART_PACE, on by default),
 # 46.2 -> 34.2 ms frames standing still and 30 -> ~56 fps on the smash route. With it PASS_SPLIT 128 and 512 measure the same, PASS_SPLIT_DEPTH=0 is worse (40.3 ms), CB_DRAWS 2048 no better
 env	DM_NVN_ASYNC=1
+env	DM_NVN_ENQ_FAST=2
 # Queue fences cover every preceding submission and its GPU completion. Earlier FENCE_LAG
 # substituted a prior frame and allowed guest buffer reuse before the protected work finished.
 # Keep asynchronous replay and no extra acquire replay wait; explicit syncs retain their real target.
@@ -42,6 +43,8 @@ env	DM_VK_UPSCALER_CUBIC=1
 env	DM_ADAPTIVE_FPS=0
 # Uniform buffers by GPU address through nx2android's Turnip (tu_x_dyn_ubos; no effect on another driver): replay 2.50 -> 2.31 us a draw in the hub on the Odin 3
 env	DM_VK_XUBO=1
+env	DM_VK_FAST_STORAGE=1
+env	DM_VK_POOL_SVM=1
 # Shaders without a preamble on nx2android's Turnip (TU_X_PREAMBLE=0; no effect on another driver): on the Adreno 830 the GPU runs a shader's preamble for every draw
 # whose state changed, and this game is ~7,650 small draws a frame in the hub: GPU work 17.2 -> 14.75 ms a frame there on the Odin 3
 env	TU_X_PREAMBLE=0
@@ -51,17 +54,18 @@ env	TU_X_PREAMBLE=0
 #env	TU_X_UBO_STATE=1
 
 env	DM_VK_MT_REPLAY=2
-env	DM_PIN_REPLAY=prime
+env	DM_PIN_REPLAY=prime_split
 env	DM_VK_PRESENT_MODE=mailbox
 env	DM_VK_PACE=0
 env	DM_VK_XREAD_PRESENT=1
 env	DM_VK_ROT_DIRECT=1
 env	DM_VK_CS_NARROW_BAR=3
 env	DM_VK_BAR_NARROW=3
+env	DM_VK_BAR_OPT=3
 env	DM_VK_PASS_BAR_DEDUP=2
 env	DM_VK_ORDER_KEEP=0x27
 
-# Bundled Mesa Turnip A830 (OOT-fix20) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
+# Bundled Mesa Turnip A830 (OOT-fix21) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
 env	DM_VK_PCACHE_SAVE_RSS_MB=9000
 env	TU_DEBUG=hiprio,nocb,sysmem
 env	TU_X_SYSMEM_LEAN=1
@@ -85,10 +89,10 @@ env	IR3_X_SUBWARP_REDUCE=1
 env	IR3_X_UBO_COALESCE=1
 env	IR3_X_SUBWARP_SHFL=1
 env	IR3_X_FTZ_ELIDE=1
-env	IR3_X_WAVE_OPT=2
+env	IR3_X_WAVE_OPT=3
 env	IR3_X_UBO_CONST_KEEP=1
 env	IR3_X_PRIVATE_LDS=1
-env	IR3_X_SQRT_FROM_RSQ=1
+env	IR3_X_SQRT_FROM_RSQ=2
 env	IR3_X_BYTE_REPACK=1
 env	IR3_X_TILE_OPT=31
 env	IR3_X_ATOMIC_ZEROSKIP=1
