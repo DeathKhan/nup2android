@@ -24,7 +24,7 @@ md = Cs(CS_ARCH_ARM64, CS_MODE_ARM); md.detail = True
 def build(word, target):
     """The rewrite block for the instruction word at SITE → its words"""
     scope = {k: getattr(nso_asm, k) for k in dir(nso_asm) if k.isupper()}
-    scope.update(struct=struct, patch=bytearray(), fix=[], PATCH_OFF=PATCH_OFF, KEY_PAGE_OFF=KEY_PAGE_OFF, KEY_INDEX=KEY_INDEX, TARGET=target)
+    scope.update(struct=struct, patch=bytearray(), fix=[], PATCH_OFF=PATCH_OFF, PATCH_BASE=PATCH_OFF, KEY_PAGE_OFF=KEY_PAGE_OFF, KEY_INDEX=KEY_INDEX, TARGET=target)
     tree = ast.parse((TOOLS / 'patch_nso.py').read_text())
     exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in NAMES], type_ignores=[]), 'patch_nso.py', 'exec'), scope)
     (ins,) = md.disasm(struct.pack('<I', word), SITE)
