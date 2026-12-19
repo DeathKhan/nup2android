@@ -2775,7 +2775,7 @@ static struct {
     pthread_mutex_t mu; char want[128], done_path[1100], at_path[1100], slow_path[1100];
 } W = {.mu = PTHREAD_MUTEX_INITIALIZER};
 static int g_warm_cs;   // compute pipelines are the warm-up's (compute_warm leaves them to it)
-static int compute_warm_keys(uint64_t *keys, int max, int *late_from); static int compute_warm_one(uint64_t key);
+static int compute_warm_keys(uint64_t *keys, int max, int *late_from); static int compute_warm_one(uint64_t key); static int compute_warm_stage(uint64_t key, int stage); static int upscaler_kernel(uint64_t key); static int skip_listed(uint64_t key);
 static int g_cw_warmup;   // compute_warm_keys is asked for the warm-up's list (the compute shaders met in play stand in for a bundle over the cap)
 vkshader_t *vk_shader_warm_get(uint64_t key, int stage, int *had); void vk_shader_warm_drop(vkshader_t *s);   // gfx_vk_shader.c
 static int warm_slow_cores(cpu_set_t *s) {   // the cores below the fastest one's top clock (the Odin 3: 0-5 of 0-7); 0 when all are alike
@@ -2830,7 +2830,9 @@ static int spv_entry_named(const uint32_t *w, uint32_t nw, const char *name) {  
 // warm-up does not make (its prewarm list holds those), and with only the list's parts and the compute pipelines (~165 MB) the first-turn pans were as smooth
 static _Atomic uint32_t g_warm_gfx_over, g_warm_gfx_skipped;
 static int warm_gfx_budget_over(void) {
-    static long mb = -1; if (mb < 0) { const char *e = getenv("DM_VK_WARM_GFX_MB"); mb = e ? atol(e) : 256; }
+    static long mb = -1; if (mb < 0) { const char *e = getenv("DM_VK_WARM_GFX_MB");
+        if (e && *e) mb = atol(e);
+        else { long long pages = sysconf(_SC_PHYS_PAGES), ps = sysconf(_SC_PAGESIZE); long long gb = (pages > 0 && ps > 0) ? (pages * ps) >> 30 : 0; mb = gb >= 14 ? 768 : gb >= 10 ? 512 : 256; } }
     if (mb <= 0) return 0;
     if (atomic_load(&g_warm_gfx_over)) return 1;
     static _Atomic uint32_t n; if (atomic_fetch_add(&n, 1) % 128) return 0;   // (the size asked every 128 parts: a walk of the cache under its lock)
@@ -2839,8 +2841,9 @@ static int warm_gfx_budget_over(void) {
     return 0;
 }
 static int warm_one(const warm_item *w) {   // 1 made, 0 could not be
-    if (w->kind != 2 && warm_gfx_budget_over()) { atomic_fetch_add(&g_warm_gfx_skipped, 1); return 1; }   // (counted as done: a later warm-up does not take it up again)
+    if (w->kind < 2 && warm_gfx_budget_over()) { atomic_fetch_add(&g_warm_gfx_skipped, 1); return 1; }   // (counted as done: a later warm-up does not take it up again)
     if (w->kind == 2) { t_warm_why = NULL; int ok = compute_warm_one(w->key); if (!ok) warm_why(w, t_warm_why ? t_warm_why : "the compute pipeline failed", 0); return ok; }
+    if (w->kind == 6 || w->kind == 7) { t_warm_why = NULL; int ok = compute_warm_stage(w->key, w->kind); if (!ok) warm_why(w, t_warm_why ? t_warm_why : "the task/mesh compute pipeline failed", 0); return ok; }
     int had = 0; vkshader_t *s = vk_shader_warm_get(w->key, w->kind, &had);
     if (!s) { warm_why(w, "the shader did not load (not translatable here, or its load failed before: a [RED] shader line says which)", 0); return 0; }
     // The firmware mesh path's pass-through vertex shaders (entry point dm_fwmesh_vs, not main): Ocarina of Time's 481 of them all failed here at every warm-up, built
@@ -2884,7 +2887,7 @@ static void *warm_thread(void *arg) {
         if (slow_s > 0 && b - a > (int64_t)slow_s * 1000000000ll && !w->late) {   // a slow one: late from the next warm-up on
             FILE *f = fopen(W.slow_path, "a"); if (f) { fprintf(f, "%016llx\n", (unsigned long long)w->key); fclose(f); } }
         pthread_mutex_unlock(&W.mu);
-        if (b - a > 10000000000ll) VKLOG("warm-up: %s %016llx took %.0f s (%u bytes of SPIR-V)", w->kind == 2 ? "compute pipeline" : w->kind ? "fragment shader part" : "vertex shader part",
+        if (b - a > 10000000000ll) VKLOG("warm-up: %s %016llx took %.0f s (%u bytes of SPIR-V)", w->kind == 7 ? "mesh pipeline" : w->kind == 6 ? "task pipeline" : w->kind == 2 ? "compute pipeline" : w->kind ? "fragment shader part" : "vertex shader part",
             (unsigned long long)w->key, (b - a) / 1e9, w->bytes);
         if (j < W.nfront) { atomic_fetch_add(&W.nfront_done, 1); atomic_fetch_add(&W.front_done_bytes, w->bytes); }
         uint32_t d = atomic_load(&W.made) + atomic_load(&W.failed);
@@ -2925,7 +2928,7 @@ static int warm_setup(void) {
     if (!root || !V.has_gpl_dyn || !vk_gpl_on() || (e && *e == '0')) return 0;
     uint32_t vk_bundle_n(void); int vk_bundle_at(uint32_t i, uint64_t *key, int *stage); uint32_t vk_bundle_spv_bytes(uint32_t i);
     uint32_t nb = vk_bundle_n(); if (!nb) return 0;
-    int o = snprintf(W.want, sizeof W.want, "v1 %u ", nb); for (int i = 0; i < VK_UUID_SIZE; i++) o += snprintf(W.want + o, sizeof W.want - (size_t)o, "%02x", V.props.pipelineCacheUUID[i]);
+    int o = snprintf(W.want, sizeof W.want, "v2 %u ", nb); for (int i = 0; i < VK_UUID_SIZE; i++) o += snprintf(W.want + o, sizeof W.want - (size_t)o, "%02x", V.props.pipelineCacheUUID[i]);
     snprintf(W.done_path, sizeof W.done_path, "%s/vk_gpl_warm.done", root); snprintf(W.at_path, sizeof W.at_path, "%s/vk_gpl_warm.at", root); snprintf(W.slow_path, sizeof W.slow_path, "%s/vk_gpl_warm.slow", root);
     { char have[128] = ""; FILE *f = fopen(W.done_path, "r"); if (f) { if (!fgets(have, sizeof have, f)) have[0] = 0; fclose(f); } have[strcspn(have, "\n")] = 0;
       if (!strcmp(have, W.want) && !(e && *e == '2')) { VKLOG("warm-up: done before for this bundle and driver"); return 0; } }
@@ -2944,13 +2947,17 @@ static int warm_setup(void) {
     // DM_VK_WARM_LIST=0: the whole bundle in the first tier, the pair lists aside
     uint64_t *lst = NULL; size_t nlst = 0; { const char *le = getenv("DM_VK_WARM_LIST"); if (!(le && *le == '0')) nlst = warm_listed(root, &lst); } uint32_t unlisted = 0;
     static uint64_t cks[4096]; int late_cs = 4096; g_cw_warmup = 1; int ncs = getenv("DM_VK_NOPREWARM") ? 0 : compute_warm_keys(cks, 4096, &late_cs); g_cw_warmup = 0; if (ncs < 0) ncs = 0;
+    uint32_t ntm = 0;
     for (uint32_t i = 0; i < nb; i++) {
         uint64_t key; int st; if (!vk_bundle_at(i, &key, &st)) continue;
-        int cs = -1; if (st == 5) { for (int c = 0; c < ncs; c++) if (cks[c] == key) { cs = c; break; } if (cs < 0) continue; } else if (st != 0 && st != 1) continue;
+        int cs = -1;
+        if (st == 5) { for (int c = 0; c < ncs; c++) if (cks[c] == key) { cs = c; break; } if (cs < 0) continue; }
+        else if (st == 6 || st == 7) { if (getenv("DM_VK_NOPREWARM") || skip_listed(key) || upscaler_kernel(key)) continue; ntm++; }
+        else if (st != 0 && st != 1) continue;
         warm_item *w = &W.it[W.n++]; w->key = key; w->kind = st == 5 ? 2 : (uint8_t)st; w->bytes = vk_bundle_spv_bytes(i);
-        w->late = w->bytes > big || cs >= late_cs;
+        w->late = w->bytes > big || (st == 5 && cs >= late_cs);
         for (uint32_t s = 0; s < nslow && !w->late; s++) w->late = slow[s] == key;
-        if (nlst && w->kind != 2 && !w->late && !bsearch(&key, lst, nlst, sizeof *lst, u64cmp)) { w->late = 1; unlisted++; }   // (not in a pair list or met in play: last)
+        if (nlst && w->kind < 2 && !w->late && !bsearch(&key, lst, nlst, sizeof *lst, u64cmp)) { w->late = 1; unlisted++; }   // (not in a pair list or met in play: last)
         if (late_e && !w->late) { char hx[17]; snprintf(hx, sizeof hx, "%016llx", (unsigned long long)key);
             for (const char *q = late_e; *q && !w->late; ) { size_t l = strcspn(q, ", "); w->late = l && l <= 16 && !strncasecmp(hx, q, l); q += l; while (*q == ',' || *q == ' ') q++; } }
     }
@@ -2965,8 +2972,8 @@ static int warm_setup(void) {
     W.st = calloc(W.n ? W.n : 1, 1); if (!W.st) return 0;
     for (uint32_t i = 0; i < W.from; i++) { W.st[i] = 2; if (i < W.nfront) { W.from_bytes += W.it[i].bytes; W.nfront_done++; } }
     W.front_done_bytes = W.from_bytes; W.water = W.next = W.from;
-    VKLOG("warm-up: %u items (%u vertex and fragment shader parts, %d compute pipelines), %u of them late (over %u bytes of SPIR-V, slow before, or DM_VK_WARM_LATE)%s",
-        W.n, W.n - (uint32_t)ncs, ncs, W.n - W.nfront, big, W.from ? "" : "; from the start");
+    VKLOG("warm-up: %u items (%u vertex and fragment shader parts, %d compute, %u task/mesh pipelines), %u of them late (over %u bytes of SPIR-V, slow before, or DM_VK_WARM_LATE)%s",
+        W.n, W.n - (uint32_t)ncs - ntm, ncs, ntm, W.n - W.nfront, big, W.from ? "" : "; from the start");
     if (W.from) VKLOG("warm-up: goes on at item %u of %u (an earlier session made those before it)", W.from, W.n);
     if (W.from >= W.n) { atomic_store(&W.inited, 1); W.t0 = (int64_t)tick(); warm_finish(); return 0; }
     atomic_store(&W.inited, 1); return 1;
@@ -6697,7 +6704,7 @@ static int compute_warm_keys(uint64_t *keys, int max, int *late_from) {
       const char *ma = getenv("DM_VK_COMPUTE_MET_AHEAD");
       if (n > cap && (g_cw_warmup || (ma && atoi(ma)))) {   // the ones met in play that the bundle has, not skipped
           static uint64_t met[4096]; pthread_mutex_lock(&g_cmet_mu); int nm = cmet_load(met, 4096); pthread_mutex_unlock(&g_cmet_mu);
-          int m = 0; for (int i = 0; i < nm && m < cap; i++) { int in = 0; for (int j = 0; j < n && !in; j++) in = all[j] == met[i]; if (in && !skip_listed(met[i]) && !upscaler_kernel(met[i])) keys[m++] = met[i]; }
+          int mlim = g_cw_warmup ? max : cap; int m = 0; for (int i = 0; i < nm && m < mlim; i++) { int in = 0; for (int j = 0; j < n && !in; j++) in = all[j] == met[i]; if (in && !skip_listed(met[i]) && !upscaler_kernel(met[i])) keys[m++] = met[i]; }
           VKLOG("compute pipelines made ahead: %d met in play (of %d listed; the bundle has %d%s compute shaders, over DM_VK_COMPUTE_WARM_MAX %d)", m, nm, n, n == 4096 ? " or more" : "", cap);
           *late_from = m; return m; }
       if (n > cap) { VKLOG("compute pipelines made ahead: none, the bundle has %d%s compute shaders (more than %d, DM_VK_COMPUTE_WARM_MAX)", n, n == 4096 ? " or more" : "", cap); *late_from = 0; return -1; } }
@@ -6705,6 +6712,22 @@ static int compute_warm_keys(uint64_t *keys, int max, int *late_from) {
     int j = m; for (int i = 0; i < j; i++) if (upscaler_kernel(keys[i])) { uint64_t t = keys[i]; keys[i] = keys[--j]; keys[j] = t; i--; }
     if (nskip || j < m) VKLOG("compute pipelines made ahead: %d left out (DM_VK_SKIP_CS), %d of the upscaler network made last", nskip, m - j);
     *late_from = j; return m;
+}
+static int compute_warm_stage(uint64_t key, int stage) {   // 1 made or cached/skipped fwmesh (stage 6 task / stage 7 mesh into V.pcache, dropped after so RAM stays flat)
+    uint64_t ck[3] = {key, 0, 0};
+    pthread_mutex_lock(&g_cpipe_mu); int have = nvn_hm_get(&g_cpipes, ck) != NULL; pthread_mutex_unlock(&g_cpipe_mu);
+    if (have) return 1;
+    int had = 0; vkshader_t *cs = vk_shader_warm_get(key, stage, &had);
+    if (!cs) { t_warm_why = "the task/mesh compute shader did not load"; return 0; }
+    if (cs->spv && !cs->fwmesh && spv_entry_named(cs->spv, cs->nspv, "dm_fwmesh") && !spv_entry_named(cs->spv, cs->nspv, "main")) {
+        if (!had) vk_shader_warm_drop(cs); return 1; }
+    VkResult pr = VK_SUCCESS;
+    VkPipeline pq = compute_build_f(cs, 0, 0, VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT, &pr);
+    if (pr == VK_SUCCESS && pq != (void *)1) { vkDestroyPipeline(V.dev, pq, NULL); if (!had) vk_shader_warm_drop(cs); return 1; }
+    VkPipeline p = compute_build(cs, 0, 0);
+    if (p != (void *)1) vkDestroyPipeline(V.dev, p, NULL);
+    if (!had) vk_shader_warm_drop(cs);
+    return p != (void *)1;
 }
 static int compute_warm_one(uint64_t key) {   // 1 made (or there already)
     uint64_t ck[3] = {key, 0, 0};
