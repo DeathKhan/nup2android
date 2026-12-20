@@ -422,7 +422,7 @@ static nq_node *nq_append(nq_job *j,unsigned kind) { nq_node *n=calloc(1,sizeof 
 // Geometric growth: rounding the capacity up to the next 4 KB made every page of a node a realloc that copied the whole node (scudo moves a block past its size class), so a
 // 300 KB OoT village node cost about 75 copies, ~11 MB of memcpy, on the game's presentation thread while it held g_sub_mu (simpleperf P1 2026-12-02: 63% of that thread,
 // ~2 ms a frame). Doubling copies each byte at most about twice. DM_NVN_NQ_GROW=1 (start-up; off by default): doubling; otherwise the page rounding as before
-static int nq_grow_geometric(void) { static int on=-1; if(on<0) { const char *e=getenv("DM_NVN_NQ_GROW"); on=e && atoi(e); } return on; }
+static int nq_grow_geometric(void) { static int on=-1; if(on<0) { const char *e=getenv("DM_NVN_NQ_GROW"); on=!(e && !atoi(e)); } return on; }
 static void nq_bytes(nq_node *n,const void *bytes,size_t length) { if(n->length+length>n->capacity) { size_t want=n->length+length; if(nq_grow_geometric()) { size_t c=n->capacity<4096?4096:n->capacity; while(c<want) c*=2; n->capacity=c; } else n->capacity=(want+4095)&~(size_t)4095; n->bytes=realloc(n->bytes,n->capacity); if(!n->bytes) die("queue commands allocation failed"); } memcpy(n->bytes+n->length,bytes,length); n->length+=length; } // NOLINT(bugprone-suspicious-realloc-usage): allocation failure aborts, so the old buffer cannot leak into a continuing process
 static void nq_signal_add(nq_node *n,nq_signal s) {
     if(!(n->signal_count&(n->signal_count-1))) { n->signals=realloc(n->signals,(n->signal_count?2*n->signal_count:1)*sizeof *n->signals); if(!n->signals) die("queue signals allocation failed"); } // NOLINT(bugprone-suspicious-realloc-usage): allocation failure aborts

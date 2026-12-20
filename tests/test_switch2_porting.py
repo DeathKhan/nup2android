@@ -43,5 +43,22 @@ class Switch2Porting(unittest.TestCase):
         self.assertTrue(any(r.startswith("unit_heap_lazy:main:") for r in rows))
 
 
+
+    def test_v110_generalization_hooks_present(self):
+        hle = (ROOT / "nxnative/dm/gfx/nvn/hle_nvn.c").read_text(encoding="utf-8")
+        self.assertIn("DM_NVN_LOGICAL_QUEUES=auto", hle)
+        self.assertIn("g_nq_init_count", hle)
+
+        fs = (ROOT / "nxnative/dm/android/gfx_vk_fast_storage.inc").read_text(encoding="utf-8")
+        self.assertIn("fd_table_reuse_reason() != TFR_OK", fs)
+        self.assertNotIn("if (g_fd.tbl) return fd_storage_refuse(FS_SHADER);", fs)
+
+        gx = (ROOT / "nxnative/dm/android/gfx_vk_exec.c").read_text(encoding="utf-8")
+        self.assertIn("VK_FORMAT_B10G11R11_UFLOAT_PACK32 || out.im->fmt == VK_FORMAT_R16G16B16A16_SFLOAT", gx)
+
+        pp = (ROOT / "porter/pipeline.py").read_text(encoding="utf-8")
+        self.assertIn("DM_NVN_LOGICAL_QUEUES=auto", pp)
+        self.assertIn("DM_VK_EVENT_GATE=1", pp)
+
 if __name__ == "__main__":
     unittest.main()

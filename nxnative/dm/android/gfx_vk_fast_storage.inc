@@ -38,7 +38,7 @@ static int fd_storage_plan_make(fd_storage_plan *out) {
     g_fstorage_n[FS_CANDIDATE]++;
     memset(out, 0, sizeof *out); out->lo = out->hi = -1;
     if (!g_fast_storage || !g_fd.ok || !lane_quiet() || g_x_nosetmemo || g_x_setverify ||
-        g_x_nosetc || g_x_nodrvc || g_x_nobc || !g_buffer_memo || g_var_now ||
+        g_x_nosetc || g_x_nodrvc || g_x_nobc || !g_buffer_memo || g_var_now || vk_ubd_pending() ||
         g_fd.nsets < 1 || g_fd.nsets > VK_NSETS || g_fd.ndofs > 3 * 96 ||
         g_fd.epoch != g_set_epoch || g_fd.gen != g_cmd_gen || g_bc.gen != g_cmd_gen || g_bc_stale ||
         S.pass_open != 1 || g_fd.sub_pass != g_sub_pass || S.bound_pipe != g_fd.p ||
@@ -48,9 +48,11 @@ static int fd_storage_plan_make(fd_storage_plan *out) {
         g_fd.pool != vk_pool_gen() || g_fd.tex != g_tex_gen ||
         g_fd.samp != __atomic_load_n(&g_samp_gen, __ATOMIC_ACQUIRE))
         return fd_storage_refuse(FS_CONTEXT);
-    // Tables sourced from uniform memory and per-draw claim/image work need their
-    // canonical preparation. Bananza's ordinary sampled textures are direct bindings.
-    if (g_fd.tbl) return fd_storage_refuse(FS_SHADER);
+    // CPU uniform handle tables and per-draw claim/image work need canonical
+    // preparation. Pool-only shared table sets (g_fd.tbl with !g_fd.handle_table)
+    // stay immutable across storage-only refreshes once fd_table_reuse_reason() is OK.
+    if (g_fd.tbl && (g_fd.handle_table || fd_table_reuse_reason() != TFR_OK))
+        return fd_storage_refuse(FS_SHADER);
     memcpy(out->dofs, g_fd.dall, (size_t)g_fd.ndofs * sizeof(uint32_t));
     for (int st = 0; st < 3; st++) {
         vkshader_t *s = S.sh[st];
@@ -60,7 +62,8 @@ static int fd_storage_plan_make(fd_storage_plan *out) {
         if (s->storage_images != 2 || s->gs_claim_invocations || s->ntbl || !fd_shader(s))
             return fd_storage_refuse(FS_SHADER);
         int refresh = changed && fd_reads_ssbo(s);
-        if (!refresh && g_fast_storage != 2) continue;
+        int check_dyn = s->ndyn > 0;
+        if (!refresh && !check_dyn && g_fast_storage != 2) continue;
         if (s->set < 1 || s->set >= g_fd.nsets || s->ndyn > 96 ||
             g_fd.at[s->set] > g_fd.ndofs || s->ndyn > g_fd.ndofs - g_fd.at[s->set] ||
             g_fd.at[s->set + 1] - g_fd.at[s->set] != s->ndyn)
@@ -72,9 +75,8 @@ static int fd_storage_plan_make(fd_storage_plan *out) {
         if (g_num_um != g_fd.k.um[st] || g_num_im != g_fd.k.im[st])
             return fd_storage_refuse(FS_NUMERIC);
         out->hash[st] = m->h; out->hash_mask |= 1u << st;
-        if (!refresh) continue;
-        out->stages |= 1u << st;
-        memcpy(out->dofs + g_fd.at[s->set], offsets, (size_t)s->ndyn * sizeof(uint32_t));
+        if (refresh) out->stages |= 1u << st;
+        if (s->ndyn > 0) memcpy(out->dofs + g_fd.at[s->set], offsets, (size_t)s->ndyn * sizeof(uint32_t));
     }
     // Pool backing or concurrent registry changes during resolution require the
     // full path. No Vulkan descriptor bind has happened on any refusal.

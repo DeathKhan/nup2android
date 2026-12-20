@@ -5488,7 +5488,7 @@ static int prepare_draw(int prim, int indexed) {
     if (g_fd_mode) fd_hit = fd_same(prim, indexed, var);
     // Table shortcuts execute only in lane_draw, which resolves all draw buffers
     // before its final currentness check. This path resolves index/VB state later.
-    if (g_fd_mode == 1 && fd_hit == 1 && (g_fd.tbl || g_fd.poolmask || g_fd.handle_table)) fd_hit = 0;
+    if (g_fd_mode == 1 && (fd_hit == 1 || (fd_hit == 2 && g_fast_storage == 1)) && (g_fd.tbl || g_fd.poolmask || g_fd.handle_table)) fd_hit = 0;
     if (fd_hit == 2 && (!g_fstorage_attempted || g_fast_storage == 2)) {
         g_fstorage_attempted = 1;
         if (fd_storage_plan_make(&storage_plan)) {
@@ -7004,7 +7004,11 @@ static int upscaler_replace(vkshader_t *cs, const p_dispatch *d) {
         selected.set_target = 1; selected.target = NVN_TEXTURE_TARGET_2D;
         vkimg_t *resolved = NULL;
         VkImageView source_view = vk_tex_view(&in.tex, &selected, 1, 0, 0, &resolved);
-        int is_lin = upscaler_linear_contract(cs->key);
+        const char *lce = getenv("DM_VK_UPSCALER_LINEAR_CS");
+        int is_lin = (lce && *lce) ? upscaler_linear_contract(cs->key) :
+            (out.im->fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || out.im->fmt == VK_FORMAT_R16G16B16A16_SFLOAT ||
+             out.im->fmt == VK_FORMAT_R32G32B32A32_SFLOAT || out.im->fmt == VK_FORMAT_R16G16_SFLOAT ||
+             out.im->fmt == VK_FORMAT_R32G32_SFLOAT || out.im->fmt == VK_FORMAT_R16_SFLOAT || out.im->fmt == VK_FORMAT_R32_SFLOAT);
         if (source_view && resolved == in.im && vk_upscale_sgsr(in.im, source_view, out.im, &bl, is_lin)) {
             replacement = is_lin ? "Snapdragon GSR 1 (linear HDR)" : "Snapdragon GSR 1 (encoded)";
             goto upscale_done;

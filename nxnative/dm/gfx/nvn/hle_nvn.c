@@ -149,13 +149,20 @@ static void artifact_piece(cmd_t *, uint64_t);
 #endif
 #ifdef __ANDROID__
 static pthread_once_t g_nq_config_once = PTHREAD_ONCE_INIT;
+static int g_nq_mode; /* 0 = off, 1 = always on, 2 = auto (engage on >=2 NVN queues) */
 static int g_nq_enabled;
+static int g_nq_init_count;
 static void nq_config_init(void) {
     const char *e = getenv("DM_NVN_LOGICAL_QUEUES");
-    g_nq_enabled = NVN_LOGICAL_QUEUES && e && !strcmp(e, "1");
-    if (g_nq_enabled) LOG("[nvn] logical queues enabled: event/sync continuations and retained submission resources");
+    if (!NVN_LOGICAL_QUEUES || !e) g_nq_mode = 0;
+    else if (!strcmp(e, "1")) g_nq_mode = 1;
+    else if (!strcmp(e, "auto") || !strcmp(e, "2")) g_nq_mode = 2;
+    else g_nq_mode = 0;
+    __atomic_store_n(&g_nq_enabled, g_nq_mode == 1, __ATOMIC_RELEASE);
+    if (g_nq_mode == 1) LOG("[nvn] logical queues enabled: event/sync continuations and retained submission resources");
+    else if (g_nq_mode == 2) LOG("[nvn] logical queues auto mode: zero-copy direct replay on 1 queue, auto-engaging on >=2 queues");
 }
-int nvn_logical_queues_on(void) { pthread_once(&g_nq_config_once, nq_config_init); return g_nq_enabled; }
+int nvn_logical_queues_on(void) { pthread_once(&g_nq_config_once, nq_config_init); return __atomic_load_n(&g_nq_enabled, __ATOMIC_ACQUIRE); }
 #else
 int nvn_logical_queues_on(void) { return NVN_LOGICAL_QUEUES; }
 #endif
@@ -1107,6 +1114,17 @@ NVN(nvnQueueInitialize, NVNboolean, NVNqueue *q, const NVNqueueBuilder *b) {
     // not rewrite that queue state (Xenoblade 2 creates its queue first).
     *(queue_t *)q = (queue_t){MAGIC('Q', 'U', 'E', 'U'), d, 0,
                             !d || ((const dev_t_ *)d)->origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT, nvn_new_serial()};
+#if NVN_LOGICAL_QUEUES && defined(__ANDROID__)
+    pthread_once(&g_nq_config_once, nq_config_init);
+    {
+        int qn = __atomic_add_fetch(&g_nq_init_count, 1, __ATOMIC_ACQ_REL);
+        if (g_nq_mode == 2 && qn >= 2 && !__atomic_load_n(&g_nq_enabled, __ATOMIC_ACQUIRE)) {
+            nvn_drain(); mtl_finish();
+            __atomic_store_n(&g_nq_enabled, 1, __ATOMIC_RELEASE);
+            LOG("[nvn] logical queues auto-enabled on queue #%d (DM_NVN_LOGICAL_QUEUES=auto)", qn);
+        }
+    }
+#endif
     OLOG("QueueInitialize %p", (void *)q); return 1;
 }
 NVN(nvnQueueFinalize, void, NVNqueue *q) {
@@ -2142,7 +2160,7 @@ static _Atomic uint64_t g_nq_enqueued; // logical job IDs never depend on execut
 static uint64_t g_replaying;   // the job being replayed (nvn_replaying_job)
 static uint64_t g_job_enq, g_job_done, g_job_fence[JOB_RING];   // jobs queued and replayed so far; the commit fence each left (by job number)
 static pthread_mutex_t g_job_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_job_cv = PTHREAD_COND_INITIALIZER, g_jobdone_cv = PTHREAD_COND_INITIALIZER;
-static int nvn_async(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_ASYNC"); on = !nvn_logical_queues_on() && e && atoi(e); } return on; }   // (the logical queues replay on their own worker)
+static int nvn_async(void) { static int env_on = -1; if (env_on < 0) { const char *e = getenv("DM_NVN_ASYNC"); env_on = e && atoi(e); } return env_on && !nvn_logical_queues_on(); }   // (the logical queues replay on their own worker)
 static void submit_now(NVNqueue *q, int n, const NVNcommandHandle *h, uint64_t frame, int artifacts);
 __attribute__((weak)) void dm_perf_replay_work(uint64_t frame, uint64_t begin, uint64_t end) { (void)frame; (void)begin; (void)end; }
 static void *replay_main(void *arg) {

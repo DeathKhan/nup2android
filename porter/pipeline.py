@@ -402,7 +402,7 @@ class Port:
                     f'# Written by porter for an experimental Switch 2 port (Turnip A830 + verified zero-cut defaults)\n'
                     f'status\texperimental\npackage\torg.nx2a.t{tid.lower()}\norientation\tlandscape\n'
                     f'driver\tturnip-a830\nsetting\tdocked=0\nsetting\toverlay=1\nsetting\trumble=1\nsetting\tfps=1\n'
-                    f'env\tDM_NVN_ASYNC=1\n'
+                    f'env\tDM_NVN_ASYNC=1\nenv\tDM_NVN_LOGICAL_QUEUES=auto\nenv\tDM_VK_EVENT_GATE=1\n'
                     f'env\tDM_NVN_ENQ_FAST=2\nenv\tDM_ADAPTIVE_FPS=0\nenv\tDM_PAD_LABELS=1\nenv\tDM_PIN_REPLAY=prime\n'
                     f'env\tDM_VK_MT_REPLAY=2\nenv\tDM_VK_XUBO=1\nenv\tDM_VK_TABLE_FAST_DRAW=1\nenv\tDM_VK_FAST_STORAGE=1\n'
                     f'env\tDM_VK_VB_BATCH=1\nenv\tDM_VK_POOL_SVM=1\nenv\tDM_VK_POOL_PREFETCH=1\n'
