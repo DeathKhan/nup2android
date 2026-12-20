@@ -70,6 +70,9 @@ void mtl_tex_unpin(uint64_t s) { assert(s && tex_pins>0);tex_pins--; }
 void mtl_tex_snapshot(tex_t *out,const tex_t *p) { *out=*p;mtl_tex_pin(p->serial); }
 void vk_registry_job_pin(uint64_t id) { assert(id<128 && !active_ids[id]);active_ids[id]=1;registry_pins++; }
 void vk_registry_job_unpin(uint64_t id) { assert(id<128 && active_ids[id]);active_ids[id]=0;registry_pins--; }
+int vk_event_gate_on(void) { return 0; }
+void vk_event_gate_arm(volatile uint32_t *w,uint32_t m,uint32_t v) { (void)w;(void)m;(void)v; }
+void vk_event_gate_wake(void) {}
 static void nvn_ft_poll(void) {}
 static void ft_del_drain(void) {}   // hle_nvn.c: deferred first-touch deletions (droidplay-core 7d2c4ed7c)
 void nvn_cap_queue(uint64_t s,int w) { (void)s;(void)w; }
