@@ -187,7 +187,7 @@ static void ds_unpack(const uint8_t *s, uint32_t n, VkWriteDescriptorSet *out) {
 // A vkQueueSubmit call in a record: a_submit, then each submit info as an a_subinfo followed by its wait semaphores, command buffers, signal semaphores, timeline wait
 // and signal values (8 bytes each), then its wait stages (4 bytes each, padded to 8). Only a VkTimelineSemaphoreSubmitInfo may be chained; anything else is made directly
 typedef struct { VkCommandBufferUsageFlags flags; } a_begincb;
-typedef struct { VkQueue q; VkFence f; uint32_t n, pad; } a_submit;
+typedef struct { VkQueue q; VkFence f; uint32_t n, rec_len; uint64_t gate; } a_submit;
 typedef struct { uint32_t nw, ncb, ns, ts, ntw, nts; } a_subinfo;   // ts: a VkTimelineSemaphoreSubmitInfo with ntw wait and nts signal values was chained
 enum { SUB_MAX = 8, SUB_N = 64 };   // submit infos in a record; semaphores, command buffers or values of one kind in a submit info
 _Static_assert(sizeof(a_submit) % 8 == 0 && sizeof(a_subinfo) % 8 == 0 && sizeof(VkSemaphore) == 8 && sizeof(VkCommandBuffer) == 8, "8-byte multiples");
@@ -224,7 +224,92 @@ static VkResult submit_now(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFenc
     }
     pthread_mutex_unlock(&g_qmu); return r;
 }
-static void submit_rec(const uint8_t *p) {   // the recorder: a queued submission
+// ---------- CPU event gates (DM_VK_EVENT_GATE=1): hold vkQueueSubmit on a gate thread while replay+recorder pre-record the next frame ----------
+typedef struct { uint64_t id; volatile uint32_t *word; uint32_t mode, value; uint64_t t_armed; } vk_gate_t;
+enum { NGATES = 64, NHELD = 256, HELD_MAX_BYTES = 4096 };
+typedef struct { uint64_t gate; uint32_t len; uint8_t data[HELD_MAX_BYTES]; } held_sub_t;
+static pthread_mutex_t g_gate_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_gate_cv;
+static int g_gate_cfg = -1, g_gate_started;
+static vk_gate_t g_gates[NGATES]; static uint64_t g_gate_in, g_gate_out;
+static _Atomic uint64_t g_gate_armed, g_gate_open, g_held_cnt;
+static held_sub_t *g_held; static uint64_t g_held_in, g_held_out, g_gate_opened, g_gate_timeouts, g_held_peak;
+static uint64_t gate_now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+static void submit_rec_now(const uint8_t *p);
+static void *gate_main(void *arg) {
+    (void)arg; pthread_setname_np(pthread_self(), "vk gate");
+    pthread_mutex_lock(&g_gate_mu);
+    for (;;) {
+        while (g_gate_out < g_gate_in) {
+            vk_gate_t *g = &g_gates[g_gate_out % NGATES];
+            uint32_t cur = atomic_load_explicit((_Atomic uint32_t *)g->word, memory_order_acquire);
+            int sat = g->mode == 0 ? (cur == g->value) : ((uint32_t)(cur - g->value) < 0x80000000u);
+            int tout = !sat && (gate_now_ns() - g->t_armed >= 2000000000ull);
+            if (!sat && !tout) break;
+            if (tout) { if (++g_gate_timeouts <= 8) VKLOG("[RED] event gate %llu timed out after 2 s (word %p=%u, want %s %u)", (unsigned long long)g->id, (const void *)g->word, cur, g->mode ? ">=" : "==", g->value); }
+            else g_gate_opened++;
+            atomic_store_explicit(&g_gate_open, g->id, memory_order_release);
+            g_gate_out++;
+            pthread_cond_broadcast(&g_gate_cv);
+        }
+        if (g_held_out < g_held_in && g_held[g_held_out % NHELD].gate <= atomic_load_explicit(&g_gate_open, memory_order_acquire)) {
+            held_sub_t local = g_held[g_held_out % NHELD];
+            pthread_mutex_unlock(&g_gate_mu);
+            submit_rec_now(local.data);
+            pthread_mutex_lock(&g_gate_mu);
+            g_held_out++;
+            atomic_store_explicit(&g_held_cnt, g_held_in - g_held_out, memory_order_release);
+            pthread_cond_broadcast(&g_gate_cv);
+            continue;
+        }
+        if (g_gate_out < g_gate_in) {
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+            ts.tv_nsec += 50000; if (ts.tv_nsec >= 1000000000l) { ts.tv_sec++; ts.tv_nsec -= 1000000000l; }
+            pthread_cond_timedwait(&g_gate_cv, &g_gate_mu, &ts);
+        } else {
+            pthread_cond_wait(&g_gate_cv, &g_gate_mu);
+        }
+    }
+    return NULL;
+}
+int vk_event_gate_on(void) {
+    if (g_mode < 2) return 0;
+    if (g_gate_cfg < 0) { const char *e = getenv("DM_VK_EVENT_GATE"); g_gate_cfg = (e && atoi(e) > 0) ? 1 : 0; if (g_gate_cfg) VKLOG("CPU event gates: on (DM_VK_EVENT_GATE=1: held submissions on gate thread)"); }
+    return g_gate_cfg;
+}
+void vk_event_gate_arm(volatile uint32_t *word, uint32_t mode, uint32_t value) {
+    pthread_mutex_lock(&g_gate_mu);
+    if (!g_gate_started) {
+        pthread_condattr_t ca; pthread_condattr_init(&ca); pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+        pthread_cond_init(&g_gate_cv, &ca); pthread_condattr_destroy(&ca);
+        g_held = calloc(NHELD, sizeof *g_held); if (!g_held) die("[vk] event gate: out of memory");
+        pthread_t th; if (pthread_create(&th, NULL, gate_main, NULL)) die("[vk] event gate: thread failed");
+        pthread_detach(th); g_gate_started = 1;
+    }
+    while (g_gate_in - g_gate_out >= NGATES) pthread_cond_wait(&g_gate_cv, &g_gate_mu);
+    uint64_t id = g_gate_in + 1;
+    g_gates[g_gate_in % NGATES] = (vk_gate_t){id, word, mode, value, gate_now_ns()};
+    g_gate_in = id;
+    atomic_store_explicit(&g_gate_armed, id, memory_order_release);
+    pthread_cond_broadcast(&g_gate_cv);
+    pthread_mutex_unlock(&g_gate_mu);
+}
+void vk_event_gate_wake(void) {
+    if (!g_gate_started) return;
+    if (atomic_load_explicit(&g_gate_armed, memory_order_acquire) <= atomic_load_explicit(&g_gate_open, memory_order_acquire)) return;
+    pthread_mutex_lock(&g_gate_mu); pthread_cond_broadcast(&g_gate_cv); pthread_mutex_unlock(&g_gate_mu);
+}
+static void vk_gate_wait_for(uint64_t gate) {
+    if (!g_gate_started) return;
+    if (!atomic_load_explicit(&g_held_cnt, memory_order_acquire) && gate <= atomic_load_explicit(&g_gate_open, memory_order_acquire)) return;
+    pthread_mutex_lock(&g_gate_mu);
+    while (gate > atomic_load_explicit(&g_gate_open, memory_order_acquire) || (g_held_out < g_held_in && g_held[g_held_out % NHELD].gate <= gate)) {
+        pthread_cond_broadcast(&g_gate_cv);
+        pthread_cond_wait(&g_gate_cv, &g_gate_mu);
+    }
+    pthread_mutex_unlock(&g_gate_mu);
+}
+static void submit_rec_now(const uint8_t *p) {   // the recorder or gate thread: execute a serialized submission now
     const a_submit *a = (const void *)p; p += sizeof *a;
     VkSubmitInfo si[SUB_MAX]; VkTimelineSemaphoreSubmitInfo ts[SUB_MAX];
     for (uint32_t i = 0; i < a->n && i < SUB_MAX; i++) { const a_subinfo *b = (const void *)p; p += sizeof *b;
@@ -240,6 +325,26 @@ static void submit_rec(const uint8_t *p) {   // the recorder: a queued submissio
         r = submit_now(a->q, a->n, si, a->f);
     }
     if (r < 0) { if (r == VK_ERROR_DEVICE_LOST) vk_device_lost(r, "vkQueueSubmit (the recorder thread)"); die("[vk] vkQueueSubmit on the recorder thread: %d (device lost?)", r); }
+}
+static void submit_rec(const uint8_t *p) {   // the recorder: direct submit or hand off to the gate thread when behind a closed CPU gate
+    const a_submit *a = (const void *)p;
+    if (!g_gate_started || (!atomic_load_explicit(&g_held_cnt, memory_order_acquire) && a->gate <= atomic_load_explicit(&g_gate_open, memory_order_acquire))) { submit_rec_now(p); return; }
+    pthread_mutex_lock(&g_gate_mu);
+    if (g_held_in == g_held_out && a->gate <= atomic_load_explicit(&g_gate_open, memory_order_acquire)) { pthread_mutex_unlock(&g_gate_mu); submit_rec_now(p); return; }
+    if (a->rec_len <= HELD_MAX_BYTES) {
+        while (g_held_in - g_held_out >= NHELD) pthread_cond_wait(&g_gate_cv, &g_gate_mu);
+        held_sub_t *h = &g_held[g_held_in % NHELD];
+        h->gate = a->gate; h->len = a->rec_len; memcpy(h->data, p, a->rec_len);
+        g_held_in++;
+        uint64_t cnt = g_held_in - g_held_out; if (cnt > g_held_peak) g_held_peak = cnt;
+        atomic_store_explicit(&g_held_cnt, cnt, memory_order_release);
+        pthread_cond_broadcast(&g_gate_cv);
+        pthread_mutex_unlock(&g_gate_mu);
+        return;
+    }
+    pthread_mutex_unlock(&g_gate_mu);
+    vk_gate_wait_for(a->gate);
+    submit_rec_now(p);
 }
 static void begin_rec(VkCommandBuffer cb, const a_begincb *a) {
     pthread_mutex_lock(&g_qmu); failed_take(cb); pthread_mutex_unlock(&g_qmu);   // (begun again: no longer refused)
@@ -579,8 +684,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_vkQueueSubmit(VkQueue q, uint32_t n, con
     size_t b = n && n <= SUB_MAX ? sizeof(a_submit) : 0;
     for (uint32_t i = 0; b && i < n; i++) { size_t s = sub_size(&si[i]); b = s ? b + s : 0; }
     a_submit *a = b ? rec_begin(OP_SUBMIT, VK_NULL_HANDLE, b) : NULL;
-    if (!a) { vk_dq_drain(); g_dq_direct++; return submit_now(q, n, si, f); }
-    *a = (a_submit){q, f, n, 0}; uint8_t *at = (uint8_t *)(a + 1);
+    uint64_t gate = atomic_load_explicit(&g_gate_armed, memory_order_acquire);
+    if (!a) { vk_dq_drain(); vk_gate_wait_for(gate); g_dq_direct++; return submit_now(q, n, si, f); }
+    *a = (a_submit){q, f, n, (uint32_t)b, gate}; uint8_t *at = (uint8_t *)(a + 1);
     for (uint32_t i = 0; i < n; i++) { const VkSubmitInfo *x = &si[i]; const VkTimelineSemaphoreSubmitInfo *t = x->pNext;
         a_subinfo *h = (a_subinfo *)(void *)at; at += sizeof *h;
         *h = (a_subinfo){x->waitSemaphoreCount, x->commandBufferCount, x->signalSemaphoreCount, t != NULL, t ? t->waitSemaphoreValueCount : 0, t ? t->signalSemaphoreValueCount : 0};
@@ -590,15 +696,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_vkQueueSubmit(VkQueue q, uint32_t n, con
     g_dq_subs++; rec_end(a); return VK_SUCCESS;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL w_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi) {
+    uint64_t gate = atomic_load_explicit(&g_gate_armed, memory_order_acquire);
     vk_dq_drain(); if (g_mode < 2) return r_vkQueuePresentKHR(q, pi);
+    vk_gate_wait_for(gate);
     pthread_mutex_lock(&g_qmu); VkResult r = r_vkQueuePresentKHR(q, pi); pthread_mutex_unlock(&g_qmu); return r;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL w_vkQueueWaitIdle(VkQueue q) {
+    uint64_t gate = atomic_load_explicit(&g_gate_armed, memory_order_acquire);
     vk_dq_drain(); if (g_mode < 2) return r_vkQueueWaitIdle(q);
+    vk_gate_wait_for(gate);
     pthread_mutex_lock(&g_qmu); VkResult r = r_vkQueueWaitIdle(q); pthread_mutex_unlock(&g_qmu); return r;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL w_vkDeviceWaitIdle(VkDevice d) {
+    uint64_t gate = atomic_load_explicit(&g_gate_armed, memory_order_acquire);
     vk_dq_drain(); if (g_mode < 2) return r_vkDeviceWaitIdle(d);
+    vk_gate_wait_for(gate);
     pthread_mutex_lock(&g_qmu); VkResult r = r_vkDeviceWaitIdle(d); pthread_mutex_unlock(&g_qmu); return r;
 }
 static VKAPI_ATTR void VKAPI_CALL w_vkUpdateDescriptorSets(VkDevice d, uint32_t nw, const VkWriteDescriptorSet *w, uint32_t nc, const VkCopyDescriptorSet *c) {

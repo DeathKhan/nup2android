@@ -619,7 +619,7 @@ void vk_init(void) {
     VkExtensionProperties *ex = calloc(ne, sizeof *ex); vkEnumerateDeviceExtensionProperties(V.pd, NULL, &ne, ex);
     const char *want[] = {"VK_KHR_swapchain", "VK_ANDROID_external_memory_android_hardware_buffer", "VK_EXT_queue_family_foreign", "VK_EXT_custom_border_color",
                           "VK_EXT_robustness2", "VK_EXT_depth_clip_control", "VK_EXT_provoking_vertex", "VK_EXT_index_type_uint8", "VK_EXT_transform_feedback",
-                          "VK_GOOGLE_display_timing", "VK_KHR_fragment_shader_barycentric"};   // barycentric: Ampere LDTRAM, a fragment input at each vertex (Welcome Tour's edge effects)
+                          "VK_GOOGLE_display_timing", "VK_KHR_fragment_shader_barycentric", "VK_EXT_image_compression_control"};   // barycentric: Ampere LDTRAM, a fragment input at each vertex (Welcome Tour's edge effects)
     const char *on[64]; uint32_t non = 0;
     for (unsigned i = 0; i < sizeof want / sizeof *want; i++) if (has_ext(ex, ne, want[i])) on[non++] = want[i]; else VKLOG("device has no %s", want[i]);
     const char *clock_extension = has_ext(ex, ne, "VK_KHR_calibrated_timestamps") ? "VK_KHR_calibrated_timestamps" :
@@ -690,7 +690,8 @@ void vk_init(void) {
       if (!V.has_bda) VKLOG("[RED] no buffer device addresses (Vulkan 1.2 bufferDeviceAddress or VK_KHR_buffer_device_address): shaders that access memory through loaded addresses reach nothing"); }
     if (!v13) VKLOG("Vulkan %u.%u device: %u extensions enabled for the features promoted to 1.2 / 1.3; dynamic rendering %s", VK_API_VERSION_MAJOR(V.props.apiVersion),
                     VK_API_VERSION_MINOR(V.props.apiVersion), npromo, V.has_dynrender ? "yes" : "no (render pass objects only)");
-    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR fbc = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
+    VkPhysicalDeviceImageCompressionControlFeaturesEXT ficc = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT};
+    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR fbc = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR, &ficc};
     VkPhysicalDeviceCustomBorderColorFeaturesEXT fcb = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT, &fbc};
     VkPhysicalDeviceRobustness2FeaturesEXT fr2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT, &fcb};
     VkPhysicalDeviceDepthClipControlFeaturesEXT fdc = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT, &fr2};
@@ -715,6 +716,7 @@ void vk_init(void) {
     V.has_depth_clip_ctl = fdc.depthClipControl && has_ext(ex, ne, "VK_EXT_depth_clip_control");
     // per-vertex fragment inputs (SPIR-V PerVertexKHR): the translator's LDTRAM (Ampere, NVN2) output needs them; the stock Adreno driver has the extension, Turnip has not
     V.has_barycentric = fbc.fragmentShaderBarycentric && has_ext(ex, ne, "VK_KHR_fragment_shader_barycentric");
+    { const char *e = getenv("DM_VK_COMP_CTL"); V.has_comp_ctl = ficc.imageCompressionControl && has_ext(ex, ne, "VK_EXT_image_compression_control") && !(e && *e == '0'); }
     if (!V.has_barycentric) VKLOG("no VK_KHR_fragment_shader_barycentric: pipelines of shaders reading a fragment input per vertex (Ampere LDTRAM) will fail to build");
     V.has_dtiming = has_ext(ex, ne, "VK_GOOGLE_display_timing");   // frame pacing on the display (gfx_vk_present.c pace_*)
     V.has_bc = ff.features.textureCompressionBC; V.has_astc = ff.features.textureCompressionASTC_LDR; V.has_gs = ff.features.geometryShader;
@@ -754,12 +756,17 @@ void vk_init(void) {
     f12.bufferDeviceAddressMultiDevice = 0;
     featx(xf, nxf, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES)[1] = featx(xf, nxf, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES)[2] = 0;   // (its extension's: the same two)
     f13.robustImageAccess = 0;
-    fbc.pNext = NULL; fcb.pNext = V.has_barycentric ? (void *)&fbc : NULL; fr2.pNext = V.has_custom_border ? (void *)&fcb : (V.has_barycentric ? (void *)&fbc : NULL); fdc.pNext = V.has_robust2 ? (void *)&fr2 : fr2.pNext;
-    fu8.pNext = V.has_depth_clip_ctl ? (void *)&fdc : fdc.pNext;
-    fxf.pNext = &fu8;
+    void *ec = NULL;
+    if (V.has_comp_ctl) { ficc.pNext = ec; ec = &ficc; }
+    if (V.has_barycentric) { fbc.pNext = ec; ec = &fbc; }
+    if (V.has_custom_border) { fcb.pNext = ec; ec = &fcb; }
+    if (V.has_robust2) { fr2.pNext = ec; ec = &fr2; }
+    if (V.has_depth_clip_ctl) { fdc.pNext = ec; ec = &fdc; }
+    fu8.pNext = ec; ec = &fu8;
+    if (V.has_xfb) { fxf.pNext = ec; ec = &fxf; }
+    if (V.has_divisor) { fdv.pNext = ec; ec = &fdv; }
     VkBaseOutStructure *t = ff.pNext; while (t->pNext) t = t->pNext;   // the queried chain (core / promoted features), then the extensions'
-    fdv.pNext = V.has_xfb ? (void *)&fxf : (void *)&fu8;
-    t->pNext = V.has_divisor ? (VkBaseOutStructure *)&fdv : V.has_xfb ? (VkBaseOutStructure *)&fxf : (VkBaseOutStructure *)&fu8;
+    t->pNext = (VkBaseOutStructure *)ec;
     VkPhysicalDeviceFeatures2 enf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, ff.pNext, en};
     float prio = 1;
     VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, V.qf, 1, &prio};
@@ -1638,7 +1645,7 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
 struct vksub; static void pools_copy_back(const struct vksub *s);
 
 // ---------------- submission slots ----------------
-#define NSLOT 6
+#define NSLOT 16
 #define MAIN_CBS 32   // (allocated as used: DM_VK_PASS_SPLIT cuts inside passes as well)
 // GPU time: a timestamp at the start and end of each submission's main command buffer (one queue: their sum is the time the GPU was busy)
 static VkQueryPool g_tsq; uint64_t g_gpu_ns;
@@ -1795,7 +1802,7 @@ void vk_pass_report(void) {   // the most expensive passes since the last report
 static pthread_mutex_t g_sub_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_fence;   // fence of the last commit
 static VkSemaphore g_timeline;   // submission f signals the value f (V.has_timeline), else g_fring[f % NFRING]
-#define NFRING 16   // more than the submissions in flight (NSLOT: mtl_sub_begin's slot_recycle waits for the slot's last one)
+#define NFRING 32   // more than the submissions in flight (NSLOT: mtl_sub_begin's slot_recycle waits for the slot's last one)
 static VkFence g_fring[NFRING];
 static pthread_mutex_t g_done_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_done_cv = PTHREAD_COND_INITIALIZER;
 static uint64_t g_done;

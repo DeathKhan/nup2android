@@ -75,6 +75,7 @@ typedef struct {
     int has_filter_cubic; // EXT filter_cubic enabled; each blit still checks the source format capability
     int has_occ_precise;  // exact samples-passed query counts (used as a ratio by Bananza, not only a visibility Boolean)
     int has_barycentric;   // VK_KHR_fragment_shader_barycentric: per-vertex fragment inputs (Ampere LDTRAM)
+    int has_comp_ctl;      // VK_EXT_image_compression_control: uncompressed RGB9E5+R32_UINT storage images (DM_VK_COMP_CTL)
     int dyn_ssbo;          // DM_VK_DYN_SSBO=1 at startup: direct graphics storage buffers use dynamic offsets within device limits
     int has_divisor;       // vertexAttributeInstanceRateDivisor (VK_EXT_vertex_attribute_divisor or the KHR one): streams stepping per N instances (build_pipeline)
     int has_bda;           // bufferDeviceAddress (Vulkan 1.2 or VK_KHR_buffer_device_address): the pools' buffers get GPU addresses for raw global memory (vk_gmem_map)
@@ -96,6 +97,9 @@ uint32_t vk_pool_rm_gen(void);   // pools removed so far (a buffer address found
 int vk_ubd_pending(void);   // deferred uniform updates wait in this submission: a uniform buffer under one is read from its shadow (vk_ubd_shadow), not from where the game bound it
 int vk_nat_ring(uint32_t **map, uint64_t *iova, uint32_t words);   // a mapped buffer of that many words the GPU reads commands from, and its GPU address; 0 when there is none
 int vk_dq_active(void);   // the two-stage replay is on: driver calls are made later, on the recorder thread
+int vk_event_gate_on(void);   // DM_VK_EVENT_GATE=1 with two-stage replay: CPU-written NVN event waits hold vkQueueSubmit on a gate thread instead of parking replay
+void vk_event_gate_arm(volatile uint32_t *word, uint32_t mode, uint32_t value);
+void vk_event_gate_wake(void);
 void vk_init(void);   // once, from mtl_init or the first use
 
 // ---- memory pools (gfx_vk_core.c): the guest's pool memory is GPU memory (AHardwareBuffer mapped over it) ----

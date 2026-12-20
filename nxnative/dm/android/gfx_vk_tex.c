@@ -290,6 +290,11 @@ static vkimg_t *img_new(const tex_t *t, const vkfmt_t *f, VkImageUsageFlags extr
         ci.flags &= ~(VkImageCreateFlags)VK_IMAGE_CREATE_EXTENDED_USAGE_BIT; if (nfl == 1) ci.flags &= ~(VkImageCreateFlags)VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     }
     im->usage = ci.usage; im->cflags = ci.flags;
+    VkImageCompressionControlEXT icc = {VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT, (void *)ci.pNext, VK_IMAGE_COMPRESSION_DISABLED_EXT};
+    if (V.has_comp_ctl && ci.pNext == &fli && ((ci.usage & VK_IMAGE_USAGE_STORAGE_BIT) || (d->flags & NVN_TEXTURE_FLAGS_IMAGE))) {
+        int e5 = 0, r32 = 0; for (uint32_t k = 0; k < nfl; k++) { e5 |= fl[k] == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32; r32 |= fl[k] == VK_FORMAT_R32_UINT; }
+        if (e5 && r32) { ci.pNext = &icc; static int once; if (!once) { once = 1; VKLOG("image %ux%u: stored as R32_UINT and sampled as RGB9E5: made uncompressed (VK_EXT_image_compression_control)", im->w, im->h); } }
+    }
     VkResult r = vkCreateImage(V.dev, &ci, NULL, &im->img);
     if (r && f->compressed && (ci.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {   // the driver refused the attachment usage on a compressed image: as before, without it
         VKRED_ONCE(96, "compressed image format %#x refused colour-attachment usage (%d): created without it", d->format, r);

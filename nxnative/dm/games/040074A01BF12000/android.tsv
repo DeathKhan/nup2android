@@ -65,7 +65,7 @@ env	DM_VK_BAR_OPT=3
 env	DM_VK_PASS_BAR_DEDUP=2
 env	DM_VK_ORDER_KEEP=0x27
 
-# Bundled Mesa Turnip A830 (OOT-fix21) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
+# Bundled Mesa Turnip A830 (OOT-fix22) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
 env	DM_VK_PCACHE_SAVE_RSS_MB=9000
 env	TU_DEBUG=hiprio,nocb,sysmem
 env	TU_X_SYSMEM_LEAN=1

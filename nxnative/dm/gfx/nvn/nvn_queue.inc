@@ -6,6 +6,20 @@ static void *nq_pool_push(void) { return NULL; }
 static void nq_pool_pop(void *p) { (void)p; }
 void vk_registry_job_pin(uint64_t id);
 void vk_registry_job_unpin(uint64_t id);
+#ifdef __ANDROID__
+int vk_event_gate_on(void) __attribute__((weak));
+void vk_event_gate_arm(volatile uint32_t *word, uint32_t mode, uint32_t value) __attribute__((weak));
+void vk_event_gate_wake(void) __attribute__((weak));
+#endif
+#ifdef __ANDROID__
+enum { NQ_EV_TAB = 64 };
+static volatile uint32_t *nq_gpu_evs[NQ_EV_TAB]; static unsigned nq_gpu_ev_n;
+static volatile uint32_t *nq_cpu_evs[NQ_EV_TAB]; static unsigned nq_cpu_ev_n;
+static int nq_ev_is_gpu(volatile uint32_t *e) { for(unsigned i=0;i<nq_gpu_ev_n;i++) if(nq_gpu_evs[i]==e) return 1; return 0; }
+static void nq_ev_mark_gpu(volatile uint32_t *e) { if(!e || nq_ev_is_gpu(e)) return; if(nq_gpu_ev_n<NQ_EV_TAB) nq_gpu_evs[nq_gpu_ev_n++]=e; }
+static int nq_ev_is_cpu_verified(volatile uint32_t *e) { if(!e || nq_ev_is_gpu(e)) return 0; for(unsigned i=0;i<nq_cpu_ev_n;i++) if(nq_cpu_evs[i]==e) return 1; return 0; }
+static void nq_ev_mark_cpu(volatile uint32_t *e) { if(!e || nq_ev_is_gpu(e) || nq_ev_is_cpu_verified(e)) return; if(nq_cpu_ev_n<NQ_EV_TAB) nq_cpu_evs[nq_cpu_ev_n++]=e; }
+#endif
 #else
 #define nq_pool_push objc_autoreleasePoolPush
 #define nq_pool_pop objc_autoreleasePoolPop
@@ -161,6 +175,9 @@ static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t valu
     pthread_mutex_lock(&nq_mu);
     if(mode==1) atomic_fetch_add_explicit((_Atomic uint32_t *)word,value,memory_order_release);
     else atomic_store_explicit((_Atomic uint32_t *)word,value,memory_order_release);
+#ifdef __ANDROID__
+    if(!gpu_fence) nq_ev_mark_cpu(word); else nq_ev_mark_gpu(word);
+#endif
     atomic_thread_fence(memory_order_seq_cst);
     // Latch waits already reached: a subsequent signal must not erase a release.
     for(nq_queue *q=nq_queues;q;q=q->next) if(q->first && q->first->first) {
@@ -168,6 +185,9 @@ static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t valu
         if(n->kind==NQ_EVENT && n->waiting && n->event==word && (gpu_fence ? gpu_fence>=n->event_predecessor : nq_event_pending(word)<=mtl_completed_fence()) && nq_predicate(atomic_load_explicit((_Atomic uint32_t *)word,memory_order_acquire),n->mode,n->value)) { n->event=NULL; n->wait_fence=gpu_fence; }
     }
     pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
+#ifdef __ANDROID__
+    if (vk_event_gate_wake) vk_event_gate_wake();
+#endif
 }
 void nvn_event_publish(volatile uint32_t *word,unsigned mode,uint32_t value) { nq_event_publish(word,mode,value,0); }
 void nvn_event_publish_gpu(volatile uint32_t *word,unsigned mode,uint32_t value,uint64_t fence) { nq_event_publish(word,mode,value,fence); }
@@ -223,12 +243,40 @@ static void *nq_worker(void *unused) {
                 break;
             }
             if(q) break;
+#ifdef __ANDROID__
+            // Pass 2 (DM_VK_EVENT_GATE=1): only when NO queue has ready work, pick a parked queue whose wait is on a pure CPU-written event
+            // (no in-flight GPU writer and no queued OP_SIGNAL_EVENT for that word anywhere in nq_queues), arm a held CPU gate, and pre-record!
+            if(mapped_event_wait && vk_event_gate_on && vk_event_gate_arm && vk_event_gate_on()) {
+                for(nq_queue *gq=nq_queues;gq;gq=gq->next) {
+                    nq_job *gj=gq->first; if(!gj||!gj->first) continue;
+                    nq_node *gn=gj->first;
+                    if(gn->kind!=NQ_EVENT || !gn->event) continue;
+                    if(nq_event_pending(gn->event)>mtl_completed_fence()) continue;
+                    int gpu_sig=0;
+                    for(nq_queue *sq=nq_queues;sq && !gpu_sig;sq=sq->next)
+                        for(nq_job *sj=sq->first;sj && !gpu_sig;sj=sj->next)
+                            for(nq_node *sn=sj->first;sn && !gpu_sig;sn=sn->next)
+                                for(unsigned si=0;si<sn->signal_count;si++) if(sn->signals[si].event==gn->event) { gpu_sig=1; break; }
+                    if(!gpu_sig && nq_ev_is_cpu_verified(gn->event)) {
+                        vk_event_gate_arm(gn->event,gn->mode,gn->value);
+                        nq_trace("event-gate",gq,gj,gn,0);
+                        gn->event=NULL; gn->waiting=0;
+                        q=gq; j=gj; n=gn;
+                        break;
+                    }
+                }
+                if(q) break;
+            }
+#endif
             // NVN events can also be changed by plain stores through mapped pool memory.
             // A bounded notification poll only while such a word is awaited complements API/callback wakes.
-            if(mapped_event_wait) { struct timespec tick={0,1000000}; pthread_cond_timedwait_relative_np(&nq_cv,&nq_mu,&tick); }
+            if(mapped_event_wait) { struct timespec tick={0,100000}; pthread_cond_timedwait_relative_np(&nq_cv,&nq_mu,&tick); }
             else pthread_cond_wait(&nq_cv,&nq_mu);
         }
         if(n->waiting) nq_trace("resume",q,j,n,n->receipt?n->receipt->fence:n->wait_fence);
+#ifdef __ANDROID__
+        if(n->kind==NQ_EVENT && n->waiting && n->event && !n->wait_fence && n->event_predecessor<=mtl_completed_fence()) nq_ev_mark_cpu(n->event);
+#endif
         j->first=n->next; if(!j->first) j->last=NULL;
 #ifdef SEQ
         SEQ("replay pick queue %llu job %llu frame %llu kind %u", (unsigned long long)q->serial, (unsigned long long)j->id, (unsigned long long)j->frame, n->kind);
@@ -395,6 +443,9 @@ static void nq_record_one(nq_job *j,const uint8_t *p,op_hdr h) {
         if(!cap_rec_fields(h.op,n->bytes+offset+8,h.size,&nq_snapshot_ops,j)) die("queue snapshot: unknown command %u",h.op);
         if(h.op==OP_SIGNAL_EVENT) {
             nq_signal sig; memcpy(&sig.event,a,8); memcpy(&sig.mode,a+8,4); memcpy(&sig.value,a+12,4); nq_signal_add(n,sig);
+#ifdef __ANDROID__
+            pthread_mutex_lock(&nq_mu); nq_ev_mark_gpu(sig.event); pthread_mutex_unlock(&nq_mu);
+#endif
         }
     }
 }
