@@ -191,6 +191,9 @@ static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t valu
 }
 void nvn_event_publish(volatile uint32_t *word,unsigned mode,uint32_t value) { nq_event_publish(word,mode,value,0); }
 void nvn_event_publish_gpu(volatile uint32_t *word,unsigned mode,uint32_t value,uint64_t fence) { nq_event_publish(word,mode,value,fence); }
+#ifdef __ANDROID__
+void nvn_event_gate_blacklist(volatile uint32_t *e) { pthread_mutex_lock(&nq_mu); nq_ev_mark_gpu(e); pthread_mutex_unlock(&nq_mu); }
+#endif
 static void nq_snapshot_sync(nq_node *n,const sync_t *s) {
     n->wait_kind=s->fenced; n->wait_fence=s->fence;
     if(s->fenced==3) { n->receipt=(nq_receipt *)(uintptr_t)s->fence; n->receipt->refs++; }
@@ -304,7 +307,7 @@ static void *nq_worker(void *unused) {
             mtl_queue_activate(q->serial); mtl_set_queue_origin_lower_left(q->origin);
             if(n->kind==NQ_COMMANDS) {
                 static int x_coal=-1;
-                if(x_coal<0) { const char *e=getenv("DM_NVN_NQ_COALESCE"); x_coal=e?atoi(e):0; if(x_coal>64) x_coal=64; }
+                if(x_coal<0) { const char *e=getenv("DM_NVN_NQ_COALESCE"); x_coal=e?atoi(e):64; if(x_coal>64) x_coal=64; }
                 nq_node *coal[64]; unsigned ncoal=0; coal[ncoal++]=n;
                 nq_receipt *pfence[64]; unsigned npfence=0;
                 nq_job *djobs[64]; unsigned ndjobs=0;

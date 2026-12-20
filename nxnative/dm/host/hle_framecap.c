@@ -89,11 +89,34 @@ static const char *const RES_NAMES[DM_RES_N] = {"performance", "balanced", "qual
 // (up to the screen's 1920x1080 where the GPU target allows). Max: docked, the game's own docked settings (a larger picture the host scales to the screen)
 static const float RES_GPU_SCALE[DM_RES_N] = {0.70f, 1.0f, 1.0f, 1.0f};
 static const float RES_NDSR_MIN[DM_RES_N] = {1.6667f, 0, 1.0f, 0};   // 0: the game's own
+// Fine-grained DK Bananza internal render resolution presets (OBS_RES_PARAM: GPU pct, FrameBufferMinScale, NdsrUpscaleMinRate, NdsrUpscaleMaxRate).
+// 0 = Auto (game default), 1..7 = fixed upscale ratios (100% down to 50%), 8 = Dynamic Perf, 9 = Dynamic Quality.
+#define DK_RES_PRESETS_N 10
+static _Atomic int g_dk_res = -1;   // -1 unset (follows DM_DK_RES or legacy g_res)
+static const struct { const char *name; float gpu_scale, fb_min, ndsr_min, ndsr_max; } DK_RES_PRESETS[DK_RES_PRESETS_N] = {
+    {"Dynamic (Auto)",    1.00f, 0.000f, 0.0000f, 0.0000f},
+    {"100% Native",       1.00f, 1.000f, 1.0000f, 1.0000f},
+    {"85%",               1.00f, 0.850f, 1.1765f, 1.1765f},
+    {"73%",               1.00f, 0.727f, 1.3750f, 1.3750f},
+    {"67%",               1.00f, 0.667f, 1.5000f, 1.5000f},
+    {"60%",               1.00f, 0.600f, 1.6667f, 1.6667f},
+    {"53%",               1.00f, 0.528f, 1.8947f, 1.8947f},
+    {"50%",               1.00f, 0.500f, 2.0000f, 2.0000f},
+    {"Dynamic (Perf)",    0.70f, 0.000f, 1.6667f, 0.0000f},
+    {"Dynamic (Quality)", 1.00f, 0.000f, 1.0000f, 0.0000f},
+};
 int dm_res_levels(void) { return gate_obs_present(OBS_RES_PARAM) ? DM_RES_N : 2; }
+int dm_dk_res_levels(void) { return gate_obs_present(OBS_RES_PARAM) ? DK_RES_PRESETS_N : 0; }
 void dm_res_set(int level) {
     if (level < 0 || level >= DM_RES_N || atomic_exchange(&g_res, level) == level) return;
     LOG("[res] level %s: %s%s", RES_NAMES[level], level == DM_RES_MAX ? "docked" : "handheld", level == DM_RES_PERF ? ", a lower GPU target where the game has one (render size settles lower)" :
         level == DM_RES_QUALITY ? ", up to the screen's size where the game has an upscale floor" : "");
+}
+void dm_dk_res_set(int mode) {
+    if (mode < -1 || mode >= DK_RES_PRESETS_N) mode = 0;
+    if (atomic_exchange(&g_dk_res, mode) == mode) return;
+    if (mode < 0) LOG("[res] DK render resolution unset (using Output mode)");
+    else LOG("[res] DK render resolution: %s (applied on next area load / DRS refresh)", DK_RES_PRESETS[mode].name);
 }
 static void res_param_made(uint64_t *r, int param) {
     int which = param & 15, reg = param >> 4 & 31; if (which <= 0 || which >= DM_RES_P_N || reg > 28 || !r[reg]) return;
@@ -103,22 +126,45 @@ static void res_param_made(uint64_t *r, int param) {
     LOG("[res] the game made its %s setting at %#llx", nm[which], (unsigned long long)r[reg]);
 }
 static void res_tick(void) {
+    int dk = atomic_load(&g_dk_res);
+    if (dk < 0) {
+        static int env_checked;
+        if (!env_checked) {
+            env_checked = 1;
+            const char *e = getenv("DM_DK_RES");
+            if (e && *e) {
+                int v = !strcmp(e, "auto") ? 0 : atoi(e);
+                if (v >= 0 && v < DK_RES_PRESETS_N) { atomic_store(&g_dk_res, v); dk = v; }
+            }
+        }
+    }
     int lv = atomic_load(&g_res);
-    static const int P[2] = {DM_RES_P_GPU_PCT, DM_RES_P_NDSR_MIN};
-    static const float LO[2] = {10, 0.5f}, HI[2] = {200, 4};
-    for (int p = 0; p < 2; p++) for (int i = 0; i < RES_SETS && i < g_res_n[P[p]]; i++) {
+    static const int P[4] = {DM_RES_P_GPU_PCT, DM_RES_P_MIN_SCALE, DM_RES_P_NDSR_MIN, DM_RES_P_NDSR_MAX};
+    static const float LO[4] = {10, 0.2f, 0.5f, 0.5f}, HI[4] = {200, 2.0f, 4.0f, 4.0f};
+    static const char *const PN[4] = {"GPU target", "min FB scale", "lowest upscale rate", "highest upscale rate"};
+    for (int p = 0; p < 4; p++) for (int i = 0; i < RES_SETS && i < g_res_n[P[p]]; i++) {
         res_obj *o = &g_res_obj[P[p]][i]; if (!o->obj || *o->obj != o->vt) continue;
         float *v = (float *)((uint8_t *)o->obj + 0x64), now = *v;
         if (now != o->wrote) {   // the game's own value (its default, its file's)
             if (!(now >= LO[p] && now <= HI[p])) continue;
-            if (now != o->orig) LOG("[res] the game's %s (set %d): %.3f", p ? "lowest upscale rate" : "GPU target, % of the frame", i, now);
+            if (now != o->orig) LOG("[res] the game's %s (set %d): %.3f", PN[p], i, now);
             o->orig = now;
         }
-        if (lv < 0) continue;
-        float want = !p ? o->orig * RES_GPU_SCALE[lv] : RES_NDSR_MIN[lv] > 0 ? RES_NDSR_MIN[lv] : o->orig;
-        if (now == want) { o->wrote = want; continue; }
-        LOG("[res] %s: the game's %s %.3f → %.3f (set %d)", RES_NAMES[lv], p ? "lowest upscale rate" : "GPU target", now, want, i);
-        *v = want; o->wrote = want;
+        if (dk >= 0 && dk < DK_RES_PRESETS_N) {
+            float want = o->orig;
+            if (p == 0) want = o->orig * DK_RES_PRESETS[dk].gpu_scale;
+            else if (p == 1 && DK_RES_PRESETS[dk].fb_min > 0) want = DK_RES_PRESETS[dk].fb_min;
+            else if (p == 2 && DK_RES_PRESETS[dk].ndsr_min > 0) want = DK_RES_PRESETS[dk].ndsr_min;
+            else if (p == 3 && DK_RES_PRESETS[dk].ndsr_max > 0) want = DK_RES_PRESETS[dk].ndsr_max;
+            if (now == want) { o->wrote = want; continue; }
+            LOG("[res] %s: the game's %s %.3f → %.3f (set %d)", DK_RES_PRESETS[dk].name, PN[p], now, want, i);
+            *v = want; o->wrote = want;
+        } else if (lv >= 0 && (p == 0 || p == 2)) {
+            float want = p == 0 ? o->orig * RES_GPU_SCALE[lv] : RES_NDSR_MIN[lv] > 0 ? RES_NDSR_MIN[lv] : o->orig;
+            if (now == want) { o->wrote = want; continue; }
+            LOG("[res] %s: the game's %s %.3f → %.3f (set %d)", RES_NAMES[lv], PN[p], now, want, i);
+            *v = want; o->wrote = want;
+        }
     }
 }
 // OBS_SEAD_RATE (idea and site: Banana Native's fps_decouple, MIT): sead's frame-rate controller hands its framework a frame rate of 60 / present interval, an int, and

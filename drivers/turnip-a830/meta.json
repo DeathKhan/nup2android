@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
-  "name": "Mesa Turnip A830 OOT-fix22 (Full-LTO)",
-  "description": "Custom Mesa 27 Turnip driver for Adreno 830 / Snapdragon 8 Elite with OOT-fix22 optimizations (Android 15/16 IMapper5 gralloc + UBWC swapchain compression, no-WFI in-pass occlusion queries, liveness-based IR3 spill-slot reuse, cross-block SQRT_FROM_RSQ=2, WAVE_OPT=3, TU_X_INPASS_BATCH=1, IR3 ready-prio + FS SAM hoist/cluster, SYSMEM lean flush-skip, A8xx LRZFC layout fix, Full-LTO)",
+  "name": "Mesa Turnip A830 OOT-fix23 (Full-LTO)",
+  "description": "Custom Mesa 27 Turnip driver for Adreno 830 / Snapdragon 8 Elite with OOT-fix23 optimizations (IR3 post-RA soft-delay latency hiding + elapsed NOP accounting, Android 15/16 IMapper5 gralloc + UBWC swapchain compression, no-WFI in-pass occlusion queries, liveness-based IR3 spill-slot reuse, cross-block SQRT_FROM_RSQ=2, WAVE_OPT=3, TU_X_INPASS_BATCH=1, IR3 ready-prio + FS SAM hoist/cluster, SYSMEM lean flush-skip, A8xx LRZFC layout fix, Full-LTO)",
   "author": "DeathKhan",
-  "packageVersion": "1.5.0-oot-fix22",
+  "packageVersion": "1.5.0-oot-fix23",
   "vendor": "Mesa",
-  "driverVersion": "27.0.0-devel-oot-fix22",
+  "driverVersion": "27.0.0-devel-oot-fix23",
   "minApi": 30,
   "libraryName": "libvulkan_freedreno.so"
 }

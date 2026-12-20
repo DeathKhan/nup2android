@@ -102,7 +102,44 @@ def by_build(main_id):   # the profile whose build rows register this main build
 
 
 # agl's upscaler network (NDSR), by where the shader map found each key: the compute shaders of agl_ndsr.pck (Donkey Kong Bananza's 24 in its release library, Splatoon Raiders' 20 in its debug one)
-UPSCALER_SOURCE = re.compile(r'/agl_ndsr\.pck#')
+UPSCALER_SOURCE = re.compile(r'(/agl_ndsr\.pck#|\.ndsr#NDSR@|#NDSR@)')
+
+
+
+
+def text_patches(g):
+    """text_patch rows as compact '|'-joined 'name:mod:build:off:old:new' entries (decimal integers).
+    Supports word lists, b:<off> / bl:<off> relative branches, and cave+<off> (0x4000 bytes before module base)."""
+    rows = []
+    for line in g.raw_lines() if hasattr(g, 'raw_lines') else (g.dir / 'game.tsv').read_text(encoding='utf-8').splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'): continue
+        c = line.split('\t')
+        if c[0] != 'text_patch': continue
+        if len(c) != 7: raise ValueError(f'{g.dir}: text_patch takes 6 columns: {line}')
+        name, mod, bid, site_s, olds_s, news_s = [x.strip() for x in c[1:]]
+        def _at(v):
+            return (int(v[5:], 0) - 0x4000) if v.startswith('cave+') else int(v, 0)
+        cave = site_s.startswith('cave+')
+        off0 = int(site_s[5:], 0) if cave else int(site_s, 0)
+        site0 = _at(site_s)
+        olds = olds_s.split(',')
+        news = news_s.split(',')
+        if len(olds) != 1 and len(olds) != len(news):
+            raise ValueError(f'{g.dir}: text_patch {name}: {len(olds)} old words for {len(news)} new words')
+        for k, x in enumerate(news):
+            if x.startswith('b:') or x.startswith('bl:'):
+                is_bl = x.startswith('bl:')
+                tgt = _at(x[3:] if is_bl else x[2:])
+                d = tgt - (site0 + 4 * k)
+                if d & 3 or d < -(1 << 27) or d >= (1 << 27):
+                    raise ValueError(f'{g.dir}: text_patch {name}: branch out of range ({d:#x})')
+                to = (0x94000000 if is_bl else 0x14000000) | ((d >> 2) & 0x3FFFFFF)
+            else:
+                to = int(x, 0)
+            old_w = int(olds[k if len(olds) > 1 else 0], 0)
+            rows.append(f'{name}:{"cave" if cave else mod}:{bid}:{off0 + 4 * k}:{old_w}:{to}')
+    return '|'.join(rows)
 
 
 def upscaler_keys(g):
@@ -274,6 +311,7 @@ def header_one(g):
          f'#define DM_GAME_GPU_TS_SEGMENT {int(gts == "segment")}',
          f'#define DM_GAME_DRAW_BARRIERS_GAME {int(dbr == "game")}',
          f'#define DM_GAME_UPSCALER_KEYS {q(",".join(ups))}', f'#define DM_GAME_UPSCALER_N {len(ups)}',
+         f'#define DM_GAME_TEXT_PATCHES {q(text_patches(g))}',
          f'#define DM_GAME_VCONV_RANGE {int(vcr == "on")}',
          f'#define DM_GAME_ORDER_KEEP {okm:#x}',
          *([f'#define DM_GAME_NVN_API_MAJOR {api.split(".")[0]}', f'#define DM_GAME_NVN_API_MINOR {api.split(".")[1]}'] if g.get('device_api', '') else []),   # without the key: by the SDK version (hle_nvn.c nvn_api)

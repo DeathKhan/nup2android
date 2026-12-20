@@ -244,10 +244,15 @@ static void *gate_main(void *arg) {
             vk_gate_t *g = &g_gates[g_gate_out % NGATES];
             uint32_t cur = atomic_load_explicit((_Atomic uint32_t *)g->word, memory_order_acquire);
             int sat = g->mode == 0 ? (cur == g->value) : ((uint32_t)(cur - g->value) < 0x80000000u);
-            int tout = !sat && (gate_now_ns() - g->t_armed >= 2000000000ull);
+            uint64_t elapsed = gate_now_ns() - g->t_armed;
+            int tout = !sat && (elapsed >= 2000000000ull);
             if (!sat && !tout) break;
-            if (tout) { if (++g_gate_timeouts <= 8) VKLOG("[RED] event gate %llu timed out after 2 s (word %p=%u, want %s %u)", (unsigned long long)g->id, (const void *)g->word, cur, g->mode ? ">=" : "==", g->value); }
-            else g_gate_opened++;
+            if (tout || elapsed >= 150000000ull) {
+                extern void nvn_event_gate_blacklist(volatile uint32_t *word) __attribute__((weak));
+                if (nvn_event_gate_blacklist) nvn_event_gate_blacklist(g->word);
+                if (tout) { if (++g_gate_timeouts <= 8) VKLOG("[RED] event gate %llu timed out after 2 s (word %p=%u, want %s %u); blacklisted word", (unsigned long long)g->id, (const void *)g->word, cur, g->mode ? ">=" : "==", g->value); }
+                else { static int slow_log; if (++slow_log <= 8) VKLOG("event gate %llu waited %.0f ms (word %p); auto-blacklisted for synchronous replay", (unsigned long long)g->id, elapsed / 1e6, (const void *)g->word); g_gate_opened++; }
+            } else g_gate_opened++;
             atomic_store_explicit(&g_gate_open, g->id, memory_order_release);
             g_gate_out++;
             pthread_cond_broadcast(&g_gate_cv);

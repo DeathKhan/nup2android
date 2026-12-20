@@ -49,7 +49,7 @@ static void capture_red(const char *fmt, ...) {
         code += between(header, 'typedef struct vkimg vkimg_t;', 'vkimg_t *vk_tex(')
         code += between(header, 'typedef struct __attribute__((packed)) { uint8_t kind, desc, dim, flags;', '_Static_assert(sizeof(dmsv_bind)')
         code += r'''
-static struct { VkDevice dev; VkPhysicalDevice pd; } V;
+static struct { VkDevice dev; VkPhysicalDevice pd; int has_comp_ctl; } V;
 static uint64_t g_wseq, g_tex_gen=1, g_set_epoch=1, g_x_logfs;
 static int g_var_now, g_tracing;
 static struct { struct { uint64_t key; } *sh[2]; } S;

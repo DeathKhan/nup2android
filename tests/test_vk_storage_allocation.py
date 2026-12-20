@@ -35,7 +35,7 @@ typedef struct {uint32_t width,height,depth,levels,samples,flags;int format,targ
 typedef struct {nvn_texdesc d;void *mem;struct {uint64_t size;} L;} tex_t;
 typedef struct {VkFormat vk;VkComponentMapping swz;int compressed,dec,bpb;} vkfmt_t;
 enum {NVN_TEXTURE_FLAGS_IMAGE=8};
-static struct {VkPhysicalDevice pd;VkDevice dev;} V;
+static struct {VkPhysicalDevice pd;VkDevice dev;int has_comp_ctl;} V;
 static VkImageCreateInfo last;
 static int ubwc=3,create_count;
 #define VKLOG(...) ((void)0)

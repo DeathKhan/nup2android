@@ -168,7 +168,10 @@ static const char *const OVM_THERMAL_NAMES[2] = {"Off", "On"};
 #define OVM_OOT_RES_AUTO 10
 static const char *const OVM_OOT_RES_DOCKED[OVM_NOOT_RES] = {"1536x864 (Full)", "1456x819", "1365x768", "1274x717", "1195x672", "1092x614", "1024x576", "910x512", "762x429", "683x384", "Dynamic (Auto)"};
 static const char *const OVM_OOT_RES_HANDHELD[OVM_NOOT_RES] = {"1440x810 (Full)", "1365x768", "1280x720", "1195x672", "1120x630", "1024x576", "960x540", "853x480", "762x429", "683x384", "Dynamic (Auto)"};
-static const char *const OVM_UPSCALER_NAMES[2] = {"Bilinear", "SGSR 1"};
+#define OVM_NDK_RES 10
+static const char *const OVM_DK_RES_HANDHELD[OVM_NDK_RES] = {"Dynamic (Auto)", "1920x1080 (100%)", "1632x918 (85%)", "1396x786 (73%)", "1280x720 (67%)", "1152x648 (60%)", "1014x570 (53%)", "960x540 (50%)", "Dynamic (Perf)", "Dynamic (Quality)"};
+static const char *const OVM_DK_RES_DOCKED[OVM_NDK_RES] = {"Dynamic (Auto)", "2304x1296 (100%)", "1958x1102 (85%)", "1676x942 (73%)", "1536x864 (67%)", "1382x778 (60%)", "1216x684 (53%)", "1152x648 (50%)", "Dynamic (Perf)", "Dynamic (Quality)"};
+static const char *const OVM_UPSCALER_NAMES[3] = {"Bilinear", "Cubic", "SGSR 1"};
 #define OVM_NDIST 5
 static const int OVM_DISTS[OVM_NDIST] = {0, 1000, 500, 250, 150};
 static const char *const OVM_DIST_NAMES[OVM_NDIST] = {"Game", "1000 m", "500 m", "250 m", "150 m"};
@@ -206,7 +209,7 @@ static const ov_mrow OVM_ROW[OVM_N] = {
     [OVM_TEMPS]   = {OVR_TOGGLE, "Show temperatures", "Chip and battery, beside the FPS"},
     [OVM_MODE]    = {OVR_CHOICE, "Output mode", "Handheld or Docked output resolution", OVM_RES_NAMES, 4},
     [OVM_OOT_RES] = {OVR_CHOICE, "Render resolution", "Internal 3D resolution, applied live", OVM_OOT_RES_DOCKED, OVM_NOOT_RES, NULL, NULL, "Not for this game"},
-    [OVM_UPSCALER] = {OVR_CHOICE, "Upscaler", "Scaling filter (Bilinear or SGSR 1)", OVM_UPSCALER_NAMES, 2, NULL, NULL, "Not for this game"},
+    [OVM_UPSCALER] = {OVR_CHOICE, "Upscaler", "Scaling filter (Bilinear, Cubic, or SGSR 1)", OVM_UPSCALER_NAMES, 3, NULL, NULL, "Not for this game"},
     [OVM_EXPORT]  = {OVR_ACTION, "Export save", "Copy the save to the files folder", NULL, 0, "Export"},
     [OVM_IMPORT]  = {OVR_ACTION, "Import save", "Replace the save with an exported one", NULL, 0, "Import"},
     [OVM_ACCENT]  = {OVR_CHOICE, "Highlight colour", NULL, OVM_ACCENT_NAMES, OVM_ACCENTS_N, NULL, OVM_ACCENTS},

@@ -91,7 +91,8 @@ static _Atomic int g_set_cap;    // the frame cap's index in OVM_CAPS (0 off; se
 static _Atomic int g_set_fpspos;   // the frame rate counter's corner (OVM_FPSPOS_KEYS: 0 top left for every game until the player picks another; settings.txt fpspos=)
 static _Atomic int g_set_dist, g_set_shadow, g_set_foliage, g_set_veg, g_set_layers;   // the Visuals tab's indices (OVM_DISTS ...; 0 the game's own)
 static _Atomic int g_set_oot_res = -1;   // Render resolution index (0..9 fixed level, 10 Auto dynamic; -1 unset -> follows DM_DYNAMIC_RESOLUTION)
-static _Atomic int g_set_upscaler = -1;  // Upscaler filter (-1 unset -> follows DM_VK_UPSCALER_FILTER, 0 Bilinear, 1 SGSR 1)
+static _Atomic int g_set_dk_res = -1;    // DK internal resolution (-1 unset -> follows DM_DK_RES / Dynamic Auto; 0..9 preset)
+static _Atomic int g_set_upscaler = -1;  // Upscaler filter (-1 unset -> follows env, 0 Bilinear, 1 Cubic, 2 SGSR 1)
 static _Atomic int g_set_thermal = -1;    // the pause menu's Thermal throttle (settings.txt thermal=): -1 until the player chooses there (DM_THERMAL_CAP decides), then 0 off, 1 on
 static _Atomic int g_set_floor = -1;      // the pause menu's GPU clock floor (settings.txt gpufloor=<percent>): -1 until the player chooses there (the profile's DM_GPU_MIN_FREQ, else 75%), then OVM_FLOORS' index
 static _Atomic int g_set_ceil;            // the pause menu's GPU max clock ceiling (settings.txt gpuceil=<percent>): 0 off (default), else OVM_CEILS index
@@ -128,8 +129,13 @@ static void settings_load(void) {
             if (!strncmp(line + 8, "auto", 4)) { atomic_store(&g_set_oot_res, OVM_OOT_RES_AUTO); dm_oot_drs_set(-1); }
             else if (sscanf(line + 8, "%d", &v) == 1 && v >= 0 && v <= 9) { atomic_store(&g_set_oot_res, v); dm_oot_drs_set(v); }
         }
+        else if (!strncmp(line, "dk_res=", 7)) {
+            if (!strncmp(line + 7, "auto", 4)) { atomic_store(&g_set_dk_res, 0); dm_dk_res_set(0); }
+            else if (sscanf(line + 7, "%d", &v) == 1 && v >= 0 && v < OVM_NDK_RES) { atomic_store(&g_set_dk_res, v); dm_dk_res_set(v); }
+        }
         else if (!strncmp(line, "upscaler=", 9)) {
-            if (!strncmp(line + 9, "sgsr", 4)) atomic_store(&g_set_upscaler, 1);
+            if (!strncmp(line + 9, "sgsr", 4)) atomic_store(&g_set_upscaler, 2);
+            else if (!strncmp(line + 9, "cubic", 5)) atomic_store(&g_set_upscaler, 1);
             else if (!strncmp(line + 9, "bilinear", 8)) atomic_store(&g_set_upscaler, 0);
         }
         else if (sscanf(line, "fps=%d", &v) == 1) atomic_store(&g_set_fps, v != 0);
@@ -177,7 +183,8 @@ static void settings_save(void) {
         fprintf(f, "oot_dist=%d\noot_shadow=%d\noot_foliage=%d\noot_veg=%d\noot_layers=%d\n", OVM_DISTS[atomic_load(&g_set_dist)], OVM_SHADOWS[atomic_load(&g_set_shadow)],
                 OVM_FOLIAGES[atomic_load(&g_set_foliage)], atomic_load(&g_set_veg), atomic_load(&g_set_layers));
     { int r = atomic_load(&g_set_oot_res); if (r >= 0) { if (r == OVM_OOT_RES_AUTO) fprintf(f, "oot_res=auto\n"); else fprintf(f, "oot_res=%d\n", r); } }
-    { int u = atomic_load(&g_set_upscaler); if (u >= 0) fprintf(f, "upscaler=%s\n", u ? "sgsr" : "bilinear"); }
+    { int r = atomic_load(&g_set_dk_res); if (r >= 0) { if (r == 0) fprintf(f, "dk_res=auto\n"); else fprintf(f, "dk_res=%d\n", r); } }
+    { int u = atomic_load(&g_set_upscaler); if (u >= 0 && u <= 2) { static const char *const uk[3] = {"bilinear", "cubic", "sgsr"}; fprintf(f, "upscaler=%s\n", uk[u]); } }
     fputs(g_set_extra, f);   // the lines settings_load did not know
     for (int l = 0; l < 2; l++) for (int i = 0; i < OV_N; i++) {
         _Atomic int *c = g_cust[0][l][i]; int x = atomic_load(&c[0]), y = atomic_load(&c[1]), z = atomic_load(&c[2]), hid = atomic_load(&c[3]);
@@ -683,17 +690,26 @@ int dm_menu_value(int item) {
     case OVM_OPACITY: return atomic_load(&g_set_opacity);
     case OVM_MODE: return atomic_load(&g_set_res);
     case OVM_OOT_RES: {
-        if (!dm_oot_drs_levels()) return OVM_NA;
-        int v = atomic_load(&g_set_oot_res);
-        if (v < 0) { const char *e = getenv("DM_DYNAMIC_RESOLUTION"); v = (e && !strcmp(e, "1")) ? OVM_OOT_RES_AUTO : 0; }
-        if (!dm_opmode() && v > 7 && v < OVM_OOT_RES_AUTO) v = 7;
-        return v;
+        if (dm_oot_drs_levels()) {
+            int v = atomic_load(&g_set_oot_res);
+            if (v < 0) { const char *e = getenv("DM_DYNAMIC_RESOLUTION"); v = (e && !strcmp(e, "1")) ? OVM_OOT_RES_AUTO : 0; }
+            if (!dm_opmode() && v > 7 && v < OVM_OOT_RES_AUTO) v = 7;
+            return v;
+        }
+        if (dm_dk_res_levels()) {
+            int v = atomic_load(&g_set_dk_res);
+            if (v < 0) { const char *e = getenv("DM_DK_RES"); v = (e && *e && strcmp(e, "auto")) ? atoi(e) : 0; if (v < 0 || v >= OVM_NDK_RES) v = 0; }
+            return v;
+        }
+        return OVM_NA;
     }
     case OVM_UPSCALER: {
-        int dm_vk_upscaler_available(void), dm_vk_upscaler_sgsr_get(void);
+        int dm_vk_upscaler_available(void), dm_vk_upscaler_mode_get(void), dm_vk_upscaler_has_cubic(void);
         if (!dm_vk_upscaler_available()) return OVM_NA;
         int v = atomic_load(&g_set_upscaler);
-        return v >= 0 ? v : dm_vk_upscaler_sgsr_get();
+        if (v < 0) v = dm_vk_upscaler_mode_get();
+        if (v == 1 && !dm_vk_upscaler_has_cubic()) v = 0;
+        return v;
     }
     case OVM_ACCENT: return accent_index(atomic_load(&g_set_accent));
     case OVM_FPSPOS: return dm_overlay_fps_pos();
@@ -715,12 +731,17 @@ int dm_menu_value(int item) {
 const char *dm_menu_choice_name(int item, int v) {
     if (item < 0 || item >= OVM_N) return "";
     if (v == OVM_NA) return OVM_ROW[item].na ? OVM_ROW[item].na : "";
-    if (item == OVM_MODE && dm_res_levels() != DM_RES_N) {
+    if (item == OVM_MODE) {
         if (dm_oot_drs_levels()) return v == DM_RES_MAX ? "Docked (1152p)" : "Handheld (1080p)";
-        return v == DM_RES_MAX ? "Docked" : "Handheld";   // the two modes only
+        if (dm_dk_res_levels()) return v == DM_RES_MAX ? "Docked (1296p)" : "Handheld (1080p)";
+        if (dm_res_levels() != DM_RES_N) return v == DM_RES_MAX ? "Docked" : "Handheld";   // the two modes only
     }
-    if (item == OVM_OOT_RES && v >= 0 && v < OVM_NOOT_RES)
-        return dm_opmode() ? OVM_OOT_RES_DOCKED[v] : OVM_OOT_RES_HANDHELD[v];
+    if (item == OVM_OOT_RES) {
+        if (dm_oot_drs_levels() && v >= 0 && v < OVM_NOOT_RES)
+            return dm_opmode() ? OVM_OOT_RES_DOCKED[v] : OVM_OOT_RES_HANDHELD[v];
+        if (dm_dk_res_levels() && v >= 0 && v < OVM_NDK_RES)
+            return dm_opmode() ? OVM_DK_RES_DOCKED[v] : OVM_DK_RES_HANDHELD[v];
+    }
     if (item == OVM_GPUCEIL && v > 0 && v < OVM_NCEILS) {
         static char cbuf[OVM_NCEILS][20];
         long hz = ceil_level(OVM_CEILS[v]);
@@ -728,14 +749,24 @@ const char *dm_menu_choice_name(int item, int v) {
     }
     return v >= 0 && v < OVM_ROW[item].n ? OVM_ROW[item].choices[v] : "Custom";
 }
-static int menu_choice_ok(int item, int v) {   // a value the game can take: Resolution's two levels without the game's own settings (Balanced, Max); OoT Handheld skips levels 8..9
-    if (item == OVM_OOT_RES) return dm_opmode() || v <= 7 || v == OVM_OOT_RES_AUTO;
-    return item != OVM_MODE || dm_res_levels() == DM_RES_N || v == DM_RES_BALANCED || v == DM_RES_MAX;
+static int menu_choice_ok(int item, int v) {   // a value the game can take
+    if (item == OVM_OOT_RES) {
+        if (dm_oot_drs_levels()) return dm_opmode() || v <= 7 || v == OVM_OOT_RES_AUTO;
+        if (dm_dk_res_levels()) return v >= 0 && v < OVM_NDK_RES;
+        return 0;
+    }
+    if (item == OVM_UPSCALER) {
+        int dm_vk_upscaler_has_cubic(void);
+        return v != 1 || dm_vk_upscaler_has_cubic();
+    }
+    if (item == OVM_MODE && (dm_oot_drs_levels() || dm_dk_res_levels() || dm_res_levels() != DM_RES_N))
+        return v == DM_RES_BALANCED || v == DM_RES_MAX;
+    return 1;
 }
 unsigned dm_menu_accent(void) { return atomic_load(&g_set_accent) & 0xffffff; }
 int dm_game_title(char *out, int cap) { if (cap > 0) snprintf(out, (size_t)cap, "%s", g_title); return g_title[0] != 0; }
 void dm_vk_hidden_layers(int on); void dm_vk_lower_vegetation(int on);   // gfx_vk_exec.c
-void dm_vk_upscaler_sgsr(int on);                                       // upscale_square_vk.c
+void dm_vk_upscaler_mode_set(int mode);                                       // upscale_square_vk.c
 static void visuals_apply(void) {   // the Visuals tab's values reach the levers (atomics: the game's threads never read the environment for them)
     dm_oot_content_set(OVM_DISTS[atomic_load(&g_set_dist)], OVM_SHADOWS[atomic_load(&g_set_shadow)], OVM_FOLIAGES[atomic_load(&g_set_foliage)]);
     dm_vk_lower_vegetation(atomic_load(&g_set_veg)); dm_vk_hidden_layers(atomic_load(&g_set_layers));
@@ -743,8 +774,9 @@ static void visuals_apply(void) {   // the Visuals tab's values reach the levers
 int dm_visuals_changed(void) { return atomic_load(&g_set_dist) || atomic_load(&g_set_shadow) || atomic_load(&g_set_foliage) || atomic_load(&g_set_veg) || atomic_load(&g_set_layers); }
 void dm_visuals_start(void) {
     if (dm_visuals_changed() && dm_oot_content_build() == 1) visuals_apply();
-    int u = atomic_load(&g_set_upscaler); if (u >= 0) dm_vk_upscaler_sgsr(u);
+    int u = atomic_load(&g_set_upscaler); if (u >= 0) dm_vk_upscaler_mode_set(u);
     int r = atomic_load(&g_set_oot_res); if (r >= 0 && dm_oot_drs_levels()) dm_oot_drs_set(r == OVM_OOT_RES_AUTO ? -1 : r);
+    int dr = atomic_load(&g_set_dk_res); if (dr >= 0 && dm_dk_res_levels()) dm_dk_res_set(dr);
 }   // the saved choices, once the game's modules are known
 static void menu_set(int item, int v) {   // a row's new value (a switch, a choice's index, the slider's percent), saved
     if (item == OVM_OVERLAY) { atomic_store(&g_set_overlay, v != 0); atomic_store(&g_overlay, 1); }
@@ -759,16 +791,23 @@ static void menu_set(int item, int v) {   // a row's new value (a switch, a choi
         }
         atomic_store(&g_set_res, v); dm_set_opmode(docked); dm_res_set(v);
         LOG("[menu] resolution %s (%s; the game takes the mode as it goes on)", RES_KEYS[v], docked ? "docked" : "handheld");
-    } else if (item == OVM_OOT_RES && v >= 0 && v < OVM_NOOT_RES && dm_oot_drs_levels()) {
-        if (!dm_opmode() && v > 7 && v < OVM_OOT_RES_AUTO) v = 7;
-        atomic_store(&g_set_oot_res, v);
-        dm_oot_drs_set(v == OVM_OOT_RES_AUTO ? -1 : v);
-        LOG("[menu] render resolution %s", dm_menu_choice_name(OVM_OOT_RES, v));
-    } else if (item == OVM_UPSCALER && v >= 0 && v < 2) {
-        int dm_vk_upscaler_available(void);
+    } else if (item == OVM_OOT_RES && v >= 0) {
+        if (dm_oot_drs_levels() && v < OVM_NOOT_RES) {
+            if (!dm_opmode() && v > 7 && v < OVM_OOT_RES_AUTO) v = 7;
+            atomic_store(&g_set_oot_res, v);
+            dm_oot_drs_set(v == OVM_OOT_RES_AUTO ? -1 : v);
+            LOG("[menu] render resolution %s", dm_menu_choice_name(OVM_OOT_RES, v));
+        } else if (dm_dk_res_levels() && v < OVM_NDK_RES) {
+            atomic_store(&g_set_dk_res, v);
+            dm_dk_res_set(v);
+            LOG("[menu] render resolution %s", dm_menu_choice_name(OVM_OOT_RES, v));
+        }
+    } else if (item == OVM_UPSCALER && v >= 0 && v < 3) {
+        int dm_vk_upscaler_available(void), dm_vk_upscaler_has_cubic(void);
         if (!dm_vk_upscaler_available()) return;
+        if (v == 1 && !dm_vk_upscaler_has_cubic()) return;
         atomic_store(&g_set_upscaler, v);
-        dm_vk_upscaler_sgsr(v != 0);
+        dm_vk_upscaler_mode_set(v);
         LOG("[menu] upscaler %s", OVM_UPSCALER_NAMES[v]);
     } else if (item == OVM_FPSPOS && v >= 0 && v < 4) { atomic_store(&g_set_fpspos, v); LOG("[menu] FPS position %s", OVM_FPSPOS_KEYS[v]); }
     else if (item == OVM_FRAMECAP && v >= 0 && v < OVM_NCAPS) {   // applied at once (hle_framecap.c)

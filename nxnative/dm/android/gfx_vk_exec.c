@@ -1633,7 +1633,7 @@ static int begin_pass(void) {
     // of this submission was sent yet (vk_gpu_drained), the part goes now instead of at the paced threshold. Measured cause (2026-12-03, OoT village, logical queues): the
     // replay begins each frame only when the game signals its frame event right after the GPU's end of the frame before, and sent its first part 2-3 ms later: the GPU idled
     // that long every frame (frame 20.5 ms at GPU 17.3 ms with the hold off). Only the cut's timing changes: the same commands, in the same order, in more parts
-    static int idle_cut = -1; if (idle_cut < 0) { const char *e = getenv("DM_VK_IDLE_CUT"); idle_cut = e && atoi(e) > 0 ? atoi(e) : 0; if (idle_cut) VKLOG("idle cut: the first part of a submission goes at a pass start once it has %d draws while the GPU is drained (DM_VK_IDLE_CUT)", idle_cut); }
+    static int idle_cut = -1; if (idle_cut < 0) { const char *e = getenv("DM_VK_IDLE_CUT"), *ps_e = getenv("DM_VK_PASS_SPLIT"); int ps_v = ps_e ? atoi(ps_e) : 0; idle_cut = e && atoi(e) > 0 ? atoi(e) : 0; if (idle_cut && ps_v > idle_cut) { VKLOG("idle cut: raised floor %d -> %d to match DM_VK_PASS_SPLIT", idle_cut, ps_v); idle_cut = ps_v; } if (idle_cut) VKLOG("idle cut: the first part of a submission goes at a pass start once it has %d draws while the GPU is drained (DM_VK_IDLE_CUT)", idle_cut); }
     // DM_VK_IDLE_FEED=K (start-up, default 1): up to K idle cuts a submission, each when the GPU has run everything sent so far (vk_gpu_feed_drained; see gfx_vk_core.c).
     // With TU_DEBUG nolrz (no LRZ at all, the reason for the depth rule below) an idle cut may also go before a pass whose depth an earlier pass of this submission drew
     // (DM_VK_IDLE_ANYDEPTH=0: keep the depth rule). Default off: K=1 is the old single cut
@@ -6996,6 +6996,20 @@ static int upscaler_replace(vkshader_t *cs, const p_dispatch *d) {
         replacement = "bilinear encoded RGB, then signed-square (no neural residual/sharpening)";
         goto upscale_done;
     }
+    int umode = dm_vk_upscaler_mode_get();
+    if (umode == DM_UPSCALE_SGSR) {
+        view_t selected = in.has_view ? in.view : (view_t){0};
+        selected.set_levels = 1; selected.base_level = in.level; selected.nlevels = 1;
+        selected.set_layers = 1; selected.min_layer = in.layer; selected.nlayers = 1;
+        selected.set_target = 1; selected.target = NVN_TEXTURE_TARGET_2D;
+        vkimg_t *resolved = NULL;
+        VkImageView source_view = vk_tex_view(&in.tex, &selected, 1, 0, 0, &resolved);
+        int is_lin = upscaler_linear_contract(cs->key);
+        if (source_view && resolved == in.im && vk_upscale_sgsr(in.im, source_view, out.im, &bl, is_lin)) {
+            replacement = is_lin ? "Snapdragon GSR 1 (linear HDR)" : "Snapdragon GSR 1 (encoded)";
+            goto upscale_done;
+        }
+    }
     // Format capability queries only when the pair changes, not once per frame.
     static VkFormat last_in, last_out; static int formats_ok; static VkFormatFeatureFlags source_features;
     if (last_in != in.im->fmt || last_out != out.im->fmt) { VkFormatProperties a, b;
@@ -7007,7 +7021,7 @@ static int upscaler_replace(vkshader_t *cs, const p_dispatch *d) {
     why = "unsupported image blit";
     if (!formats_ok || !(in.im->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !(out.im->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) goto keep;
     const char *ce = getenv("DM_VK_UPSCALER_CUBIC"), *cubic_reason;
-    int cubic_requested = ce && atoi(ce);
+    int cubic_requested = dm_vk_upscaler_mode_explicit() ? (umode == DM_UPSCALE_CUBIC) : (ce && atoi(ce));
     filter = upscaler_filter(cs->key, cubic_requested, source_features, &in, &out, rects, &cubic_reason);
     replacement = filter == VK_FILTER_CUBIC_EXT ? "hardware Catmull-Rom cubic" : "bilinear";
     if (cubic_requested && filter == VK_FILTER_LINEAR && upscaler_note(cs->key, 8))
@@ -8460,7 +8474,25 @@ static void exec_ops(const uint8_t *p, const uint8_t *end) {
                 S.pass_open == 2 ? " (deferred pass: barrier recorded before loadOp clear)" :
                 g_order_keep && S.pass_open == 1 && !(bits & ~g_order_keep) ? " (order only: decided at the next draw)" : "");
             // A deferred pass (pass_open == 2) holds only folded loadOp clears and has not begun yet: record the barrier before the pass begins and keep the pass deferred so clears fold into the first draw instead of forcing a GMEM clear-store-load round trip (upstream 78f32031d / 4032aba81).
-            if (S.pass_open == 2) { vk_img_barrier_all(vk_cmd()); break; }
+            if (S.pass_open == 2) {
+                static int bn2 = -1; if (bn2 < 0) { const char *e = getenv("DM_VK_BAR_NARROW"); bn2 = e ? atoi(e) : 0; }
+                if (bn2 >= 4 && (bits == 0x12 || bits == 0x11)) {
+                    VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+                                         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT};
+                    vkCmdPipelineBarrier(vk_cmd(),
+                                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                         VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b, 0, NULL, 0, NULL);
+                } else if (bn2 >= 4 && bits && !(bits & ~0x7)) {
+                    VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+                                         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                         VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
+                    vkCmdPipelineBarrier(vk_cmd(),
+                                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                                         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 1, &b, 0, NULL, 0, NULL);
+                } else vk_img_barrier_all(vk_cmd());
+                break;
+            }
             if (g_order_keep && S.pass_open == 1 && !(bits & ~g_order_keep)) { g_order_pending = 1; break; }   // (g_order_keep)
             vk_end_pass();
             { static int bn = -1; if (bn < 0) { const char *e = getenv("DM_VK_BAR_NARROW"); bn = e ? atoi(e) : 0; }
@@ -8485,9 +8517,16 @@ static void exec_ops(const uint8_t *p, const uint8_t *end) {
                   vkCmdPipelineBarrier(vk_cmd_for_full_bar(),
                                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                                        VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | cs_dst_s, 0, 1, &b, 0, NULL, 0, NULL);
-              } else {
-                  vk_img_barrier_all(vk_cmd_for_full_bar());
-              }
+              } else if (bn >= 4 && bits && !(bits & ~0x7)) {
+                  // Order-only NVN barrier (ORDER_PRIMITIVES / ORDER_FRAGMENTS / ORDER_FRAGMENTS_TILED) outside an active pass:
+                  // preserve attachment write->read/write ordering without flushing UCHE/texture/compute caches.
+                  VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+                                       VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                       VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | cs_dst_a};
+                  vkCmdPipelineBarrier(vk_cmd_for_full_bar(),
+                                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                                       VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | cs_dst_s, 0, 1, &b, 0, NULL, 0, NULL);
+              } else vk_img_barrier_all(vk_cmd_for_full_bar());
               g_bar_since_pass = 1;
             }
             g_order_pending = 0; break; }

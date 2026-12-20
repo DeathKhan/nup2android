@@ -95,6 +95,7 @@ static unsigned char *dm_fps_state = state;
 static char log_line[8192];
 #define LOG(...) ((void)snprintf(log_line, sizeof log_line, __VA_ARGS__))
 static void dm_oot_drs_set(int v) { (void)v; }
+static void dm_dk_res_set(int mode) { (void)mode; }
 FCOUNT_BLOCK
 SETTINGS_BLOCK
 int dm_opmode(void) { return 0; }

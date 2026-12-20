@@ -19,6 +19,8 @@ setting	rumble=1
 setting	fps=1
 # The Adreno governor parks at 660 MHz under a steady load; the 967 MHz floor (through the firmware PServerBinder service, else su) cut p95 frame time 47 → 36 ms in the docked tunnel. Where neither works it is logged, nothing else
 env	DM_GPU_MIN_FREQ=967000000
+env	DM_GPU_FLOOR_HOLD=1
+env	DM_GPU_FLOOR_AUTO=1
 # Cave tuning (2026-11-07, handheld). ADPF 90 is an 11.11 ms CPU work hint, independent of game pacing/display rate. Completed-frame accounting remains off after its latency/throughput A/B.
 # DM_VK_PASS_SPLIT=128 measured best in handheld (frame work p50 16.66 ms against 17.4 ms unsplit; 256 was between)
 # Outdoors (2026-11-08, handheld, Ingotis gate, 12,200 draws a frame): the backend now paces its 32 command-buffer parts over the frame (DM_VK_PART_PACE, on by default),
@@ -41,10 +43,14 @@ env	DM_VK_UPSCALER_CUBIC=1
 # The host's adaptive frame rate (60 → 40 → 30 fps steps, perf_android.c) is off: the game paces itself by whole 60 Hz vsyncs (present interval 1, 2, 3) and steps its clock by them, so a
 # 40 fps presentation it cannot name ran it in slow motion. With it off the frames stay on screen exactly the interval the game set
 env	DM_ADAPTIVE_FPS=0
+env	DM_PAD_LABELS=1
 # Uniform buffers by GPU address through nx2android's Turnip (tu_x_dyn_ubos; no effect on another driver): replay 2.50 -> 2.31 us a draw in the hub on the Odin 3
 env	DM_VK_XUBO=1
 env	DM_VK_FAST_STORAGE=1
+env	DM_VK_VB_BATCH=1
+env	DM_VK_TABLE_FAST_DRAW=1
 env	DM_VK_POOL_SVM=1
+env	DM_VK_POOL_PREFETCH=1
 # Shaders without a preamble on nx2android's Turnip (TU_X_PREAMBLE=0; no effect on another driver): on the Adreno 830 the GPU runs a shader's preamble for every draw
 # whose state changed, and this game is ~7,650 small draws a frame in the hub: GPU work 17.2 -> 14.75 ms a frame there on the Odin 3
 env	TU_X_PREAMBLE=0
@@ -60,13 +66,15 @@ env	DM_VK_PACE=0
 env	DM_VK_XREAD_PRESENT=1
 env	DM_VK_ROT_DIRECT=1
 env	DM_VK_CS_NARROW_BAR=3
-env	DM_VK_BAR_NARROW=3
+env	DM_VK_BAR_NARROW=4
 env	DM_VK_BAR_OPT=3
 env	DM_VK_PASS_BAR_DEDUP=2
 env	DM_VK_ORDER_KEEP=0x27
+env	DM_SPV_PACK96=1
 
-# Bundled Mesa Turnip A830 (OOT-fix22) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
+# Bundled Mesa Turnip A830 (OOT-fix23) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
 env	DM_VK_PCACHE_SAVE_RSS_MB=9000
+env	DM_TEXT_PATCH=unit_heap_lazy
 env	TU_DEBUG=hiprio,nocb,sysmem
 env	TU_X_SYSMEM_LEAN=1
 env	IR3_X_HALFSPILL=2
@@ -99,3 +107,4 @@ env	IR3_X_ATOMIC_ZEROSKIP=1
 env	IR3_X_SCHED_READY_PRIO=1
 env	IR3_X_FS_SAM_HOIST=1
 env	IR3_X_SAM_CLUSTER=3
+env	IR3_X_POSTSCHED=1

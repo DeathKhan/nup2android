@@ -189,7 +189,9 @@ uint64_t dm_frame_cap_period(uint64_t period);
 enum { DM_RES_PERF, DM_RES_BALANCED, DM_RES_QUALITY, DM_RES_MAX, DM_RES_N };
 enum { DM_RES_P_GPU_PCT = 1, DM_RES_P_MIN_SCALE, DM_RES_P_NDSR_MIN, DM_RES_P_NDSR_MAX, DM_RES_P_N };
 int dm_res_levels(void);
-void dm_res_set(int level);   // DM_FRAME_CAP_PACE: the present period, no shorter than the cap's (hle_nvn.c present_period)
+void dm_res_set(int level);
+int dm_dk_res_levels(void);
+void dm_dk_res_set(int mode);   // DM_FRAME_CAP_PACE: the present period, no shorter than the cap's (hle_nvn.c present_period)
 int gate_obs_present(int id);
 uint64_t now_ns(void);
 uint64_t guest_ns(void);              // Guest clock (hle_os.c; does not advance while frozen, guest_clock_freeze)

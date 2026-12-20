@@ -77,7 +77,8 @@ SUBGROUP = int(GAME.get("android_subgroup_size", "128"))
 PAD_WAVE = int(GAME.get('android_pad_wave', '0'), 0)
 # android_cs_pack 1 (game.tsv; DMSH_CS_PACK=0/1 overrides it at port time): compute kernels of LocalSize 32 1 1 without barriers or shared memory run two of the game's
 # workgroups in one 64-lane workgroup (shader_cspack.py; the dispatch is the game's own, the halves past it return at once). 0 (the default): as translated
-CS_PACK = int(os.environ.get('DMSH_CS_PACK') or GAME.get('android_cs_pack', '0'), 0)
+IS_SWITCH2 = GAME.id.upper().startswith('0400')
+CS_PACK = int(os.environ.get('DMSH_CS_PACK') or GAME.get('android_cs_pack', '1' if IS_SWITCH2 else '0'), 0)
 # DMSH_MESH_FW=0 (port time): no firmware form of the mesh kernels (shader_meshwrap.wrap fw=True: nx2android's Turnip draws them through the Adreno 830's firmware mesh path)
 MESH_FW = os.environ.get('DMSH_MESH_FW', '1') != '0'
 if PAD_WAVE not in (0, 32): sys.exit(f'android_pad_wave {PAD_WAVE}: 32 (padded to 64) or 0')
@@ -94,14 +95,14 @@ HMMA_SHUFFLE = os.environ.get('DMSH_HMMA_SHUFFLE', '0') == '1'
 # largest reads a named lane 132 times and reduces 3 times: 288 loops in Turnip's code without this). Needs the arithmetic and clustered subgroup classes from the
 # device: Turnip has both (ops 0x6ff on the Adreno 830), Qualcomm's 512.800 driver has no clustered class (0x2bf), where such a module falls to subgroups of one
 # invocation (gfx_vk_subgroup.c). So only for a port that packs Turnip
-WARP_NATIVE = os.environ.get('DMSH_WARP_NATIVE', '1' if GAME.get('android_warp_native', 'off') == 'clustered' else '0') == '1'
+WARP_NATIVE = os.environ.get('DMSH_WARP_NATIVE', '1' if GAME.get('android_warp_native', 'clustered' if IS_SWITCH2 else 'off') == 'clustered' else '0') == '1'
 if GAME.get('android_warp_native', 'off') not in ('off', 'clustered'): sys.exit(f"android_warp_native {GAME.get('android_warp_native')}: clustered or off")
 # android_ast_propagate off (game.tsv; DMSH_AST_PROPAGATE=0/1 overrides it at port time): the translator's AST optimizer does not move single-use expressions to
 # their uses (Program.cs QueryHostPropagateExpressions). Mesa copy-propagates and schedules anyway; moved, an expression keeps its operands alive to its use.
 # Ocarina of Time's grass mesh kernel eb021183bf9b0092 (NVIDIA: 128 registers): live words at its peak 260 -> 130, Turnip's spills 144 -> 0. Every stage: the host's pool read marks
 # (gfx_vk_shader.c spv_pool_mark) follow the clamp through the temporary the translator then stores it in; before that, every texture counted as read and the
 # pool tables were rewritten whole (6-8 ms of replay CPU a frame in Ocarina of Time)
-AST_PROPAGATE = os.environ.get('DMSH_AST_PROPAGATE', '0' if GAME.get('android_ast_propagate', 'on') == 'off' else '1') == '1'
+AST_PROPAGATE = os.environ.get('DMSH_AST_PROPAGATE', '0' if GAME.get('android_ast_propagate', 'off' if IS_SWITCH2 else 'on') == 'off' else '1') == '1'
 if GAME.get('android_ast_propagate', 'on') not in ('on', 'off'): sys.exit(f"android_ast_propagate {GAME.get('android_ast_propagate')}: on or off")
 # android_sb_fold on (game.tsv; DMSH_SB_FOLD=0/1 overrides it at port time; off by default): a storage buffer access made inline from a global address x + k (k a
 # multiple of 4) takes the word index ((x - base) >> 2) + k / 4 (IGpuAccessor.QueryHostStorageWordFold), the same word as before for any access inside a buffer

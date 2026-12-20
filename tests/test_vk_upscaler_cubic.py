@@ -55,6 +55,11 @@ static VkFormatFeatureFlags source_features=VK_FORMAT_FEATURE_BLIT_SRC_BIT|VK_FO
 static VkFormatFeatureFlags output_features=VK_FORMAT_FEATURE_BLIT_DST_BIT;
 static upscaler_image input,output;
 static int square_enabled,square_ok=1,square_view_ok=1,square_calls;
+enum { DM_UPSCALE_BILINEAR = 0, DM_UPSCALE_CUBIC = 1, DM_UPSCALE_SGSR = 2 };
+static int sgsr_calls, sgsr_last_linear, mock_umode, mock_uexplicit;
+static int dm_vk_upscaler_mode_get(void){return mock_umode;}
+static int dm_vk_upscaler_mode_explicit(void){return mock_uexplicit;}
+static int vk_upscale_sgsr(vkimg_t *src,VkImageView view,vkimg_t *dst,const VkImageBlit *r,int is_lin){(void)src;(void)view;(void)dst;(void)r;sgsr_calls++;sgsr_last_linear=is_lin;return 1;}
 static int vk_upscale_square_key(uint64_t key){(void)key;return square_enabled;}
 static VkImageView vk_tex_view(const int *tex,const view_t *v,int dim,int arrayed,int kind,vkimg_t **im){
  (void)tex;assert(dim==1&&!arrayed&&(kind==0||kind==1)&&v->set_levels&&v->nlevels==1&&v->set_layers&&v->nlayers==1&&v->set_target&&v->target==NVN_TEXTURE_TARGET_2D);

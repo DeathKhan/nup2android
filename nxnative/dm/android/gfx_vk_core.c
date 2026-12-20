@@ -1645,7 +1645,8 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
 struct vksub; static void pools_copy_back(const struct vksub *s);
 
 // ---------------- submission slots ----------------
-#define NSLOT 16
+#define NSLOT 64
+#define NSLOT_INIT 8
 #define MAIN_CBS 32   // (allocated as used: DM_VK_PASS_SPLIT cuts inside passes as well)
 // GPU time: a timestamp at the start and end of each submission's main command buffer (one queue: their sum is the time the GPU was busy)
 static VkQueryPool g_tsq; uint64_t g_gpu_ns;
@@ -1679,7 +1680,7 @@ struct vksub {
     VkCommandPool pool; VkCommandBuffer up, main; int up_used;
     VkCommandBuffer mains[MAIN_CBS]; int nmain_alloc, nmain_used, cb_err;
     VkCommandBuffer ups[MAIN_CBS]; int nup_alloc, nup_used; int nmain_sent;   // upload command buffers in order (one per part sent early), main buffers already submitted   // the submission's main command buffers in order (vk_cmd_split); main = the one being recorded
-    uint64_t fence;   // the fence this slot last committed with (0 = never)
+    uint64_t fence, last_used_ns;   // the fence this slot last committed with (0 = never)
     uint64_t replay_frame, replay_serial;   // immutable through all command-buffer parts of this physical submission
     uint64_t t_begin, part_ns[MAIN_CBS];   // DM_VK_PASS_TIMES chain line: host time of mtl_sub_begin and of each part's vkQueueSubmit
     int cut_diag; uint32_t cut_success, cut_budget_refused, cut_capacity_refused; uint64_t cut_cpu_ns;
@@ -1802,10 +1803,39 @@ void vk_pass_report(void) {   // the most expensive passes since the last report
 static pthread_mutex_t g_sub_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_fence;   // fence of the last commit
 static VkSemaphore g_timeline;   // submission f signals the value f (V.has_timeline), else g_fring[f % NFRING]
-#define NFRING 32   // more than the submissions in flight (NSLOT: mtl_sub_begin's slot_recycle waits for the slot's last one)
+#define NFRING 128   // more than the submissions in flight (NSLOT: mtl_sub_begin's slot_recycle waits for the slot's last one)
 static VkFence g_fring[NFRING];
 static pthread_mutex_t g_done_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_done_cv = PTHREAD_COND_INITIALIZER;
 static uint64_t g_done;
+static int g_nslot_active, g_last_slot = -1;
+static void slot_ensure(int i) {
+    if (g_slot[i].pool) return;
+    // not TRANSIENT, and reset by command buffer (see slot_recycle)
+    VkCommandPoolCreateInfo ci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, V.qf};
+    VKCHK(vkCreateCommandPool(V.dev, &ci, NULL, &g_slot[i].pool));
+    VkCommandBuffer cb[2]; VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, g_slot[i].pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 2};
+    VKCHK(vkAllocateCommandBuffers(V.dev, &ai, cb));
+    g_slot[i].up = g_slot[i].ups[0] = cb[0]; g_slot[i].main = g_slot[i].mains[0] = cb[1];
+    g_slot[i].nmain_alloc = 1; g_slot[i].nup_alloc = 1;
+}
+static void slot_trim_idle(uint64_t now_ns, uint64_t done) {
+    const uint64_t IDLE_NS = 10000000000ull;   // 10 s idle -> retire extra slot descriptor pools & scratch blocks
+    int trimmed = 0;
+    for (int i = NSLOT_INIT; i < g_nslot_active; i++) {
+        vksub_t *s = &g_slot[i];
+        if (!s->pool || s->fence > done || !s->last_used_ns || now_ns <= s->last_used_ns || now_ns - s->last_used_ns < IDLE_NS) continue;
+        if (!s->ndp && !s->nblk && !s->ndpx) continue;
+        for (uint32_t j = 0; j < s->dsr_cap; j++) s->dsr[j].used = s->dsr[j].n = 0;
+        for (int j = 0; j < s->ndp; j++) { vkDestroyDescriptorPool(V.dev, s->dp[j], NULL); g_dp_freed++; }
+        s->ndp = 0; s->dp_cur = 0; s->dp_counted = -1;
+        for (int j = 0; j < s->ndpx; j++) { if (s->dpx[j].pool) { vkDestroyDescriptorPool(V.dev, s->dpx[j].pool, NULL); g_dp_freed++; } }
+        s->ndpx = 0;
+        for (int j = 0; j < s->nblk; j++) { vkDestroyBuffer(V.dev, s->blk[j].b, NULL); vkFreeMemory(V.dev, s->blk[j].m, NULL); g_scratch_freed += s->blk[j].size; }
+        s->nblk = 0;
+        trimmed++;
+    }
+    if (trimmed) { static int nl; if (nl++ < 8) VKLOG("submission slots: retired idle descriptor/scratch pools on %d spike slot(s) (active %d)", trimmed, g_nslot_active); }
+}
 static void slots_init(void) {
     VkSemaphoreTypeCreateInfo ti = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, NULL, VK_SEMAPHORE_TYPE_TIMELINE, 0};
     VkSemaphoreCreateInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &ti};
@@ -1816,13 +1846,8 @@ static void slots_init(void) {
     VkQueryPoolCreateInfo cqi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_TIMESTAMP, NSLOT * CQ};
     if (!g_tsq || vkCreateQueryPool(V.dev, &cqi, NULL, &g_cq)) g_cq = VK_NULL_HANDLE;
     { const char *e = getenv("DM_VK_PASS_TIMES"); if (e && atoi(e)) { VkQueryPoolCreateInfo pq = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_TIMESTAMP, NSLOT * PASSQ * 2}; if (vkCreateQueryPool(V.dev, &pq, NULL, &g_pq)) g_pq = VK_NULL_HANDLE; } }
-    for (int i = 0; i < NSLOT; i++) {
-        // not TRANSIENT, and reset by command buffer (see slot_recycle)
-        VkCommandPoolCreateInfo ci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, V.qf};
-        VKCHK(vkCreateCommandPool(V.dev, &ci, NULL, &g_slot[i].pool));
-        VkCommandBuffer cb[2]; VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, g_slot[i].pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 2};
-        VKCHK(vkAllocateCommandBuffers(V.dev, &ai, cb)); g_slot[i].up = g_slot[i].ups[0] = cb[0]; g_slot[i].main = g_slot[i].mains[0] = cb[1]; g_slot[i].nmain_alloc = 1; g_slot[i].nup_alloc = 1;
-    }
+    for (int i = 0; i < NSLOT_INIT; i++) slot_ensure(i);
+    g_nslot_active = NSLOT_INIT;
 }
 static uint64_t g_reports_done;
 uint64_t vk_reports_fence_done(void) { return __atomic_load_n(&g_reports_done, __ATOMIC_ACQUIRE); }
@@ -2840,7 +2865,35 @@ void mtl_sub_begin(void) {
     pthread_mutex_lock(&g_sub_lock);
     // the next slot of the ring (g_cur is -1 between submissions, so it cannot say where the ring is: every submission took slot 0 and waited in slot_recycle
     // for the one before to finish on the GPU, which kept the replay of a frame from overlapping the GPU work of the last)
-    static int next; g_cur = next; next = (next + 1) % NSLOT; vksub_t *s = &g_slot[g_cur];
+    static int max_slots = -1;
+    if (max_slots < 0) {
+        const char *fx = getenv("DM_VK_SUB_SLOTS_FIXED");
+        const char *e = getenv("DM_VK_SUB_SLOTS");
+        if (fx && atoi(fx)) max_slots = 16;
+        else if (e && atoi(e) > 0) { max_slots = atoi(e); if (max_slots < NSLOT_INIT) max_slots = NSLOT_INIT; if (max_slots > NSLOT) max_slots = NSLOT; }
+        else max_slots = NSLOT;
+    }
+    uint64_t done_f = vk_fence_done();
+    struct timespec t_now; clock_gettime(CLOCK_MONOTONIC, &t_now);
+    uint64_t now_ns = (uint64_t)t_now.tv_sec * 1000000000ull + (uint64_t)t_now.tv_nsec;
+    int pick = -1;
+    for (int k = 0; k < g_nslot_active; k++) {
+        int idx = (g_last_slot + 1 + k) % g_nslot_active;
+        if (g_slot[idx].fence <= done_f) { pick = idx; break; }
+    }
+    if (pick < 0 && g_nslot_active < max_slots) {
+        pick = g_nslot_active++;
+        slot_ensure(pick);
+        if (g_nslot_active == 16 || g_nslot_active == 32 || g_nslot_active == 48 || g_nslot_active == max_slots)
+            VKLOG("submission slots: grew dynamically to %d/%d", g_nslot_active, max_slots);
+    }
+    if (pick < 0) {
+        uint64_t best_f = ~0ull;
+        for (int k = 0; k < g_nslot_active; k++) if (g_slot[k].fence < best_f) { best_f = g_slot[k].fence; pick = k; }
+    }
+    g_cur = pick; g_last_slot = pick; vksub_t *s = &g_slot[g_cur];
+    s->last_used_ns = now_ns;
+    { static unsigned trim_n; if (!(++trim_n & 63) && g_nslot_active > NSLOT_INIT) slot_trim_idle(now_ns, done_f); }
     slot_recycle(s);
     s->replay_frame = vk_frame_current(); s->replay_serial = ++g_replay_serial;
     native_arena_collect();

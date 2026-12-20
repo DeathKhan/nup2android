@@ -394,8 +394,37 @@ class Port:
         elif not (d / 'game.tsv').is_file() or (g.dir / 'game.tsv').stat().st_mtime > (d / 'game.tsv').stat().st_mtime:   # the iOS profile as it is now
             nsp.rmtree(d); shutil.copytree(g.dir, d, ignore=shutil.ignore_patterns('patches.py', '__pycache__'))   # patches.py stays in dm/games, where patch_nso.py finds it
         if not (d / 'android.tsv').is_file():
-            (d / 'android.tsv').write_text(f'# Written by porter for an experimental port: the game has not been brought up on Android\nstatus\texperimental\n'
-                                          f'package\torg.nx2a.t{tid.lower()}\norientation\tlandscape\n', encoding='utf-8')
+            if tid.upper().startswith('0400'):
+                g_tmp = game.Game(d)
+                ups = game.upscaler_keys(g_tmp)
+                ups_row = f'env\tDM_VK_UPSCALER_CS={",".join(ups)}\n' if ups else ''
+                (d / 'android.tsv').write_text(
+                    f'# Written by porter for an experimental Switch 2 port (Turnip A830 + verified zero-cut defaults)\n'
+                    f'status\texperimental\npackage\torg.nx2a.t{tid.lower()}\norientation\tlandscape\n'
+                    f'driver\tturnip-a830\nsetting\tdocked=0\nsetting\toverlay=1\nsetting\trumble=1\nsetting\tfps=1\n'
+                    f'env\tDM_NVN_ASYNC=1\n'
+                    f'env\tDM_NVN_ENQ_FAST=2\nenv\tDM_ADAPTIVE_FPS=0\nenv\tDM_PAD_LABELS=1\nenv\tDM_PIN_REPLAY=prime\n'
+                    f'env\tDM_VK_MT_REPLAY=2\nenv\tDM_VK_XUBO=1\nenv\tDM_VK_TABLE_FAST_DRAW=1\nenv\tDM_VK_FAST_STORAGE=1\n'
+                    f'env\tDM_VK_VB_BATCH=1\nenv\tDM_VK_POOL_SVM=1\nenv\tDM_VK_POOL_PREFETCH=1\n'
+                    f'env\tDM_VK_PRESENT_MODE=mailbox\nenv\tDM_VK_PACE=0\nenv\tDM_VK_XREAD_PRESENT=1\nenv\tDM_VK_ROT_DIRECT=1\n'
+                    f'env\tDM_VK_CB_DRAWS=512\nenv\tDM_VK_IDLE_CUT=16\nenv\tDM_VK_IDLE_FEED=4\n'
+                    f'env\tDM_VK_CS_NARROW_BAR=3\nenv\tDM_VK_BAR_NARROW=4\nenv\tDM_VK_BAR_OPT=3\n'
+                    f'env\tDM_VK_PASS_BAR_DEDUP=2\nenv\tDM_VK_ORDER_KEEP=0x27\nenv\tDM_SPV_PACK96=1\n'
+                    f'env\tDM_VK_PCACHE_SAVE_RSS_MB=9000\nenv\tDM_GPU_FLOOR_AUTO=1\nenv\tDM_GPU_FLOOR_HOLD=1\n'
+                    f'{ups_row}'
+                    f'env\tTU_DEBUG=hiprio,nocb,sysmem\nenv\tTU_X_SYSMEM_LEAN=1\n'
+                    f'env\tIR3_X_HALFSPILL=2\nenv\tIR3_X_NO_TXS_PREAMBLE=1\nenv\tIR3_X_NOVEC_CS=1\nenv\tIR3_X_NOVEC_FS=1\n'
+                    f'env\tIR3_X_SINK_ALL=2\nenv\tIR3_X_FAST_NAN=1\nenv\tIR3_X_SSBO_FOLD=1\nenv\tIR3_X_MUL_OFFSET=1\n'
+                    f'env\tIR3_X_LOWBIT_ADD=2\nenv\tIR3_X_CAS_LICM=2\nenv\tIR3_X_SHFL_LDS=1\nenv\tIR3_X_MATERIAL_VECTORIZE=1\n'
+                    f'env\tIR3_X_DIVLOD_DEDUP=2\nenv\tIR3_X_CUBEMAP_FUSE=1\nenv\tIR3_X_3D_LOD0=1\nenv\tIR3_X_UBO_ALIGN=1\n'
+                    f'env\tIR3_X_SUBWARP_REDUCE=1\nenv\tIR3_X_UBO_COALESCE=1\nenv\tIR3_X_SUBWARP_SHFL=1\nenv\tIR3_X_FTZ_ELIDE=1\n'
+                    f'env\tIR3_X_WAVE_OPT=3\nenv\tIR3_X_UBO_CONST_KEEP=1\nenv\tIR3_X_PRIVATE_LDS=1\nenv\tIR3_X_SQRT_FROM_RSQ=2\n'
+                    f'env\tIR3_X_BYTE_REPACK=1\nenv\tIR3_X_TILE_OPT=31\nenv\tIR3_X_ATOMIC_ZEROSKIP=1\n'
+                    f'env\tIR3_X_SCHED_READY_PRIO=1\nenv\tIR3_X_FS_SAM_HOIST=1\nenv\tIR3_X_SAM_CLUSTER=3\nenv\tIR3_X_POSTSCHED=1\n',
+                    encoding='utf-8')
+            else:
+                (d / 'android.tsv').write_text(f'# Written by porter for an experimental port: the game has not been brought up on Android\nstatus\texperimental\n'
+                                              f'package\torg.nx2a.t{tid.lower()}\norientation\tlandscape\n', encoding='utf-8')
         self.use_profile_dir(pdir, first=True)
         g = game.load(tid)
         return g, android_profile.AndroidProfile(g)

@@ -62,6 +62,8 @@ typedef struct {VkImage img;VkFormat fmt;VkImageAspectFlags aspect;VkImageUsageF
 static struct {VkDevice dev;VkPhysicalDevice pd;VkPipelineCache pcache;int has_dynrender;struct {VkPhysicalDeviceLimits limits;} props;} V;
 static const uint32_t upscale_square_comp_spv[]={0x07230203};
 static const uint32_t upscale_sgsr_comp_spv[]={0x07230203};
+static const uint32_t upscale_sgsr_linear_comp_spv[]={0x07230203};
+enum { DM_UPSCALE_BILINEAR = 0, DM_UPSCALE_CUBIC = 1, DM_UPSCALE_SGSR = 2 };
 static const uint32_t upscale_square_vert_spv[]={0x07230203};
 static const uint32_t upscale_square_frag_spv[]={0x07230203};
 static const uint32_t upscale_square_exact_frag_spv[]={0x07230203};

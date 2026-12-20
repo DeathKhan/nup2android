@@ -51,3 +51,51 @@ gpu_timestamps	segment
 # divides 60 by its interval (patches.py OBS_SEAD_RATE), so it keeps its speed at each of them
 fps_target	60
 fps_step	steady
+
+# ---- Android shader translation (Turnip A830) ----
+android_warp_native	clustered
+android_ast_propagate	off
+android_cs_pack	1
+
+# ---- Optional zero-visual-cut runtime patches (DM_TEXT_PATCH) ----
+# unit_heap_lazy (from Ounce2NX commit d42c9c46c5 / Swap2-Native 69ffb5b9f, MIT):
+# lazily links terrain unit heaps on demand instead of touching every 4 KiB page at creation,
+# saving ~400 MiB - 1 GiB RAM and avoiding layer-transition stalls/OOMs with zero visual change.
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x401da0	0x5100056a	b:cave+0x700
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x1a9d3d4	0x5100056a	b:cave+0x748
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x13e934	0xf94002c8	bl:cave+0x7e8
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x1612c	0xf9400328	bl:cave+0x860
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x164b8	0xf9400008	bl:cave+0x848
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x173b60	0xf9400348	bl:cave+0x86c
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x174a5c	0xf94002e8	bl:cave+0x83c
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x174ac0	0xf94002e8	bl:cave+0x80c
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x174b24	0xf94002a8	bl:cave+0x800
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x175e7c	0xf94002e8	bl:cave+0x83c
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x175ee0	0xf94002e8	bl:cave+0x830
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x184da4	0xf9400108	bl:cave+0x7dc
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x194d54	0xf94002c8	bl:cave+0x824
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x19fc4c	0xf9400268	bl:cave+0x7f4
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x207600	0xf9400328	bl:cave+0x860
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x2086bc	0xf94002a8	bl:cave+0x800
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x262410	0xf94002a8	bl:cave+0x800
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x2878b0	0xf9400348	bl:cave+0x86c
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x287db0	0xf9400328	bl:cave+0x860
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x2890fc	0xf94002c8	bl:cave+0x824
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x28a51c	0xf9400328	bl:cave+0x818
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x28bc44	0xf94002c8	bl:cave+0x824
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x3df9a4	0xf94002c8	bl:cave+0x824
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x40b610	0xf94002e8	bl:cave+0x83c
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x4a9f94	0xf9400308	bl:cave+0x854
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	0x4c0c48	0xf94002c8	bl:cave+0x824
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	cave+0x700	0x00000000	0x5100056a,0x937d7d2c,0x71000d7f,0xfa50a988,0x540000cb,0x8b0c010d,0xd200f10e,0xa900390d
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	cave+0x720	0x00000000	0xf900768d,0x14000006,0x3400008b,0xf100419f,0x5400004b,0xf900051f,b:0x401da4,0xaa1303e0
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	cave+0x740	0x00000000	0xaa1403e1,b:0x401e24,0x5100056a,0x937d7d2c,0x71000d7f,0xfa50a988,0x540000cb,0x8b0c010d
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	cave+0x760	0x00000000	0xd200f10e,0xa900390d,0xf900766d,0x14000006,0x3400008b,0xf100419f,0x5400004b,0xf900051f
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	cave+0x780	0x00000000	b:0x1a9d3d8,b:0x1a9d408,0xf940694c,0xa940398d,0xeb0b01bf,0x540001a1,0xca0c01ce,0xd200f1ce
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	cave+0x7a0	0x00000000	0xb500014e,0xb940cd4e,0xf9406d4f,0x8b0e01a8,0x8b0f018f,0xcb0801ef,0xeb0e01ff,0x540000a3
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	cave+0x7c0	0x00000000	0xf9000188,0xd65f03c0,0xf9400168,0xd65f03c0,0xa9007d9f,0xaa0c03e8,0xd65f03c0,0xaa1303ea
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	cave+0x7e0	0x00000000	0xaa0803eb,0x17ffffe9,0xaa1303ea,0xaa1603eb,0x17ffffe6,0xaa1403ea,0xaa1303eb,0x17ffffe3
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	cave+0x800	0x00000000	0xaa1403ea,0xaa1503eb,0x17ffffe0,0xaa1403ea,0xaa1703eb,0x17ffffdd,0xaa1403ea,0xaa1903eb
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	cave+0x820	0x00000000	0x17ffffda,0xaa1503ea,0xaa1603eb,0x17ffffd7,0xaa1503ea,0xaa1703eb,0x17ffffd4,0xaa1603ea
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	cave+0x840	0x00000000	0xaa1703eb,0x17ffffd1,0xaa1703ea,0xaa0003eb,0x17ffffce,0xaa1703ea,0xaa1803eb,0x17ffffcb
+text_patch	unit_heap_lazy	main	e25c90c1c136638885659fd55bf8a03b	cave+0x860	0x00000000	0xaa1803ea,0xaa1903eb,0x17ffffc8,0xaa1903ea,0xaa1a03eb,0x17ffffc5

@@ -562,6 +562,105 @@ static void relocate(module_t *m) {
 // loads it. A load restores the NRO's data and bss as rewritten (after the first), relocates it against the modules loaded then, in load order (Horizon's rtld does the same), and binds the
 // symbol relocations of the modules loaded before it that it defines and nothing loaded defined (Horizon: BindVariables, and functions bound lazily at their first call): main's lua2cpp
 // imports are stubs until then. Only data is written, so the same works with code embedded in the iOS executable. An unload binds every relocation that pointed into the NRO again
+
+#ifndef DM_GAME_TEXT_PATCHES
+#define DM_GAME_TEXT_PATCHES ""
+#endif
+
+// DM_TEXT_PATCH=<name>[,<name>...]: atomic per-name ARM64 word patches (with optional 0x4000-byte
+// executable code cave right before m->base when a patch includes cave+<off> rows).
+typedef struct { char name[32], mod[16], bid[33]; uint64_t off; uint32_t old_w, new_w; int cave; } text_patch_row_t;
+static int tp_name_selected(const char *env, const char *name) {
+    if (!env || !*env) return 0;
+    size_t nl = strlen(name);
+    for (const char *p = env; *p; ) {
+        while (*p == ',' || *p == ' ' || *p == '\t') p++;
+        const char *q = p;
+        while (*q && *q != ',' && *q != ' ' && *q != '\t') q++;
+        if ((size_t)(q - p) == nl && !memcmp(p, name, nl)) return 1;
+        p = q;
+    }
+    return 0;
+}
+static int tp_parse_row(const char **cur, text_patch_row_t *r) {
+    const char *p = *cur;
+    if (!p || !*p) return 0;
+    const char *end = strchr(p, '|');
+    size_t len = end ? (size_t)(end - p) : strlen(p);
+    *cur = end ? end + 1 : p + len;
+    if (!len || len >= 160) return -1;
+    char buf[160]; memcpy(buf, p, len); buf[len] = 0;
+    char *f[6]; int nf = 0;
+    for (char *q = buf; nf < 6; ) {
+        f[nf++] = q;
+        char *c = strchr(q, ':');
+        if (!c) break;
+        *c = 0; q = c + 1;
+    }
+    if (nf != 6) return -1;
+    strlcpy(r->name, f[0], sizeof r->name);
+    r->cave = !strcmp(f[1], "cave");
+    strlcpy(r->mod, f[1], sizeof r->mod);
+    strlcpy(r->bid, f[2], sizeof r->bid);
+    r->off = strtoull(f[3], NULL, 10);
+    r->old_w = (uint32_t)strtoul(f[4], NULL, 10);
+    r->new_w = (uint32_t)strtoul(f[5], NULL, 10);
+    return 1;
+}
+static int text_patch_needs_cave(const module_t *m) {
+    const char *env = getenv("DM_TEXT_PATCH");
+    if (!env || !*env || !DM_GAME_TEXT_PATCHES[0]) return 0;
+    const char *p = DM_GAME_TEXT_PATCHES;
+    text_patch_row_t r;
+    while (tp_parse_row(&p, &r) > 0) {
+        if (r.cave && !strcmp(r.bid, m->build_id) && tp_name_selected(env, r.name)) return 1;
+    }
+    return 0;
+}
+static void text_patch_apply(module_t *m, uint8_t *cave) {
+    const char *env = getenv("DM_TEXT_PATCH");
+    if (!env || !*env || !DM_GAME_TEXT_PATCHES[0]) return;
+    char done_names[16][32]; int ndone = 0;
+    const char *scan = DM_GAME_TEXT_PATCHES;
+    text_patch_row_t r;
+    while (tp_parse_row(&scan, &r) > 0) {
+        if (strcmp(r.bid, m->build_id) || !tp_name_selected(env, r.name)) continue;
+        if (!r.cave && strcmp(r.mod, m->name)) continue;
+        int seen = 0; for (int i = 0; i < ndone; i++) if (!strcmp(done_names[i], r.name)) { seen = 1; break; }
+        if (seen) continue;
+        if (ndone < 16) strlcpy(done_names[ndone++], r.name, sizeof done_names[0]);
+        // Pass 1: validate every row for this patch name atomically
+        int ok = 1, count = 0;
+        const char *p = DM_GAME_TEXT_PATCHES;
+        text_patch_row_t q;
+        while (tp_parse_row(&p, &q) > 0) {
+            if (strcmp(q.name, r.name) || strcmp(q.bid, m->build_id)) continue;
+            if (!q.cave && strcmp(q.mod, m->name)) continue;
+            if (q.cave) {
+                if (!cave || (q.off & 3) || q.off + 4 > 0x4000ull) { LOG("[RED] text_patch %s: bad cave offset %#llx", r.name, (unsigned long long)q.off); ok = 0; break; }
+                uint32_t cur; memcpy(&cur, cave + q.off, 4);
+                if (cur != q.old_w && cur != q.new_w) { LOG("[RED] text_patch %s: cave+%#llx has %#010x (want %#010x)", r.name, (unsigned long long)q.off, cur, q.old_w); ok = 0; break; }
+            } else {
+                if ((q.off & 3) || q.off + 4 > m->text_end) { LOG("[RED] text_patch %s: offset %#llx outside text", r.name, (unsigned long long)q.off); ok = 0; break; }
+                uint32_t cur; memcpy(&cur, m->base + q.off, 4);
+                if (cur != q.old_w && cur != q.new_w) { LOG("[RED] text_patch %s: %s+%#llx has %#010x (want %#010x)", r.name, m->name, (unsigned long long)q.off, cur, q.old_w); ok = 0; break; }
+            }
+            count++;
+        }
+        if (!ok || !count) continue;
+        // Pass 2: write all words and flush instruction cache
+        p = DM_GAME_TEXT_PATCHES;
+        while (tp_parse_row(&p, &q) > 0) {
+            if (strcmp(q.name, r.name) || strcmp(q.bid, m->build_id)) continue;
+            if (!q.cave && strcmp(q.mod, m->name)) continue;
+            uint8_t *dst = q.cave ? (cave + q.off) : (m->base + q.off);
+            memcpy(dst, &q.new_w, 4);
+            __builtin___clear_cache((char *)dst, (char *)dst + 4);
+        }
+        LOG("[text_patch] %s: applied %d word(s) to %s%s", r.name, count, m->name, cave ? " (with code cave)" : "");
+    }
+}
+
 static void map_image(module_t *m, const char *dir);
 static uint8_t g_refused[16][32]; static int g_nrefused;   // NROs the pack refused (online SDKs, nro.tsv rows named "refused")
 int nro_refused(const uint8_t sha256[32]) {
@@ -840,6 +939,7 @@ static int nro_pieces(const char *name, const uint8_t **x0, unsigned long *z0, c
     }
     return 0;
 }
+
 static void map_image(module_t *m, const char *dir) {
     (void)dir;
     char sx0[17], sx1[17], dm[17]; const char *g = embed_tag();
@@ -915,19 +1015,27 @@ static void map_image(module_t *m, const char *dir) {
         m->base = a + pre; if (!slot) module_slack(m);   // (a module placed in the JIT layout keeps its slot: no slack there)
         memcpy(m->base, raw, fl); memcpy(a, raw + fl, sz - bl - fl); if (bl) memcpy(m->base + m->back_off, raw + sz - bl, bl);
         free(raw); install_key_page(m);
+        uint64_t cave_sz = (text_patch_needs_cave(m) && pre >= m->patch_len + 0x4000ull) ? 0x4000ull : 0;
+        uint8_t *cave_ptr = cave_sz ? (m->base - cave_sz) : NULL;
+        text_patch_apply(m, cave_ptr);
         if (bl && mprotect(m->base + m->back_off, bl, PROT_READ | PROT_EXEC)) die("%s mprotect back patch", m->name);
         uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
         if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
         if (mprotect(a, m->patch_len, PROT_READ | PROT_EXEC)) die("%s mprotect patch", m->name);
-        if (pre > m->patch_len && mprotect(a + m->patch_len, pre - m->patch_len, PROT_NONE)) die("%s mprotect gap", m->name);
+        if (cave_ptr && mprotect(cave_ptr, cave_sz, PROT_READ | PROT_EXEC)) die("%s mprotect cave", m->name);
+        if (pre > m->patch_len + cave_sz && mprotect(a + m->patch_len, pre - m->patch_len - cave_sz, PROT_NONE)) die("%s mprotect gap", m->name);
         return;
     }
     m->size = (sz + 0x3FFF) & ~0x3FFFull;
-    uint8_t *slot = jit_slot(m, m->size, 0);
-    m->base = mmap(slot, m->size + (slot ? 0 : MODULE_SLACK), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | (slot ? MAP_FIXED : 0), -1, 0);
-    if (m->base == MAP_FAILED) die("%s mmap", m->name);
+    uint64_t cave_sz = text_patch_needs_cave(m) ? 0x4000ull : 0;
+    uint8_t *slot = jit_slot(m, m->size, cave_sz);
+    uint8_t *a = mmap(slot ? slot - cave_sz : NULL, cave_sz + m->size + (slot ? 0 : MODULE_SLACK), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | (slot ? MAP_FIXED : 0), -1, 0);
+    if (a == MAP_FAILED) die("%s mmap", m->name);
+    m->base = a + cave_sz;
     if (!slot) module_slack(m);
     memcpy(m->base, raw, sz); free(raw); install_key_page(m);
+    text_patch_apply(m, cave_sz ? a : NULL);
+    if (cave_sz && mprotect(a, cave_sz, PROT_READ | PROT_EXEC)) die("%s mprotect cave", m->name);
     uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
     if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
     uint64_t po = m->patch_off & ~0x3FFFull;
@@ -981,3 +1089,5 @@ void run_module_inits(void) {
         ((void (*)(void))(m->base + m->init))();
     }
 }
+
+

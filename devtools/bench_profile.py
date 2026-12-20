@@ -37,9 +37,17 @@ def _adb_cmd():
     return list(device.ADB)
 
 
-def adb(args, check=True, capture=True):
+def adb(args, check=True, capture=True, retries=4):
     cmd = _adb_cmd() + list(args)
-    r = subprocess.run(cmd, text=True, capture_output=capture)
+    r = None
+    for attempt in range(retries):
+        r = subprocess.run(cmd, text=True, capture_output=capture)
+        if r.returncode == 0:
+            return r
+        if (r.returncode == 255 or any(k in (r.stderr or "") for k in ("Connection reset", "lost connection", "timed out", "Broken pipe"))) and attempt + 1 < retries:
+            time.sleep(2)
+            continue
+        break
     if check and r.returncode != 0:
         sys.stderr.write(f"[bench] adb failed ({r.returncode}): {cmd}\n{r.stderr}\n")
         sys.exit(r.returncode)
@@ -205,8 +213,8 @@ def run_pass(label, boot_s, presses, press_interval_s, measure_s, screenshot_out
         f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1"
     )
     time.sleep(boot_s)
-    for _ in range(presses):
-        sh("input keyevent 96")
+    if presses > 0:
+        sh(f"i=0; while [ $i -lt {presses} ]; do input keyevent 96; i=$((i+1)); [ $i -lt {presses} ] && sleep {press_interval_s}; done; true")
         time.sleep(press_interval_s)
     time.sleep(measure_s)
     if screenshot_out:

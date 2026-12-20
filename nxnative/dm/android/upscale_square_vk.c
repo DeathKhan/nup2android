@@ -5,6 +5,7 @@
 #include "upscale_square_vk.h"
 #include "upscale_square_comp.spv.h"
 #include "upscale_sgsr_comp.spv.h"   // DM_VK_UPSCALER_FILTER=sgsr: Snapdragon GSR 1 (BSD-3-Clause, notice in shaders/upscale_sgsr.comp)
+#include "upscale_sgsr_linear_comp.spv.h"   // SGSR 1 for linear-HDR and perceptually-encoded Switch 2 NDSR upscalers
 #include "upscale_square_vert.spv.h"
 #include "upscale_square_frag.spv.h" 
 #include "upscale_square_exact_frag.spv.h"   // DM_VK_UPSCALER_EXACT: the direct pass with the compute + blit path's roundings
@@ -13,27 +14,60 @@
 #include <stdlib.h>
 
 typedef struct { uint32_t w, h; } square_pc;
+typedef struct { uint32_t w, h, mode, pad; float u0, v0, uw, vh; } sgsr_lin_pc;
 typedef struct { VkImage img; VkDeviceMemory mem; VkImageView view; uint32_t w, h; } square_image;
 static struct {
     VkShaderModule mod[2]; VkSampler sampler; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe[2]; int failed[2]; int cs_layout_ok;
+    VkShaderModule lin_mod; VkPipelineLayout lin_pl; VkPipeline lin_pipe; int lin_failed;
     VkShaderModule vs, fs; VkDescriptorSetLayout gfx_dsl; VkPipelineLayout gfx_pl; VkPipeline gfx_pipe; int gfx_failed;
     VkShaderModule xfs; VkPipelineLayout xpl; VkPipeline xpipe; int x_failed;   // the exact fragment pass (upscale_square_exact.frag)
     square_image image;
 } g_square;
-static _Atomic int g_upscaler_sgsr = -1;   // -1 unset (follows DM_VK_UPSCALER_FILTER), 0 bilinear, 1 SGSR 1
-int dm_vk_upscaler_sgsr_get(void) {
-    int v = atomic_load_explicit(&g_upscaler_sgsr, memory_order_relaxed);
-    if (v < 0) { const char *flt = getenv("DM_VK_UPSCALER_FILTER"); v = flt && !strcmp(flt, "sgsr") ? 1 : 0; atomic_store_explicit(&g_upscaler_sgsr, v, memory_order_relaxed); }
+static _Atomic int g_upscaler_mode = -1;       // -1 unset (follows env), 0 bilinear, 1 cubic, 2 SGSR 1
+static _Atomic int g_upscaler_explicit = 0;    // 1 once set live via menu / settings.txt
+int dm_vk_upscaler_has_cubic(void) {
+    const char *sq = getenv("DM_VK_UPSCALER_SQUARE_CS");
+    if (sq && *sq) return 0;
+    const char *lin = getenv("DM_VK_UPSCALER_LINEAR_CS");
+    return lin && *lin ? 1 : 0;
+}
+int dm_vk_upscaler_mode_explicit(void) {
+    return atomic_load_explicit(&g_upscaler_explicit, memory_order_relaxed);
+}
+int dm_vk_upscaler_mode_get(void) {
+    int v = atomic_load_explicit(&g_upscaler_mode, memory_order_relaxed);
+    if (v < 0) {
+        const char *flt = getenv("DM_VK_UPSCALER_FILTER");
+        if (flt && !strcmp(flt, "sgsr")) v = DM_UPSCALE_SGSR;
+        else if (flt && !strcmp(flt, "cubic")) v = DM_UPSCALE_CUBIC;
+        else if (flt && !strcmp(flt, "bilinear")) v = DM_UPSCALE_BILINEAR;
+        else if (dm_vk_upscaler_has_cubic()) {
+            const char *ce = getenv("DM_VK_UPSCALER_CUBIC");
+            v = ce && atoi(ce) ? DM_UPSCALE_CUBIC : DM_UPSCALE_BILINEAR;
+        } else v = DM_UPSCALE_BILINEAR;
+        atomic_store_explicit(&g_upscaler_mode, v, memory_order_relaxed);
+    }
     return v;
 }
+void dm_vk_upscaler_mode_set(int mode) {
+    if (mode < DM_UPSCALE_BILINEAR || mode > DM_UPSCALE_SGSR) mode = DM_UPSCALE_BILINEAR;
+    if (mode == DM_UPSCALE_CUBIC && !dm_vk_upscaler_has_cubic()) mode = DM_UPSCALE_BILINEAR;
+    atomic_store_explicit(&g_upscaler_explicit, 1, memory_order_relaxed);
+    static const char *const nm[3] = {"bilinear", "Catmull-Rom cubic", "Snapdragon GSR 1"};
+    if (atomic_exchange_explicit(&g_upscaler_mode, mode, memory_order_relaxed) != mode)
+        VKLOG("upscaler filter switched live: %s", nm[mode]);
+}
+int dm_vk_upscaler_sgsr_get(void) {
+    return dm_vk_upscaler_mode_get() == DM_UPSCALE_SGSR ? 1 : 0;
+}
 void dm_vk_upscaler_sgsr(int on) {
-    int v = on ? 1 : 0;
-    if (atomic_exchange_explicit(&g_upscaler_sgsr, v, memory_order_relaxed) != v)
-        VKLOG("signed-square upscaler filter switched live: %s", v ? "Snapdragon GSR 1" : "bilinear");
+    dm_vk_upscaler_mode_set(on ? DM_UPSCALE_SGSR : DM_UPSCALE_BILINEAR);
 }
 int dm_vk_upscaler_available(void) {
-    const char *p = getenv("DM_VK_UPSCALER_SQUARE_CS");
-    return p && *p ? 1 : 0;
+    const char *sq = getenv("DM_VK_UPSCALER_SQUARE_CS");
+    if (sq && *sq) return 1;
+    const char *cs = getenv("DM_VK_UPSCALER_CS");
+    return cs && *cs ? 1 : 0;
 }
 
 static VkResult square_gfx_make(VkShaderModule fs, VkPipelineLayout layout, VkPipeline *out);
@@ -303,6 +337,103 @@ int vk_upscale_square(vkimg_t *src, VkImageView source_view, vkimg_t *dst, VkIma
 
 // Explicit shader color metadata; selecting a key in the ordinary upscaler list alone does not infer its transfer.
 static uint64_t g_square_keys[64]; static int g_square_count = -1;
+static int sgsr_linear_pipeline(void) {
+    if (g_square.lin_pipe) return 1;
+    if (g_square.lin_failed) return 0;
+    g_square.lin_failed = 1;
+    VkResult r;
+    if (!g_square.sampler) {
+        VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
+            .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0.0f};
+        if ((r = vkCreateSampler(V.dev, &si, NULL, &g_square.sampler))) goto fail;
+    }
+    if (!g_square.cs_layout_ok) {
+        VkDescriptorSetLayoutBinding b[2] = {
+            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
+        VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 2, b};
+        if ((r = vkCreateDescriptorSetLayout(V.dev, &li, NULL, &g_square.dsl))) goto fail;
+        void vk_dsl_register(VkDescriptorSetLayout l, const VkDescriptorSetLayoutBinding *bindings, uint32_t n);
+        vk_dsl_register(g_square.dsl, b, 2);
+        VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(square_pc)};
+        VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &g_square.dsl, 1, &pr};
+        if ((r = vkCreatePipelineLayout(V.dev, &pl, NULL, &g_square.pl))) goto fail;
+        g_square.cs_layout_ok = 1;
+    }
+    if (!g_square.lin_pl) {
+        VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sgsr_lin_pc)};
+        VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &g_square.dsl, 1, &pr};
+        if ((r = vkCreatePipelineLayout(V.dev, &pl, NULL, &g_square.lin_pl))) goto fail;
+    }
+    VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof upscale_sgsr_linear_comp_spv, upscale_sgsr_linear_comp_spv};
+    if ((r = vkCreateShaderModule(V.dev, &mi, NULL, &g_square.lin_mod))) goto fail;
+    VkComputePipelineCreateInfo pi = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, g_square.lin_mod, "main", NULL}, g_square.lin_pl, VK_NULL_HANDLE, -1};
+    if ((r = vkCreateComputePipelines(V.dev, VK_NULL_HANDLE, 1, &pi, NULL, &g_square.lin_pipe))) goto fail;
+    g_square.lin_failed = 0;
+    VKLOG("general NDSR upscaler filter: Snapdragon GSR 1 pipeline ready");
+    return 1;
+fail:
+    VKLOG("general NDSR SGSR 1 upscaler: pipeline setup failed (VkResult %d); falling back to blit", (int)r);
+    return 0;
+}
+
+int vk_upscale_sgsr(vkimg_t *src, VkImageView source_view, vkimg_t *dst, const VkImageBlit *region, int is_linear) {
+    if (!src || !dst || !region || !source_view || src == dst) return 0;
+    if (src->samples != 1 || dst->samples != 1) return 0;
+    if (!(src->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || !(dst->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return 0;
+    if (region->srcSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || region->dstSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT) return 0;
+    if (region->srcSubresource.layerCount != 1 || region->dstSubresource.layerCount != 1) return 0;
+    if (region->srcSubresource.mipLevel >= 32u || region->dstSubresource.mipLevel >= 32u) return 0;
+    int32_t sx0 = region->srcOffsets[0].x, sy0 = region->srcOffsets[0].y, sx1 = region->srcOffsets[1].x, sy1 = region->srcOffsets[1].y;
+    int32_t dx0 = region->dstOffsets[0].x, dy0 = region->dstOffsets[0].y, dx1 = region->dstOffsets[1].x, dy1 = region->dstOffsets[1].y;
+    if (sx0 < 0 || sy0 < 0 || sx1 <= sx0 || sy1 <= sy0 || dx0 < 0 || dy0 < 0 || dx1 <= dx0 || dy1 <= dy0) return 0;
+    uint32_t iw = src->w >> region->srcSubresource.mipLevel; if (!iw) iw = 1;
+    uint32_t ih = src->h >> region->srcSubresource.mipLevel; if (!ih) ih = 1;
+    if ((uint32_t)sx1 > iw || (uint32_t)sy1 > ih) return 0;
+    uint32_t ow = (uint32_t)(dx1 - dx0), oh = (uint32_t)(dy1 - dy0);
+    if ((ow + 15u) / 16u > V.props.limits.maxComputeWorkGroupCount[0] || (oh + 7u) / 8u > V.props.limits.maxComputeWorkGroupCount[1]) return 0;
+    static VkFormat last_in, last_out; static int formats_ok;
+    if (last_in != src->fmt || last_out != dst->fmt) {
+        VkFormatProperties a, b, c;
+        last_in = src->fmt; last_out = dst->fmt;
+        vkGetPhysicalDeviceFormatProperties(V.pd, last_in, &a);
+        vkGetPhysicalDeviceFormatProperties(V.pd, last_out, &b);
+        vkGetPhysicalDeviceFormatProperties(V.pd, VK_FORMAT_R16G16B16A16_SFLOAT, &c);
+        VkFormatFeatureFlags sample = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        VkFormatFeatureFlags intermediate = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT;
+        formats_ok = (a.optimalTilingFeatures & sample) == sample &&
+            (b.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) && (c.optimalTilingFeatures & intermediate) == intermediate;
+    }
+    if (!formats_ok || !sgsr_linear_pipeline()) return 0;
+    vk_end_pass_land(); VkCommandBuffer cb = vk_cmd();
+    vk_tex_prepare(cb, src); vk_tex_prepare(cb, dst); vk_img_barrier_all(cb);
+    if (!square_image_get(cb, ow, oh)) return 0;
+    VkDescriptorSet set = vk_alloc_set(g_square.dsl); if (!set) return 0;
+    VkDescriptorImageInfo images[2] = {
+        {g_square.sampler, source_view, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, g_square.image.view, VK_IMAGE_LAYOUT_GENERAL}};
+    VkWriteDescriptorSet ws[2] = {
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &images[0], NULL, NULL},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &images[1], NULL, NULL}};
+    vkUpdateDescriptorSets(V.dev, 2, ws, 0, NULL);
+    sgsr_lin_pc pc = {ow, oh, is_linear ? 0u : 1u, 0u,
+        (float)sx0 / (float)iw, (float)sy0 / (float)ih, (float)(sx1 - sx0) / (float)iw, (float)(sy1 - sy0) / (float)ih};
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_square.lin_pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_square.lin_pl, 0, 1, &set, 0, NULL);
+    vkCmdPushConstants(cb, g_square.lin_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    vkCmdDispatch(cb, (ow + 15u) / 16u, (oh + 7u) / 8u, 1);
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    VkImageBlit copy_bl = {
+        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)ow, (int32_t)oh, 1}},
+        region->dstSubresource, {region->dstOffsets[0], region->dstOffsets[1]}};
+    vkCmdBlitImage(cb, g_square.image.img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &copy_bl, VK_FILTER_NEAREST);
+    dst->gpu_w = 1; vk_img_barrier_all(cb);
+    return 1;
+}
+
 int vk_upscale_square_key(uint64_t key) {
     if (g_square_count < 0) {
         g_square_count = 0; const char *p = getenv("DM_VK_UPSCALER_SQUARE_CS");
