@@ -7009,7 +7009,19 @@ static int upscaler_replace(vkshader_t *cs, const p_dispatch *d) {
             (out.im->fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || out.im->fmt == VK_FORMAT_R16G16B16A16_SFLOAT ||
              out.im->fmt == VK_FORMAT_R32G32B32A32_SFLOAT || out.im->fmt == VK_FORMAT_R16G16_SFLOAT ||
              out.im->fmt == VK_FORMAT_R32G32_SFLOAT || out.im->fmt == VK_FORMAT_R16_SFLOAT || out.im->fmt == VK_FORMAT_R32_SFLOAT);
-        if (source_view && resolved == in.im && vk_upscale_sgsr(in.im, source_view, out.im, &bl, is_lin)) {
+        VkImageView out_view = VK_NULL_HANDLE;
+        int want_kind = (out.im->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ? 1 :
+            ((out.im->fmt == VK_FORMAT_R16G16B16A16_SFLOAT && (out.im->usage & VK_IMAGE_USAGE_STORAGE_BIT)) ? 2 : 0);
+        if (want_kind) {
+            view_t osel = out.has_view ? out.view : (view_t){0};
+            osel.set_levels = 1; osel.base_level = out.level; osel.nlevels = 1;
+            osel.set_layers = 1; osel.min_layer = out.layer; osel.nlayers = 1;
+            osel.set_target = 1; osel.target = NVN_TEXTURE_TARGET_2D;
+            vkimg_t *ores = NULL;
+            VkImageView ov = vk_tex_view(&out.tex, &osel, 1, 0, want_kind, &ores);
+            if (ov && ores == out.im) out_view = ov;
+        }
+        if (source_view && resolved == in.im && vk_upscale_sgsr(in.im, source_view, out.im, out_view, &bl, is_lin)) {
             replacement = is_lin ? "Snapdragon GSR 1 (linear HDR)" : "Snapdragon GSR 1 (encoded)";
             goto upscale_done;
         }
