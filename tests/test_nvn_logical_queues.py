@@ -118,7 +118,7 @@ HOST_SIGNAL
 
 // A recording's records: a control entry holds their address / 8 in 44 bits (nvn_obj.h ctl_e: every address below 2^47). A host with a 48-bit address space
 // (arm64 Linux, where stacks, the heap and ASan's fake stacks lie above 2^47) gives the records memory mapped below it, as the game's command memory is
-enum { CMD_BYTES = 2048, CMD_ARENA = 64 * CMD_BYTES };
+enum { CMD_BYTES = 2048, CMD_RECORDS = 64 * CMD_BYTES, CMD_ARENA = CMD_RECORDS + 4 * 65536 };
 typedef struct { uint8_t *bytes;size_t n; } commands;
 static uint8_t *cmd_arena(void) {
  static uint8_t *arena;if(arena)return arena;
@@ -130,7 +130,7 @@ static uint8_t *cmd_arena(void) {
  assert(arena);return arena;
 }
 static uint8_t *cmd_bytes(commands *c) {
- static size_t used;if(!c->bytes) { assert(used+CMD_BYTES<=CMD_ARENA);c->bytes=cmd_arena()+used;used+=CMD_BYTES; }
+ static size_t used;if(!c->bytes) { assert(used+CMD_BYTES<=CMD_RECORDS);c->bytes=cmd_arena()+used;used+=CMD_BYTES; }
  return c->bytes;
 }
 static void emit(commands *c,unsigned op,const void *data,size_t n) {
@@ -153,7 +153,68 @@ static void retired(void) {
   pthread_mutex_lock(&g_sub_mu);int left=registry_pins;pthread_mutex_unlock(&g_sub_mu);if(!left)return;usleep(100);
  }assert(0);
 }
+static void check_lookahead(void) {
+ // A link and a final chunk each end immediately before an inaccessible page.
+ // Exercise both priming and steady state even at maximum lookahead.
+ const size_t page=(size_t)sysconf(_SC_PAGESIZE);
+ assert(page<=65536 && CMD_RECORDS%page==0);
+ uint8_t *guard=cmd_arena()+CMD_RECORDS+page;
+ assert(!mprotect(guard,page,PROT_NONE));
+ assert(!mprotect(guard+2*page,page,PROT_NONE));
+ enum { COUNT=70 };
+ uint64_t *a=(uint64_t*)guard-COUNT-1,*b=(uint64_t*)(guard+2*page)-COUNT;
+ commands large={0},small={0};uint64_t data[4]={0};
+ for(int i=0;i<9;i++)emit(&large,OP_DRAW,data,sizeof data);
+ emit(&small,OP_DRAW,data,sizeof data);
+ for(int i=0;i<COUNT;i++) {
+    a[i]=ctl_e(CTL_CHUNK,large.bytes,large.n);
+    b[i]=ctl_e(CTL_CHUNK,small.bytes,CTL_ONE);
+ }
+ a[COUNT]=ctl_e(CTL_LINK,b,0);b[COUNT-1]|=CTL_LAST;
+ nq_job job={0};nq_flatten(&job,(void*)a);nq_end(&job);
+ nq_node *n=job.first;
+ assert(n && n->closed && !n->next && n->length==COUNT*(large.n+small.n)+8);
+ for(int i=0;i<COUNT;i++) {
+    assert(!memcmp(n->bytes+i*large.n,large.bytes,large.n));
+    assert(!memcmp(n->bytes+COUNT*large.n+i*small.n,small.bytes,small.n));
+ }
+ op_hdr end={OP_END,8};assert(!memcmp(n->bytes+n->length-8,&end,8));
+ free(n->bytes);free(n);
+ assert(!mprotect(guard,page,PROT_READ|PROT_WRITE));
+ assert(!mprotect(guard+2*page,page,PROT_READ|PROT_WRITE));
+}
+static void check_copies(void) {
+ pthread_once(&nq_copy_once,nq_copy_init);
+ const char *expected=getenv("TEST_EXPECT_PREFETCH");
+ if(expected)assert(nq_prefetch==atoi(expected));
+ // Copy whole runs across a control-list boundary, stopping at an event and a wait.
+ commands c={0}, d={0}; uint64_t a[8]={0}; uint32_t word=0;
+ emit(&c,OP_BIND_UBO_SMALL,a,16);emit(&c,OP_DRAW_IDX,a,40);
+ event(&c,OP_SIGNAL_EVENT,&word,7);emit(&c,OP_BIND_TEX1,a,16);
+ emit(&d,OP_DRAW,a,32);emit(&d,OP_BIND_VBUF1,a,16);
+ size_t before=d.n;event(&d,OP_WAIT_EVENT,&word,7);size_t after=d.n;
+ emit(&d,OP_BIND_UBO,a,24);emit(&d,OP_DRAW_IDX,a,40);
+ uint64_t list[]={ctl_e(CTL_CHUNK,c.bytes,c.n),ctl_e(CTL_CHUNK,d.bytes,d.n)|CTL_LAST};
+ nq_job j={0};nq_flatten(&j,(void*)list);nq_end(&j);
+ nq_node *n=j.first,*wait=n->next,*end=wait->next;
+ assert(n->signal_count==1 && n->signals[0].event==&word && n->signals[0].value==7);
+ assert(n->closed && n->length==c.n+before+8 && !memcmp(n->bytes,c.bytes,c.n));
+ assert(!memcmp(n->bytes+c.n,d.bytes,before));
+ assert(wait->kind==NQ_EVENT && wait->event==&word && wait->value==7);
+ assert(end->closed && !end->next && end->length==d.n-after+8 && !memcmp(end->bytes,d.bytes+after,d.n-after));
+ for(n=j.first;n;) { nq_node *next=n->next;free(n->signals);free(n->bytes);free(n);n=next; }
+ // Every fast record must also pass the capture walk without rewriting any bytes.
+ for(unsigned op=0;op<OP_COUNT_;++op) for(unsigned size=8;size<=64;size+=8) {
+    op_hdr h={op,size}; if(!nq_plain(h))continue;
+    uint64_t raw[8]={0},copy[8];memcpy(copy,raw,sizeof raw);
+    assert(cap_rec_fields(op,(uint8_t*)raw,size,&nq_snapshot_ops,&j));
+    assert(!memcmp(raw,copy,sizeof raw));
+ }
+ assert(!nq_plain((op_hdr){OP_DRAW_IDX,32}) && !nq_plain((op_hdr){OP_BIND_UBO,24}));
+ assert(!nq_plain((op_hdr){OPC_DRAW,32}) && !nq_plain((op_hdr){OP_FENCE_SYNC,16}));
+}
 int main(void) {
+ check_copies();check_lookahead();
  atomic_store(&frame_now,3);
  // Disabled hooks preserve physical ticket representation and release-ordered stores.
  uint32_t word=0;nvn_event_publish(&word,0,4);nvn_event_publish_gpu(&word,1,2,99);assert(word==6);
@@ -221,8 +282,18 @@ class LogicalQueues(unittest.TestCase):
                 "-I"+str(ROOT/"nxnative/dm/gfx/nvn/include"),
                 "-I"+str(ROOT/"nxnative/dm/android/compat/include"),
                 str(c), str(ROOT/"nxnative/dm/gfx/nvn/nvn_capture.c"), "-o", str(exe)], check=True)
-            subprocess.run([str(exe)], check=True, timeout=15,
-                           env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0"))
+            for span, ahead, expected in (
+                (0, None, 0), (1, 0, 0), (0, 1, 1), (1, 4, 4),
+                (1, 16, 16), (1, 64, 64), (1, 65, 64), (1, -1, 0),
+            ):
+                env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0",
+                           DM_NVN_NQ_SPAN=str(span),
+                           TEST_EXPECT_PREFETCH=str(expected))
+                if ahead is None:
+                    env.pop("DM_NVN_NQ_PREFETCH", None)
+                else:
+                    env["DM_NVN_NQ_PREFETCH"] = str(ahead)
+                subprocess.run([str(exe)], check=True, timeout=15, env=env)
 
 
     @unittest.skipUnless(shutil.which("cc"), "host C compiler required")

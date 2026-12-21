@@ -49,3 +49,7 @@ python3 devtools/bench_profile.py restore
 5. **Always visually inspect screenshots.** Pull `--screenshot` and inspect it before claiming a win. Zero visual cuts, zero lighting/foliage regressions, and zero memo/fast-draw differences (`0 differences`).
 6. **Keep `adb shell` calls short.** Sleep on the host between short `adb shell` commands; long silent `adb shell` sessions drop over wireless ADB/Termux SSH.
 7. **Bundle Turnip promotions.** Only update the daily-driver Turnip driver (triggering a full `v2` re-warm) when a bundled release delivers a clear, verified win across target games.
+
+To measure command queue prefetch, launch the same warmed host with `--env DM_NVN_NQ_PREFETCH=0` (default) and `--env DM_NVN_NQ_PREFETCH=16` in both orders. The setting counts upcoming control entries and is capped at 64. The queue hints up to four cache lines per piece, stops at the last entry or a link, and starts again when the main walker follows the link. A single record with an implicit length gets only a header hint. No command data is retained.
+
+Keep `--env DM_NVN_NQ_SPAN=1 --env DM_NVN_NQ_STATS=1` fixed for this comparison. Compare the `queue copy frame` lines for equivalent 300-job windows and check the byte counts. This timer includes setup, copying and object snapshots for jobs of at least 128 KiB. Measure displayed FPS separately and compare frame and GPU percentiles at matching clocks. The timings overlap.

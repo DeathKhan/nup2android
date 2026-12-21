@@ -47,6 +47,17 @@ typedef struct nq_node {
     nq_signal *signals; unsigned signal_count;   // NQ_COMMANDS: every event signal it records, in order (nq_event_issued at its commit)
     tex_t texture; double period; int crop[4];
 } nq_node;
+static pthread_once_t nq_copy_once = PTHREAD_ONCE_INIT;
+static int nq_spans, nq_stats, nq_prefetch;
+static void nq_copy_init(void) {
+    const char *e = getenv("DM_NVN_NQ_SPAN");
+    nq_spans = e && atoi(e) == 1;
+    e = getenv("DM_NVN_NQ_PREFETCH");
+    long ahead = e ? strtol(e, NULL, 10) : 0;
+    nq_prefetch = ahead > 64 ? 64 : ahead > 0 ? (int)ahead : 0;
+    e = getenv("DM_NVN_NQ_STATS");
+    nq_stats = e && atoi(e) == 1;
+}
 typedef struct nq_owned { struct nq_owned *next; unsigned kind; uint64_t data[]; } nq_owned;
 typedef struct nq_job { struct nq_job *next; nq_node *first, *last; nq_receipt *receipt; nq_owned *owned; nvn_hmap objects; uint64_t frame, id; struct nq_job *live_prev, *live_next; } nq_job;
 #ifdef __ANDROID__
@@ -458,16 +469,78 @@ static void nq_record(nq_job *j,const uint8_t *p,op_hdr h) {
     uint8_t x[REC_EXPAND_MAX] __attribute__((aligned(8))); size_t n=rec_expand(p,x);
     for(size_t o=0;o<n;) { op_hdr c; memcpy(&c,x+o,8); nq_record_one(j,x+o,c); o+=c.size; }
 }
+// A run of canonical records whose only capture callbacks are no-op address
+// visits can be copied at once. Sizes include the eight-byte op header. Keep
+// cap_rec_fields' minimum payload checks. Compact, object, control, event and
+// unfamiliar records continue through nq_record, even in the middle of a run.
+static inline int nq_plain(op_hdr h) {
+    switch (h.op) {
+    case OP_DRAW_IDX:
+        return h.size >= 40;
+    case OP_BIND_UBO: case OP_BIND_SSBO:
+    case OP_BIND_TEX: case OP_BIND_SAMP: case OP_BIND_IMG:
+        return h.size >= 32;
+    case OP_BIND_UBO_SMALL: case OP_BIND_VBUF1:
+        return h.size >= 24;
+    case OP_DRAW: case OP_DISPATCH: case OP_BIND_TEX1: case OP_BIND_STATE:
+    case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_SCISSOR: case OP_VIEWPORTS:
+    case OP_STENCIL: case OP_BARRIER: case OP_NATIVE_HINT: case OP_PUSH_CONST:
+        return 1;
+    default:
+        return 0;
+    }
+}
+static void nq_span(nq_job *j, const uint8_t *p, size_t size) {
+    nq_node *n = j->last;
+    if (!n || n->kind != NQ_COMMANDS || n->closed) n = nq_append(j, NQ_COMMANDS);
+    nq_bytes(n, p, size);
+}
+// Hint the first few lines of a future piece while validating the current one.
+// Stop at the segment boundary. Only the consuming cursor follows links and
+// reads the record header of a CTL_ONE (its encoded length is a sentinel).
+static inline const uint8_t *nq_hint_piece(const uint8_t *entry) {
+    uint64_t v;
+    memcpy(&v, entry, sizeof v);
+    if (ctl_kind(v) != CTL_CHUNK) return NULL;
+    const uint8_t *p = ctl_addr(v);
+    size_t len = ctl_len(v);
+    if (p && len) {
+        __builtin_prefetch(p);
+        if (len != CTL_ONE && len > 64) {
+            __builtin_prefetch(p + 64);
+            if (len > 128) __builtin_prefetch(p + 128);
+            if (len > 192) __builtin_prefetch(p + 192);
+        }
+    }
+    return (v & CTL_LAST) ? NULL : entry + sizeof v;
+}
+static const uint8_t *nq_prime(const uint8_t *entry, int ahead) {
+    if (!ahead) return NULL;
+    for (int i = 0; i < ahead && entry; ++i) entry = nq_hint_piece(entry);
+    return entry;
+}
 // A handle is the recording's control list (nvn_obj.h ctl_e): its pieces of records, its links to more control memory. Calls were copied in when they were recorded
 static void nq_flatten(nq_job *j,const uint8_t *list) {
-    for(const uint8_t *e=list;;e+=8) {
+    const int spans = nq_spans;
+    const uint8_t *future = nq_prime(list, nq_prefetch);
+    for(const uint8_t *e=list;;) {
         uint64_t v; memcpy(&v,e,8); unsigned k=ctl_kind(v);
-        if(k==CTL_LINK) { e=ctl_addr(v)-8; continue; }
+        if(k==CTL_LINK) { e=ctl_addr(v); future=nq_prime(e, nq_prefetch); continue; }
         if(k!=CTL_CHUNK) die("NVN command list %p: corrupt control entry %#llx at %p",(const void *)list,(unsigned long long)v,(const void *)e);
+        if (future) future = nq_hint_piece(future);
+        e += 8;
         const uint8_t *p=ctl_addr(v),*pe=p+ctl_chunk_bytes(v);
+        const uint8_t *start = p;
         while(p<pe) { op_hdr h; memcpy(&h,p,8);
             if(h.size<8 || h.size&7 || h.size>(size_t)(pe-p)) die("NVN command list %p: record {op %u, size %u} at %p, %zu bytes into its piece of %zu at %p",(const void *)list,h.op,h.size,(const void *)p,(size_t)(p-ctl_addr(v)),ctl_chunk_bytes(v),(const void *)ctl_addr(v));
-            nq_record(j,p,h); p+=h.size; }
+            if (!spans || !nq_plain(h)) {
+                if (spans && p != start) nq_span(j, start, (size_t)(p - start));
+                nq_record(j,p,h);
+                start = p + h.size;
+            }
+            p += h.size;
+        }
+        if (spans && start != pe) nq_span(j, start, (size_t)(pe - start));
         if(v&CTL_LAST) return;
     }
 }
@@ -488,6 +561,8 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
 #ifdef SEQ
     SEQ("submit enter queue %llu frame %llu receipt %p handles %d", (unsigned long long)q->serial, (unsigned long long)j->frame, (void *)j->receipt, count);
 #endif
+    pthread_once(&nq_copy_once, nq_copy_init);
+    uint64_t start_ns = nq_stats ? now_ns() : 0;
     // No scheduler lock while copying descriptors or resolving shader libraries.
 #ifdef __ANDROID__
     int fast_sub = nq_enq_fast() >= 2;
@@ -501,6 +576,20 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     for(int i=0;i<count;i++) nq_flatten(j,(const uint8_t *)(uintptr_t)handles[i]); nq_end(j);
     nq_cost_end(cost); nq_pool_pop(pool); pthread_mutex_unlock(&g_sub_mu);
 #endif
+    if (nq_stats) {
+        static _Thread_local uint64_t ns, bytes, count;
+        size_t size = 0;
+        for (nq_node *node = j->first; node; node = node->next) size += node->length;
+        if (size >= (128u << 10)) {
+            ns += now_ns() - start_ns;
+            bytes += size;
+            if (++count == 300) {
+                LOG("[nvn] queue copy frame %llu: 300 large jobs, %.3f ms and %.0f bytes per job, spans %d prefetch %d",
+                    (unsigned long long)j->frame, ns / 3e8, bytes / 300.0, nq_spans, nq_prefetch);
+                ns = bytes = count = 0;
+            }
+        }
+    }
     int waits=0; for(nq_node *node=j->first;node;node=node->next) waits|=node->kind==NQ_EVENT || node->kind==NQ_SYNC;
     nvn_cap_queue(q->serial,waits);
     pthread_mutex_lock(&nq_mu);
