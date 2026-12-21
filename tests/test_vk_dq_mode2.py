@@ -123,12 +123,38 @@ static void consume(VkCommandBuffer cb, const void *arg) {
     delivered++;
 }
 
+static unsigned barriers;
+static void VKAPI_CALL m_barrier(VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst,
+    VkDependencyFlags dep, uint32_t n, const VkMemoryBarrier *m, uint32_t nb,
+    const VkBufferMemoryBarrier *b, uint32_t ni, const VkImageMemoryBarrier *im) {
+    assert(cb==H(VkCommandBuffer,0xA0) && !dep && !nb && !ni && !b && !im);
+    assert(src==VK_PIPELINE_STAGE_ALL_COMMANDS_BIT && dst==src);
+    assert(n==(barriers==0 ? 2u : 1u));
+    assert(m[0].srcAccessMask==VK_ACCESS_TRANSFER_WRITE_BIT && m[0].dstAccessMask==VK_ACCESS_SHADER_READ_BIT);
+    if (n==2) assert(m[1].srcAccessMask==VK_ACCESS_SHADER_WRITE_BIT && m[1].dstAccessMask==VK_ACCESS_INDEX_READ_BIT);
+    barriers++;
+}
+static void check_barriers(VkCommandBuffer cb) {
+    VkMemoryBarrier m[2]={
+        {VK_STRUCTURE_TYPE_MEMORY_BARRIER,NULL,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT},
+        {VK_STRUCTURE_TYPE_MEMORY_BARRIER,NULL,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_INDEX_READ_BIT}
+    };
+    VkPipelineStageFlags stages=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    vkCmdPipelineBarrier(cb,stages,stages,0,2,m,0,NULL,0,NULL);
+    m[1]=m[0];
+    vkCmdPipelineBarrier(cb,stages,stages,0,2,m,0,NULL,0,NULL);
+    memset(m,0,sizeof m);
+    vk_dq_drain();
+    assert(barriers==2);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3);
     setenv("DM_VK_DQ_RETIRE", argv[2], 1);
     int mode = atoi(argv[1]); main_thr = pthread_self();
     setenv("DM_VK_MT_REPLAY", argv[1], 1);
     vkBeginCommandBuffer = m_begin; vkEndCommandBuffer = m_end; vkCmdDraw = m_draw; vkCmdBindDescriptorSets = m_bind; vkUpdateDescriptorSets = m_update; vkQueueSubmit = m_submit; vkQueuePresentKHR = m_present;
+    vkCmdPipelineBarrier = m_barrier;
     vk_dq_init(); vk_dq_replay_thread();
     assert(vkUpdateDescriptorSets == (mode >= 2 ? w_vkUpdateDescriptorSets : m_update));
     VkCommandBuffer A = H(VkCommandBuffer, 0xA0), Bc = H(VkCommandBuffer, 0xB0), C = H(VkCommandBuffer, 0xC0);
@@ -197,6 +223,8 @@ int main(int argc, char **argv) {
         vkBeginCommandBuffer(C, &bi); vkEndCommandBuffer(C); seen_ts = 1;
         vkQueueSubmit(H(VkQueue, 0x99), 1, &s7, VK_NULL_HANDLE); assert(!strcmp(evs, "BEQ") && nmain == 1);
     }
+
+    check_barriers(H(VkCommandBuffer,0xA0));
 
     // Straddle the 32-record boundary and drain short tails. Volumes exceed
     // the reduced test ring many times. The callback checks each copied value.

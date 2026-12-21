@@ -431,7 +431,10 @@ static void run_(const rec_hdr *h, int lb_prev, int *lb_now_p) {
                 dom = 0;
             }
             lcb = cb; la = *a; lsrc = ms; ldst = md; lep = ep; lb_now = 1; }
-        r_vkCmdPipelineBarrier(cb, use_src, use_dst, a->dep, a->nm, a->nm ? &nm : NULL, a->nb, a->nb ? b : NULL, a->ni, a->ni ? im : NULL); break; }
+        // Only a single global barrier can be narrowed above. A longer list
+        // must retain the complete owned array, not the local copy of m[0].
+        const VkMemoryBarrier *memory = a->nm > 1 ? m : a->nm ? &nm : NULL;
+        r_vkCmdPipelineBarrier(cb, use_src, use_dst, a->dep, a->nm, memory, a->nb, a->nb ? b : NULL, a->ni, a->ni ? im : NULL); break; }
     case OP_vkCmdCopyBuffer: { const a_copybuf *a = (const void *)p; r_vkCmdCopyBuffer(cb, a->s, a->d, a->n, (const VkBufferCopy *)(p + sizeof *a)); dom |= 8; break; }
     case OP_vkCmdCopyBufferToImage: { const a_b2i *a = (const void *)p; r_vkCmdCopyBufferToImage(cb, a->b, a->i, a->l, a->n, (const VkBufferImageCopy *)(p + sizeof *a)); dom |= 8; break; }
     case OP_vkCmdCopyImageToBuffer: { const a_i2b *a = (const void *)p; r_vkCmdCopyImageToBuffer(cb, a->i, a->l, a->b, a->n, (const VkBufferImageCopy *)(p + sizeof *a)); dom |= 8; break; }
@@ -594,6 +597,14 @@ static VKAPI_ATTR void VKAPI_CALL w_vkCmdPipelineBarrier(VkCommandBuffer cb, VkP
     for (uint32_t i = 0; i < nm; i++) if (m[i].pNext) goto direct;
     for (uint32_t i = 0; i < nb; i++) if (b[i].pNext) goto direct;
     for (uint32_t i = 0; i < ni; i++) if (im[i].pNext) goto direct;
+    // An identical list in one call describes the same dependency once.
+    // Keep distinct masks separate and never combine image layout transitions.
+    if (nm > 1 && !nb && !ni) {
+        uint32_t i = 1;
+        while (i < nm && m[i].srcAccessMask == m[0].srcAccessMask &&
+               m[i].dstAccessMask == m[0].dstAccessMask) ++i;
+        if (i == nm) nm = 1;
+    }
     { BEGIN(OP_vkCmdPipelineBarrier, a_barrier, ARR(VkMemoryBarrier, m, nm) + ARR(VkBufferMemoryBarrier, b, nb) + ARR(VkImageMemoryBarrier, im, ni));
       *a = (a_barrier){src, dst, dep, m ? nm : 0, b ? nb : 0, im ? ni : 0}; put(&at_, m, ARR(VkMemoryBarrier, m, nm)); put(&at_, b, ARR(VkBufferMemoryBarrier, b, nb)); put(&at_, im, ARR(VkImageMemoryBarrier, im, ni));
       rec_end(base_); return; }
