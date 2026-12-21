@@ -6945,10 +6945,31 @@ static int compute_warm_one(uint64_t key) {   // 1 made (or there already)
     pthread_mutex_lock(&g_cpipe_mu); if (!nvn_hm_get(&g_cpipes, ck)) nvn_hm_put(&g_cpipes, ck, p); else if (p != (void *)1) vkDestroyPipeline(V.dev, p, NULL); pthread_mutex_unlock(&g_cpipe_mu);
     return p != (void *)1;
 }
+// The ordinary background worker puts replacement upscalers last. Avoid
+// compiling unused alternatives during play, but keep any plain fallback
+// previously built by replay. Explicit cache preparation and dispatch are
+// unchanged. A first native fallback may still have to compile on demand.
+static int compute_warm_filter_upscalers(uint64_t *keys, int n, int late) {
+    if (late < 0 || late >= n) return n;
+    const char *defer = getenv("DM_VK_DEFER_UPSCALER_WARM");
+    if (!defer || atoi(defer) != 1) return n;
+    const char *native = getenv("DM_VK_UPSCALER_NATIVE");
+    if (native && atoi(native)) return n;
+
+    int keep = late;
+    pthread_mutex_lock(&g_cmet_mu);
+    if (!g_cmet_loaded) cmet_load(NULL, 0);
+    for (int i = late; i < n; i++)
+        if (nvn_hm_get(&g_cmet, &keys[i])) keys[keep++] = keys[i];
+    pthread_mutex_unlock(&g_cmet_mu);
+    VKLOG("compute warm: deferred %d replacement upscalers, retained %d recorded fallbacks", n - keep, keep - late);
+    return keep;
+}
 static void *compute_warm(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk compute warm"); setpriority(PRIO_PROCESS, 0, 10);
     if (g_warm_cs) { VKLOG("compute pipelines made ahead: by the warm-up"); return NULL; }   // (its list has them, in its order)
     static uint64_t keys[4096]; int late = 0, n = compute_warm_keys(keys, 4096, &late), made = 0; uint64_t t0 = tick();
+    n = compute_warm_filter_upscalers(keys, n, late);
     for (int i = 0; i < n; i++) made += compute_warm_one(keys[i]);
     if (n >= 0) VKLOG("compute pipelines made ahead: %d of %d compute shaders in %.0f ms", made, n, (tick() - t0) / 1e6);
     return NULL;
