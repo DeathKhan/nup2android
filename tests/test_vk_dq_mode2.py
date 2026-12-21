@@ -116,8 +116,17 @@ static void producer_cycle(int k, int i) {   // one command buffer of the stress
 }
 static void *producer(void *arg) { int k = (int)(intptr_t)arg; for (int i = 0; i < NI; i++) producer_cycle(k, i); return NULL; }
 
+static uint32_t delivered;
+static void consume(VkCommandBuffer cb, const void *arg) {
+    const uint32_t *v = arg;
+    assert(cb == H(VkCommandBuffer, 0xA0) && *v == delivered);
+    delivered++;
+}
+
 int main(int argc, char **argv) {
-    (void)argc; int mode = atoi(argv[1]); main_thr = pthread_self();
+    assert(argc == 3);
+    setenv("DM_VK_DQ_RETIRE", argv[2], 1);
+    int mode = atoi(argv[1]); main_thr = pthread_self();
     setenv("DM_VK_MT_REPLAY", argv[1], 1);
     vkBeginCommandBuffer = m_begin; vkEndCommandBuffer = m_end; vkCmdDraw = m_draw; vkCmdBindDescriptorSets = m_bind; vkUpdateDescriptorSets = m_update; vkQueueSubmit = m_submit; vkQueuePresentKHR = m_present;
     vk_dq_init(); vk_dq_replay_thread();
@@ -189,6 +198,20 @@ int main(int argc, char **argv) {
         vkQueueSubmit(H(VkQueue, 0x99), 1, &s7, VK_NULL_HANDLE); assert(!strcmp(evs, "BEQ") && nmain == 1);
     }
 
+    // Straddle the 32-record boundary and drain short tails. Volumes exceed
+    // the reduced test ring many times. The callback checks each copied value.
+    assert(g_retire == atoi(argv[2]));
+    const int sizes[] = {1, 31, 32, 33, 4097};
+    uint32_t sent = 0;
+    for (unsigned i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+        for (int j = 0; j < sizes[i]; j++) {
+            uint32_t v = sent++;
+            vk_dq_call(H(VkCommandBuffer, 0xA0), consume, &v, sizeof v);
+        }
+        vk_dq_drain();
+        assert(delivered == sent && atomic_load(&g_rd) == g_w);
+    }
+
     // 7. two producers at once, 400 command buffers each: each keeps its order (begin, its set written, bound, drawn, ended, submitted)
     vk_dq_drain(); stress = 1; int base = atomic_load(&nsub);
     pthread_t t[NP]; for (int k = 0; k < NP; k++) assert(!pthread_create(&t[k], NULL, producer, (void *)(intptr_t)k));
@@ -207,6 +230,7 @@ class DeferredQueueMode2(unittest.TestCase):
     @unittest.skipUnless(host_cc.sanitizers(), 'a host C compiler with ASan and UBSan is required')
     def test_recorder_begins_ends_submits_and_writes_sets(self):
         src = DQ.read_text(encoding='utf-8')
+        src = src.replace('RING = 32 << 20', 'RING = 32 << 10')
         lists = src[src.index('#define DQ_CMDS'):src.index('#define DQ_REAL')]
         names = sorted(set(re.findall(r'X\((vk\w+)\)', lists)))
         self.assertIn('vkUpdateDescriptorSets', names)
@@ -223,8 +247,8 @@ class DeferredQueueMode2(unittest.TestCase):
             subprocess.run(['cc', '-std=gnu11', '-D_GNU_SOURCE', '-Wall', '-Wextra', '-Wno-unused-function', '-Wno-missing-field-initializers', '-Werror', '-g',
                             '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined', '-I' + str(ROOT / 'nxnative/dm/third_party/vulkan-headers/include'),
                             str(d / 'check.c'), '-o', str(exe), '-lpthread'], check=True)
-            for mode in ('1', '2'):
-                r = subprocess.run([str(exe), mode], capture_output=True, text=True, timeout=60)
+            for mode, retire in [('1', '0'), ('2', '0'), ('1', '1'), ('2', '1')]:
+                r = subprocess.run([str(exe), mode, retire], capture_output=True, text=True, timeout=60)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn(f'mode {mode} ok', r.stdout)
                 self.assertIn('two-stage replay per frame', r.stderr)

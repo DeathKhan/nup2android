@@ -501,6 +501,27 @@ static void run_(const rec_hdr *h, int lb_prev, int *lb_now_p) {
     }
 }
 #undef lb_now
+// DM_VK_DQ_RETIRE=1 publishes progress less often for short draw records.
+// Never extend a batch past the acquired snapshot. Always release its tail,
+// even a single record, before the recorder can sleep or signal a drain.
+// Keep the cursor current on both sides of submits, command-buffer boundaries
+// and wraps. Until the release, producers still treat the bytes as occupied.
+static int g_retire;
+static inline uint64_t retire_draws(uint64_t r, uint64_t pub) {
+    while (r != pub) {
+        const rec_hdr *h = (const rec_hdr *)(g_ring + r % RING);
+        unsigned left = dq_batched(h->op) ? 32 : 1;
+        for (;;) {
+            run(h);
+            r += h->size;
+            if (r == pub || !--left) break;
+            h = (const rec_hdr *)(g_ring + r % RING);
+            if (!dq_batched(h->op)) break;
+        }
+        atomic_store_explicit(&g_rd, r, memory_order_release);
+    }
+    return r;
+}
 static void *recorder_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk record"); uint64_t r = 0;
     { void dm_perf_recorder_thread(void) __attribute__((weak)); if (dm_perf_recorder_thread) dm_perf_recorder_thread(); }   // with the replay thread on the fast cores (DM_PIN_REPLAY)
@@ -521,7 +542,8 @@ static void *recorder_main(void *arg) {
                 atomic_store(&g_sleeping, 0); pthread_mutex_unlock(&g_mu);
             }
         }
-        while (r != pub) { const rec_hdr *h = (const rec_hdr *)(g_ring + r % RING); run(h); r += h->size; atomic_store_explicit(&g_rd, r, memory_order_release); }
+        if (g_retire) r = retire_draws(r, pub);
+        else while (r != pub) { const rec_hdr *h = (const rec_hdr *)(g_ring + r % RING); run(h); r += h->size; atomic_store_explicit(&g_rd, r, memory_order_release); }
         if (atomic_load(&g_draining)) { pthread_mutex_lock(&g_mu); pthread_cond_broadcast(&g_dcv); pthread_mutex_unlock(&g_mu); }
     }
     return NULL;
@@ -762,6 +784,9 @@ void vk_dq_report(unsigned frames) {
 
 void vk_dq_init(void) {   // vk_init, after the device's entry points are loaded
     const char *e = getenv("DM_VK_MT_REPLAY"); int m = e ? atoi(e) : 0; if (m <= 0) return; { const char *b = getenv("DM_VK_DQ_BATCH"); if (b && *b) g_batch = (uint32_t)strtoul(b, NULL, 10); }
+    const char *retire = getenv("DM_VK_DQ_RETIRE");
+    g_retire = retire && atoi(retire) == 1;
+    if (g_retire) VKLOG("DM_VK_DQ_RETIRE=1");
     pthread_spin_init(&g_pl, PTHREAD_PROCESS_PRIVATE);
     if (!(g_ring = malloc(RING))) { VKLOG("[RED] DM_VK_MT_REPLAY: no memory for the queue; recording on the replay thread"); return; }
     g_mode = m >= 2 ? 2 : 1;

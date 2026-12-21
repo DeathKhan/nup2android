@@ -48,6 +48,10 @@ python3 devtools/bench_profile.py run \
 python3 devtools/bench_profile.py restore
 ```
 
+## Recorder completion updates
+
+* `--env DM_VK_DQ_RETIRE=1` lets the recorder report completion once per group of up to 32 draw-related commands. It always reports the last completed record before sleeping and handles submissions and ring wraps individually. This option is off by default. Compare matched intervals with two-stage replay enabled. Check CPU time on both threads, drain waits and display pacing.
+
 ## Non-Negotiable Benchmarking Rules
 
 1. **Never touch daily-driver caches directly.** Always use `devtools/bench_profile.py` (which atomically `mv`s `vk_pipeline_cache.bin`, `vk_gpl_warm.done`, `vk_gpl_warm.at`, `vk_compute_fill.done`, and `env.txt` into `.bench_daily_stash/` and restores them unconditionally in a `finally:` block).
