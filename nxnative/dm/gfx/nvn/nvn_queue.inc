@@ -523,6 +523,28 @@ static const uint8_t *nq_prime(const uint8_t *entry, int ahead) {
     for (int i = 0; i < ahead && entry; ++i) entry = nq_hint_piece(entry);
     return entry;
 }
+// Layout records include the header. Compare every byte, even padding. The
+// source can be 8-byte aligned, so use memcpy for the unaligned vector loads.
+static inline int nq_layout_equal(const uint8_t *a, const uint8_t *b, size_t n) {
+#if defined(__aarch64__) || defined(NQ_TEST_LAYOUT_VECTOR)
+    if (n == 80 || n == 144) {
+        typedef uint64_t pair64 __attribute__((vector_size(16)));
+        pair64 x, y, diff = {0, 0};
+        for (unsigned i = 0; i < 80; i += 16) {
+            memcpy(&x, a + i, 16);
+            memcpy(&y, b + i, 16);
+            diff |= x ^ y;
+        }
+        if (n == 144) for (unsigned i = 80; i < 144; i += 16) {
+            memcpy(&x, a + i, 16);
+            memcpy(&y, b + i, 16);
+            diff |= x ^ y;
+        }
+        return !(diff[0] | diff[1]);
+    }
+#endif
+    return !memcmp(a, b, n);
+}
 // A handle is the recording's control list (nvn_obj.h ctl_e): its pieces of records, its links to more control memory. Calls were copied in when they were recorded
 static void nq_flatten(nq_job *j,const uint8_t *list) {
     // Only compare immutable source records within this handle. Vulkan replaces
@@ -553,7 +575,7 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
             if(h.size<8 || h.size&7 || h.size>(size_t)(pe-p)) die("NVN command list %p: record {op %u, size %u} at %p, %zu bytes into its piece of %zu at %p",(const void *)list,h.op,h.size,(const void *)p,(size_t)(p-ctl_addr(v)),ctl_chunk_bytes(v),(const void *)ctl_addr(v));
             if (layout && (h.op == OP_BIND_VATTR || h.op == OP_BIND_VSTREAM)) {
                 unsigned slot = h.op == OP_BIND_VSTREAM;
-                if (sizes[slot] == h.size && !memcmp(last[slot], p, h.size)) {
+                if (sizes[slot] == h.size && nq_layout_equal(last[slot], p, h.size)) {
                     if (p != start) nq_span(j, start, (size_t)(p - start));
                     p += h.size;
                     start = p;

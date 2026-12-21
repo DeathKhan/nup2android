@@ -112,6 +112,7 @@ uint64_t mtl_present(const tex_t *t,double period,const int crop[4]) { (void)per
 void mtl_present_wait(uint64_t t) { assert(t==77); }
 // hle_nvn.c expands a compact record (nxnative f02d0474c); this scheduler test records canonical ones only, so an expansion would be a harness error
 static size_t rec_expand(const uint8_t *rec,uint8_t *out) { (void)rec;(void)out; fprintf(stderr,"unexpected compact record\n"); abort(); }
+#define NQ_TEST_LAYOUT_VECTOR 1
 #include "nvn_queue.inc"
 
 HOST_SIGNAL
@@ -214,6 +215,20 @@ static void check_copies(void) {
  assert(!nq_plain((op_hdr){OPC_DRAW,32}) && !nq_plain((op_hdr){OP_FENCE_SYNC,16}));
 }
 static void check_layout(void) {
+ // Exercise the exact vector lengths and their neighbors with an unaligned
+ // start and an allocation ending immediately after the final byte.
+ for (size_t len=72;len<=152;len+=8) {
+  uint8_t *left=malloc(len+8), *right=malloc(len+8);
+  assert(left && right);
+  for (size_t i=8;i<len+8;i++) left[i]=right[i]=(uint8_t)i;
+  assert(nq_layout_equal(left+8,right+8,len));
+  for (size_t i=8;i<len+8;i++) {
+   right[i]^=0x80;
+   assert(!nq_layout_equal(left+8,right+8,len));
+   right[i]^=0x80;
+  }
+  free(left);free(right);
+ }
  // Identical writes across pieces and links disappear. Equal sizes with
  // different data, partial stream updates and the bind after a cut survive.
  commands base={0}, changed={0}, tail={0}, draw={0};
