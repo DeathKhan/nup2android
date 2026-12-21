@@ -10,6 +10,7 @@
 #include "gfx_vk_mesh_precision.h"
 #include "spv_gmcache.h"   // raw global memory helpers keep their last entry's range and delta in private words (droidplay #416)
 #include "spv_fsum.h"
+#include "spv_gs_u16.h"
 #include "spv_pack96.h"
 #include "spv_ro_ubo.h"   // float atomic adds to one word summed across the subgroup first, one invocation adding (droidplay 6bbfcc20)
 #include "spv_cdim.h"   // whether a compute shader reads its group counts from c0 (droidplay 6bbfcc20)
@@ -910,6 +911,17 @@ static vkshader_t *vk_shader_q(uint64_t key, int stage, int quiet) {
               free(w); w = r; nw = rn; VKLOG("shader %016llx: replaced by %s (%u words)", (unsigned long long)key, rp, rn);
           } else { free(r); VKLOG("[RED] shader %016llx: %s is not SPIR-V; the bundle's code stays", (unsigned long long)key, rp); }
           fclose(rf); } }
+    // Run after the subgroup fallback. Keep the transformed base module for
+    // every variant, and never reinterpret an external replacement shader.
+    if (stage == 2 && V.gs_u16 && !s->gs_claim_invocations && !getenv("DM_VK_SPV_REPLACE")) {
+        uint32_t *half = NULL;
+        size_t words = spv_gs_u16(w, nw, &half);
+        if (words) {
+            VKLOG("shader %016llx: native aligned GS halfword stores (%u to %zu words)",
+                  (unsigned long long)key, (unsigned)nw, words);
+            free(w); w = half; nw = (uint32_t)words;
+        }
+    }
     spv_io_locs(w, nw, &s->in_locs, &s->out_locs);
     if (stage == 5) {   // whether it may read its group counts from c0 (the game's c0 and the driver segment: +4 and +0x200, dispatch); unsure counts as reading
         static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_IND_CDIM"); on = !(e && *e == '0'); if (!on) VKLOG("DM_VK_IND_CDIM=0: every indirect dispatch copies its group counts into its c0"); }

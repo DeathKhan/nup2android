@@ -672,6 +672,10 @@ void vk_init(void) {
     VkPhysicalDeviceVulkan11Features f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12};
     VkPhysicalDeviceFeatures2 ff = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, v12 ? (void *)&f11 : xs};
     vkGetPhysicalDeviceFeatures2(V.pd, &ff);
+    // This feature chain is also passed to vkCreateDevice. Never select a
+    // halfword store on a device where we did not enable the storage feature.
+    const char *gs_u16 = getenv("DM_SPV_GS_U16");
+    V.gs_u16 = v12 && f11.storageBuffer16BitAccess && gs_u16 && !strcmp(gs_u16, "1");
     if (v12) g_uab = f12.descriptorBindingSampledImageUpdateAfterBind && f12.descriptorBindingSampledImageUpdateAfterBind && f12.descriptorBindingPartiallyBound ? 1 + (f12.descriptorBindingStorageImageUpdateAfterBind && f12.descriptorBindingUniformTexelBufferUpdateAfterBind && f12.descriptorBindingStorageTexelBufferUpdateAfterBind && f12.descriptorBindingStorageBufferUpdateAfterBind) : 0;   // (enabled below with the rest of the queried chain)
     // without timeline semaphores (Vulkan 1.1 drivers: the Adreno 618 / 619 of 2021, 512.530) each submission signals a fence of a ring instead (slots_init).
     // DM_VK_X_FENCES=1 (start-up): the fences on a device that has them; with DM_VK_X_BC_CPU=1 below, a device of today stands in for those drivers
