@@ -561,9 +561,34 @@ static int dq_batched(uint32_t op) {
 #define DIRECT(f, ...) do { vk_dq_drain(); g_dq_direct++; r_##f(__VA_ARGS__); } while (0)
 #define BEGIN(op, T, extra) uint8_t *base_ = rec_begin(op, cb, sizeof(T) + (extra)); if (!base_) goto direct; T *a = (T *)base_; uint8_t *at_ = base_ + sizeof(T)
 // A driver's own command (nx2android's Turnip: tu_x_fwmesh_draw) queued in order with the rest: fn(cb, a copy of the n bytes at arg). Made directly without the recorder
+// Recorder callbacks must use the unswapped entry points. Calling a wrapper
+// here would enqueue new work behind the draw being decoded.
+void vk_dq_raw_vertex(VkCommandBuffer cb, uint32_t binding, VkBuffer buffer, VkDeviceSize offset) {
+    r_vkCmdBindVertexBuffers(cb, binding, 1, &buffer, &offset);
+}
+void vk_dq_raw_indexed_indirect(VkCommandBuffer cb, VkBuffer ib, VkDeviceSize io, VkIndexType type,
+                                VkBuffer buffer, VkDeviceSize offset) {
+    if (ib) r_vkCmdBindIndexBuffer(cb, ib, io, type);
+    r_vkCmdDrawIndexedIndirect(cb, buffer, offset, 1, sizeof(VkDrawIndexedIndirectCommand));
+}
 void vk_dq_call(VkCommandBuffer cb, void (*fn)(VkCommandBuffer, const void *), const void *arg, uint32_t n) {
     if (!g_dq_swapped) { fn(cb, arg); return; }
     { BEGIN(OP_DQCALL, a_call, n); a->fn = fn; a->n = n; put(&at_, arg, n); rec_end(base_); return; } direct: vk_dq_drain(); g_dq_direct++; fn(cb, arg); }
+// Encode directly in an unpublished record. The writer is a bounded memory
+// copy only: rec_begin holds the producer lock until rec_end. Returning 0
+// leaves the caller responsible for the original full call (and any drain).
+int vk_dq_pack_call(VkCommandBuffer cb, void (*fn)(VkCommandBuffer, const void *),
+                    void (*write_arg)(void *, const void *), const void *arg, uint32_t n) {
+    if (!g_dq_swapped) return 0;
+    uint8_t *base = rec_begin(OP_DQCALL, cb, sizeof(a_call) + (size_t)n);
+    if (!base) return 0;
+    a_call *a = (a_call *)base;
+    a->fn = fn;
+    a->n = n;
+    write_arg(base + sizeof *a, arg);
+    rec_end(base);
+    return 1;
+}
 static VKAPI_ATTR void VKAPI_CALL w_vkCmdPipelineBarrier(VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst, VkDependencyFlags dep, uint32_t nm, const VkMemoryBarrier *m,
                                                          uint32_t nb, const VkBufferMemoryBarrier *b, uint32_t ni, const VkImageMemoryBarrier *im) {
     for (uint32_t i = 0; i < nm; i++) if (m[i].pNext) goto direct;

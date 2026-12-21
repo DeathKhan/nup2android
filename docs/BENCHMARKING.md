@@ -48,6 +48,11 @@ python3 devtools/bench_profile.py run \
 python3 devtools/bench_profile.py restore
 ```
 
+## Compact draw commands
+
+* `--env DM_VK_XDRAW_PACK=1` queues only live native draw bindings. It needs the native draw path and the recorder. The recorder reconstructs the original driver ABI. Unsupported records use the regular path. Mode 2 also checks a local encode/decode against the original draw before enqueueing and reports cumulative differences and payload bytes. Use mode 1 for timing.
+* `--env DM_VK_INDIRECT_LANE=1` combines eligible single indexed indirect draws with their uniform and buffer updates in one recorder command. GPU arguments stay in the original buffer. Multi-draw counts, mutable tables, tracing and unresolved bindings keep the regular path. Both options default to off.
+
 ## Recorder completion updates
 
 * `--env DM_VK_DQ_RETIRE=1` lets the recorder report completion once per group of up to 32 draw-related commands. It always reports the last completed record before sleeping and handles submissions and ring wraps individually. This option is off by default. Compare matched intervals with two-stage replay enabled. Check CPU time on both threads, drain waits and display pacing.

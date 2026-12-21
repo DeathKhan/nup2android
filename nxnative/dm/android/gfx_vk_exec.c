@@ -6510,15 +6510,148 @@ static void nat_replay_reset(void) {
 typedef struct { uint32_t size, n_sets; xubo_set u[3]; uint32_t n_vb, indexed; struct { VkBuffer buf; VkDeviceSize off; uint32_t binding, pad; } vb[4];
                  VkBuffer ib; VkDeviceSize ib_off; uint32_t index_type, count, instances, first; int32_t vertex_offset; uint32_t first_instance; } xdraw_t;   // (the driver's struct tu_x_draw)
 static void xdraw_call(VkCommandBuffer cb, const void *arg) { V.tu_x_draw(cb, arg); }
+// DM_VK_XDRAW_PACK: only occupied slots cross the thread boundary. No
+// references into producer memory or previous draws survive in this record.
+// The Turnip ABI stays fixed. Only fields below the live counts are read.
+static int g_xdraw_pack;
+enum { XDRAW_TAIL = sizeof(xdraw_t) - offsetof(xdraw_t, ib) };
+_Static_assert(offsetof(xdraw_t, u) == 8 && offsetof(xdraw_t, vb) - offsetof(xdraw_t, n_vb) == 8 &&
+               offsetof(xubo_set, e) == 8 && sizeof(xubo_e) == 16 &&
+               sizeof(xdraw_t) == 16 + XDRAW_TAIL + 3 * sizeof(xubo_set) + sizeof(((xdraw_t *)0)->vb),
+               "packed draw must cover the driver ABI exactly");
+static inline uint32_t xdraw_bytes(const xdraw_t *x) {
+    if (x->n_sets > 3 || x->n_vb > 4) return 0;
+    uint32_t bytes = 16 + XDRAW_TAIL + x->n_vb * sizeof x->vb[0];
+    for (uint32_t i = 0; i < x->n_sets; ++i) {
+        if (x->u[i].n > 16) return 0;
+        bytes += offsetof(xubo_set, e) + x->u[i].n * sizeof(xubo_e);
+    }
+    return bytes;
+}
+static void xdraw_encode(void *dst, const void *arg) {
+    const xdraw_t *x = arg;
+    uint8_t *p = dst;
+    memcpy(p, x, 8);
+    memcpy(p + 8, (const uint8_t *)x + offsetof(xdraw_t, n_vb), 8);
+    memcpy(p + 16, (const uint8_t *)x + offsetof(xdraw_t, ib), XDRAW_TAIL);
+    p += 16 + XDRAW_TAIL;
+    if (x->n_vb) {
+        size_t n = x->n_vb * sizeof x->vb[0];
+        memcpy(p, x->vb, n);
+        p += n;
+    }
+    for (uint32_t i = 0; i < x->n_sets; ++i) {
+        size_t n = offsetof(xubo_set, e) + x->u[i].n * sizeof(xubo_e);
+        memcpy(p, &x->u[i], n);
+        p += n;
+    }
+}
+static inline void xdraw_decode(xdraw_t *x, const void *arg) {
+    const uint8_t *p = arg;
+    memcpy(x, p, 8);
+    memcpy((uint8_t *)x + offsetof(xdraw_t, n_vb), p + 8, 8);
+    memcpy((uint8_t *)x + offsetof(xdraw_t, ib), p + 16, XDRAW_TAIL);
+    p += 16 + XDRAW_TAIL;
+    if (x->n_vb) {
+        size_t n = x->n_vb * sizeof x->vb[0];
+        memcpy(x->vb, p, n);
+        p += n;
+    }
+    for (uint32_t i = 0; i < x->n_sets; ++i) {
+        memcpy(&x->u[i], p, offsetof(xubo_set, e));
+        p += offsetof(xubo_set, e);
+        size_t n = x->u[i].n * sizeof(xubo_e);
+        memcpy(x->u[i].e, p, n);
+        p += n;
+    }
+}
+static void xdraw_packed_call(VkCommandBuffer cb, const void *arg) {
+    xdraw_t x;
+    xdraw_decode(&x, arg);
+    V.tu_x_draw(cb, &x);
+}
+static int xdraw_verify(const xdraw_t *x) {
+    uint8_t buf[sizeof *x];
+    xdraw_t copy;
+    xdraw_encode(buf, x);
+    xdraw_decode(&copy, buf);
+    if (memcmp(x, &copy, 8) || memcmp((const uint8_t *)x + offsetof(xdraw_t, n_vb), (const uint8_t *)&copy + offsetof(xdraw_t, n_vb), 8) ||
+        memcmp((const uint8_t *)x + offsetof(xdraw_t, ib), (const uint8_t *)&copy + offsetof(xdraw_t, ib), XDRAW_TAIL) ||
+        memcmp(x->vb, copy.vb, sizeof x->vb[0] * x->n_vb)) return 0;
+    for (uint32_t i = 0; i < x->n_sets; i++)
+        if (memcmp(&x->u[i], &copy.u[i], offsetof(xubo_set, e) + x->u[i].n * sizeof(xubo_e))) return 0;
+    return 1;
+}
+static int xdraw_queue(VkCommandBuffer cb, const xdraw_t *x) {
+    int vk_dq_pack_call(VkCommandBuffer, void (*)(VkCommandBuffer, const void *),
+                        void (*)(void *, const void *), const void *, uint32_t);
+    uint32_t n = xdraw_bytes(x);
+    if (!n || n >= sizeof *x) return 0;
+    if (g_xdraw_pack == 2) {
+        static uint64_t draws, bytes, differences, sets, entries, vb;
+        if (!xdraw_verify(x)) {
+            VKLOG("[RED] xdraw pack mismatch %llu", (unsigned long long)++differences);
+            return 0;
+        }
+        bytes += n; sets += x->n_sets; vb += x->n_vb;
+        for (uint32_t i = 0; i < x->n_sets; i++) entries += x->u[i].n;
+        if (!(++draws & 0x3ffff))
+            VKLOG("xdraw pack %llu verified, %llu differences, %.1f of %zu bytes, %.2f sets, %.2f UBOs, %.2f VBs",
+                  (unsigned long long)draws, (unsigned long long)differences, (double)bytes / draws, sizeof *x,
+                  (double)sets / draws, (double)entries / draws, (double)vb / draws);
+    }
+    return vk_dq_pack_call(cb, xdraw_packed_call, xdraw_encode, x, n);
+}
 static int g_lane = -1;
+static int g_lane_indirect;
+typedef struct { VkBuffer args; VkDeviceSize offset; } indirect_args;
+typedef struct { indirect_args args; const xdraw_t *draw; } indirect_source;
+static void indirect_encode(void *dst, const void *arg) {
+    const indirect_source *src = arg;
+    memcpy(dst, &src->args, sizeof src->args);
+    xdraw_encode((uint8_t *)dst + sizeof src->args, src->draw);
+}
+static void indirect_call(VkCommandBuffer cb, const void *arg) {
+    void vk_dq_raw_vertex(VkCommandBuffer, uint32_t, VkBuffer, VkDeviceSize);
+    void vk_dq_raw_indexed_indirect(VkCommandBuffer, VkBuffer, VkDeviceSize, VkIndexType, VkBuffer, VkDeviceSize);
+    indirect_args a;
+    memcpy(&a, arg, sizeof a);
+    xdraw_t x;
+    xdraw_decode(&x, (const uint8_t *)arg + sizeof a);
+    for (uint32_t i = 0; i < x.n_sets; ++i) xubo_call(cb, &x.u[i]);
+    for (uint32_t i = 0; i < x.n_vb; ++i)
+        vk_dq_raw_vertex(cb, x.vb[i].binding, x.vb[i].buf, x.vb[i].off);
+    vk_dq_raw_indexed_indirect(cb, x.ib, x.ib_off, (VkIndexType)x.index_type, a.args, a.offset);
+}
+static void indirect_queue(VkCommandBuffer cb, const indirect_source *src) {
+    int vk_dq_pack_call(VkCommandBuffer, void (*)(VkCommandBuffer, const void *),
+                        void (*)(void *, const void *), const void *, uint32_t);
+    uint32_t n = sizeof src->args + xdraw_bytes(src->draw);
+    if (!vk_dq_pack_call(cb, indirect_call, indirect_encode, src, n)) {
+        void vk_dq_call(VkCommandBuffer, void (*)(VkCommandBuffer, const void *), const void *, uint32_t);
+        uint8_t buf[sizeof(indirect_args) + sizeof(xdraw_t)];
+        indirect_encode(buf, src);
+        vk_dq_call(cb, indirect_call, buf, n);
+    }
+    static uint64_t draws;
+    if (!(++draws & 0x3ffff)) VKLOG("indirect lane %llu draws", (unsigned long long)draws);
+}
 static int lane_quiet(void) {
     return !dbg_draw() && !g_bis_on && g_bis_trace < 0 && !g_oi_vs && !g_oi_gs && !g_noatt_open && !g_pd_draw_mode && !g_pd_state && !g_pd_journal && pass_dump_fs_mode() != 1 && !g_ubolog_key &&
            !g_mrt_active && !g_tf_on && !g_light_diag_pending && g_x_tracepass < 0 && !g_x_nogs && !g_x_nskipvs && !atomic_load_explicit(&g_x_nskipfs, memory_order_relaxed) && !g_order_pending && !g_order_check && !g_tracing;
 }
-static int lane_draw(int prim, int indexed, uint32_t count, uint32_t instances, uint32_t first, int32_t base_vertex, uint32_t binst, uint64_t ibuf, int itype) {
+static int lane_draw(int prim, int indexed, uint32_t count, uint32_t instances, uint32_t first, int32_t base_vertex, uint32_t binst, uint64_t ibuf, int itype, uint64_t indirect) {
     void vk_dq_call(VkCommandBuffer, void (*)(VkCommandBuffer, const void *), const void *, uint32_t); uint32_t vk_pool_gen(void);
     if (g_lane < 0) { if (g_fd_mode < 0) fd_init(); const char *e = getenv("DM_VK_NATIVE_DRAW"); g_lane = V.tu_x_draw && g_fd_mode == 1 && !(e && *e == '0');
+        const char *ind = getenv("DM_VK_INDIRECT_LANE");
+        g_lane_indirect = ind && atoi(ind) == 1;
+        const char *pack = getenv("DM_VK_XDRAW_PACK");
+        g_xdraw_pack = pack ? atoi(pack) : 0;
+        if (g_xdraw_pack != 1 && g_xdraw_pack != 2) g_xdraw_pack = 0;
+        if (g_lane && g_xdraw_pack) VKLOG("DM_VK_XDRAW_PACK=%d", g_xdraw_pack);
         if (g_lane) VKLOG("draws that change only buffers go to the driver from their record (tu_x_draw; DM_VK_NATIVE_DRAW=0: through the full draw path)"); }
+    if (indirect && (!g_lane_indirect || !indexed || !vk_dq_active() || g_indirect_touch ||
+                     V.nat_on || g_nat_hint || g_fd.k.raster_discard || g_fd.tbl || g_fd.handle_table || g_fd.poolmask)) return 0;
     if (!g_lane || !g_fd.ok || prim == 7 || prim == DM_PRIM_MESH_TASKS || !lane_quiet()) return 0;
     uint32_t inst = instances ? instances : 1;
     if (count > (1u << 20) || inst > (1u << 16) || (indexed && itype != 1 && itype != 2)) return 0;   // (the unusual ones the full way logs or converts)
@@ -6565,6 +6698,13 @@ static int lane_draw(int prim, int indexed, uint32_t count, uint32_t instances, 
         if (g_bc.vb[bn] == buf && g_bc.vo[bn] == off) continue;
         if (x.n_vb == 4) { g_draw_binst = binst0; return 0; }
         x.vb[x.n_vb].buf = buf; x.vb[x.n_vb].off = off; x.vb[x.n_vb].binding = bn; x.vb[x.n_vb].pad = 0; x.n_vb++; }
+    indirect_source src;
+    if (indirect) {
+        // The GPU owns the arguments. Only resolve their backing, never fetch a count.
+        src.draw = &x;
+        if (!vk_buf_at(indirect, sizeof(VkDrawIndexedIndirectCommand), &src.args.args, &src.args.offset) ||
+            (src.args.offset & 3) || g_fd.pool != vk_pool_gen()) { g_draw_binst = binst0; return 0; }
+    }
     if (same == 2) { g_fstorage_attempted = 1; if (!fd_storage_plan_make(&storage_plan)) { g_draw_binst = binst0; return 0; } }
     // Resolve UBOs before admitting a table draw: lazy backing may change the
     // pool identity, and any such change must run canonical table preparation.
@@ -6579,11 +6719,16 @@ static int lane_draw(int prim, int indexed, uint32_t count, uint32_t instances, 
     if (same == 2) fd_storage_apply(cb, &storage_plan);
     if (!table_draw) { g_var_now = 0; x.n_sets = (uint32_t)xubo_sets(0, x.u); }
     for (uint32_t i = 0; i < x.n_vb; i++) { g_bc.vb[x.vb[i].binding] = x.vb[i].buf; g_bc.vo[x.vb[i].binding] = x.vb[i].off; }
+    int reuse_index = indirect && g_bc.ib == x.ib && g_bc.io == x.ib_off && g_bc.it == (VkIndexType)x.index_type;
     if (indexed) { g_bc.ib = x.ib; g_bc.io = x.ib_off; g_bc.it = (VkIndexType)x.index_type; }
     x.count = count; x.instances = inst; x.first = first; x.vertex_offset = base_vertex; x.first_instance = binst;
     g_cb_draws++; g_draw_i++; g_vkst.draws++; if (++g_pass_draws > g_vkst.max_pass_draws) g_vkst.max_pass_draws = g_pass_draws;
     if (!occ_done) vk_occ_draw();
-    vk_dq_call(cb, xdraw_call, &x, (uint32_t)sizeof x);
+    if (indirect) {
+        if (reuse_index) x.ib = VK_NULL_HANDLE;
+        indirect_queue(cb, &src);
+    } else if (!g_xdraw_pack || !xdraw_queue(cb, &x))
+        vk_dq_call(cb, xdraw_call, &x, (uint32_t)sizeof x);
     g_lane_n++; if (table_draw) g_table_native++;
     return 1;
 }
@@ -8515,12 +8660,14 @@ static void exec_ops(const uint8_t *p, const uint8_t *end) {
         case OP_PRIM_RESTART: S.prim_restart = ((const p_prim_restart *)a)->on; break;
         case OP_DRAW: { g_state_gen--; if (g_rc_skip || shadow_skips()) { g_nat_prev = 0; nat_replay_reset(); break; } p_draw t; const p_draw *d = draw_rec(a, h.size, &t); uint64_t d0 = g_vkst.draws;
             g_fstorage_attempted = 0;
-            if (d->ind || d->mdi_cnt || !lane_draw(d->prim, 0, (uint32_t)d->count, (uint32_t)d->instances, (uint32_t)d->first, 0, (uint32_t)d->base_instance, 0, -1)) draw(d);
+            if (d->ind || d->mdi_cnt || !lane_draw(d->prim, 0, (uint32_t)d->count, (uint32_t)d->instances, (uint32_t)d->first, 0, (uint32_t)d->base_instance, 0, -1, 0)) draw(d);
             g_nat_prev = g_vkst.draws == d0 + 1; nat_replay_reset();   /* (the next hint's packets suppose this record drew, and stand for the binds after it) */
             break; }
         case OP_DRAW_IDX: { g_state_gen--; if (g_rc_skip || shadow_skips()) { g_nat_prev = 0; nat_replay_reset(); break; } p_draw_idx t; const p_draw_idx *d = draw_idx_rec(a, h.size, &t); uint64_t d0 = g_vkst.draws;
             g_fstorage_attempted = 0;
-            if (d->ind || d->mdi_cnt || !lane_draw(d->prim, 1, (uint32_t)d->count, (uint32_t)d->instances, 0, d->base_vertex, (uint32_t)d->base_instance, d->ibuf, d->itype)) draw_idx(d);
+            if (d->mdi_cnt || !lane_draw(d->prim, 1, d->ind ? 0 : (uint32_t)d->count, d->ind ? 1 : (uint32_t)d->instances,
+                                           0, d->ind ? 0 : d->base_vertex, d->ind ? 0 : (uint32_t)d->base_instance,
+                                           d->ibuf, d->itype, d->ind)) draw_idx(d);
             g_nat_prev = g_vkst.draws == d0 + 1; nat_replay_reset();
             break; }
         case OP_DISPATCH: dispatch((const p_dispatch *)a); break;
