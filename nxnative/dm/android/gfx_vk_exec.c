@@ -2298,6 +2298,19 @@ void mtl_create_stats(uint64_t *lib, uint64_t *pso) { *lib = 0; *pso = __atomic_
 void mtl_create_ns(uint64_t *lib, uint64_t *pso) { *lib = 0; *pso = __atomic_load_n(&g_sync_pipe_ns, __ATOMIC_RELAXED); }
 static int g_replay_waits;   // the replay thread is building a pipeline or waiting for one (priority: prewarm_thread yields)
 static void predict_rest(const pkey *cur);
+static __thread unsigned t_gpl_new;
+void vk_pipeline_cache_save_after_miss(void);
+// A cold graphics library part can block replay for hundreds of milliseconds.
+// Save it on the same coalesced worker as a compute miss. A slow link or a
+// wait on another thread's cached part alone must not trigger serialization.
+static void graphics_miss_save(VkPipeline p, unsigned before, uint64_t ns) {
+    if (!p || p == (VkPipeline)1 || before == t_gpl_new || ns < 50000000ull) return;
+    const char *e = getenv("DM_VK_PCACHE_GFX_MISS_SAVE");
+    if (e && atoi(e)) {
+        VKLOG("graphics cache miss: %u new library parts on replay in %.1f ms", t_gpl_new - before, ns / 1e6);
+        vk_pipeline_cache_save_after_miss();
+    }
+}
 static VkPipeline graphics_pipeline(const pkey *k, VkPipelineLayout layout) {
     if (g_last_p && !memcmp(k, &g_last_k, sizeof *k)) return g_last_p == (void *)1 ? VK_NULL_HANDLE : g_last_p;
     // The pipelines of the last few hundred keys, in front of the locked map: materials alternate, so the one-entry memo above misses most draws and each miss
@@ -2321,9 +2334,11 @@ static VkPipeline graphics_pipeline(const pkey *k, VkPipelineLayout layout) {
     vkshader_t *stg[3] = {S.sh[0], S.sh[1], S.sh[2]};
     pipe_sibling(k);
     __atomic_add_fetch(&g_replay_waits, 1, __ATOMIC_RELAXED);   // (priority: the prewarm threads start no entry of their own meanwhile)
+    unsigned before = t_gpl_new;
     uint64_t tb = tick(); p = build_pipeline(k, layout, stg); tb = tick() - tb; if (g_prof_on) g_prof_ns[0] += tb; g_vkst.pipes_built++;
     __atomic_sub_fetch(&g_replay_waits, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_sync_pipes, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_sync_pipe_ns, tb, __ATOMIC_RELAXED);
+    graphics_miss_save(p, before, tb);
     if (tb > 50000000ull) VKLOG("pipeline built on the replay thread in %.0f ms (shaders %016llx %016llx %016llx; present %llu)", tb / 1e6, (unsigned long long)k->key[0], (unsigned long long)k->key[1], (unsigned long long)k->key[2], (unsigned long long)g_tex_frame);
     pthread_mutex_lock(&g_pipe_mu);
     VkPipeline had = nvn_hm_get(&g_pipes, k);
@@ -2582,7 +2597,7 @@ static __thread const char *t_warm_why; static __thread int t_warm_vr;   // the 
 // nothing to it, and each vk_pipeline_cache_changed it called started a save of the whole cache that holds the driver's cache lock for its length (Ocarina of Time,
 // 2026-11-27: 328 MB, 110-130 ms each, five saves of the same unchanged cache in one session, while the replay's links waited on that lock).
 // DM_VK_GPL_GEN_ALL=1 (start-up): every linked pipeline counts as a change, as before; DM_VK_GPL_LINK_CACHE=1: links go through the pipeline cache, as before
-static __thread unsigned t_gpl_new; static int g_gpl_gen_all = -1, g_gpl_link_cache = -1;
+static int g_gpl_gen_all = -1, g_gpl_link_cache = -1;
 static VkPipeline gpl_part(nvn_hmap *m, const void *key, int kind, VkGraphicsPipelineLibraryFlagsEXT what, VkGraphicsPipelineCreateInfo *ci) {
     if (!m) {   // (the warm pass: into the pipeline cache only)
         VkGraphicsPipelineLibraryCreateInfoEXT li = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT, ci->pNext, what}; ci->pNext = &li; ci->flags |= VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
@@ -6582,7 +6597,7 @@ static VkPipeline compute_build_f(vkshader_t *cs, uint64_t um, uint64_t im, VkPi
     int cache_hit = !r && (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) && (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT);
     if (!r && !cache_hit) vk_pipeline_cache_changed();
     if (!cache_hit && tcb > 15000000ull) { char tw[24] = ""; pthread_getname_np(pthread_self(), tw, sizeof tw);   // a compile where the replay waited: saved soon (DM_VK_PCACHE_MISS_SAVE)
-        if (!strcmp(tw, "nvn replay") || !strcmp(tw, "vk missed build")) { void vk_pipeline_cache_save_after_miss(void); vk_pipeline_cache_save_after_miss(); } }
+        if (!strcmp(tw, "nvn replay") || !strcmp(tw, "vk missed build")) vk_pipeline_cache_save_after_miss(); }
     { static _Atomic int nl; char tn[24] = ""; if (tcb > 15000000ull && atomic_fetch_add(&nl, 1) < 200) { pthread_getname_np(pthread_self(), tn, sizeof tn);
           VKLOG("%scompute pipeline %016llx (integer-texel views %#llx/%#llx, %u bytes of SPIR-V, stage %d) %s in %.0f ms on thread '%s'", (cache_hit || (strcmp(tn, "nvn replay") && strcmp(tn, "vk missed build"))) ? "" : "[RED] MISSED (not made ahead; the replay waited): ", (unsigned long long)cs->key, (unsigned long long)um, (unsigned long long)im, cs->nspv * 4, cs->stage, cache_hit ? "cache-hit (waited)" : "built", tcb / 1e6, tn); } }
     if (V.has_pstats && !r) VKLOG("pstats %p is compute shader %016llx, local %ux%ux%u", (void *)p, (unsigned long long)cs->key, cs->local[0], cs->local[1], cs->local[2]);
