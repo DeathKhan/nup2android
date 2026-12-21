@@ -48,13 +48,17 @@ typedef struct nq_node {
     tex_t texture; double period; int crop[4];
 } nq_node;
 static pthread_once_t nq_copy_once = PTHREAD_ONCE_INIT;
-static int nq_spans, nq_stats, nq_prefetch;
+static int nq_spans, nq_stats, nq_prefetch, nq_layout;
 static void nq_copy_init(void) {
     const char *e = getenv("DM_NVN_NQ_SPAN");
     nq_spans = e && atoi(e) == 1;
     e = getenv("DM_NVN_NQ_PREFETCH");
     long ahead = e ? strtol(e, NULL, 10) : 0;
     nq_prefetch = ahead > 64 ? 64 : ahead > 0 ? (int)ahead : 0;
+#ifdef __ANDROID__
+    e = getenv("DM_NVN_NQ_LAYOUT");
+    nq_layout = e && !strcmp(e, "2") ? 2 : e && !strcmp(e, "1");
+#endif
     e = getenv("DM_NVN_NQ_STATS");
     nq_stats = e && atoi(e) == 1;
 }
@@ -521,7 +525,14 @@ static const uint8_t *nq_prime(const uint8_t *entry, int ahead) {
 }
 // A handle is the recording's control list (nvn_obj.h ctl_e): its pieces of records, its links to more control memory. Calls were copied in when they were recorded
 static void nq_flatten(nq_job *j,const uint8_t *list) {
-    const int spans = nq_spans;
+    // Only compare immutable source records within this handle. Vulkan replaces
+    // the attribute array and updates a stream range. Repeating the exact same
+    // write to either is idempotent. Never infer equality from the source address.
+    int layout = nq_layout;
+    const int spans = nq_spans || layout;
+    const uint8_t *last[2] = {NULL, NULL};
+    unsigned sizes[2] = {0, 0};
+    unsigned elided = 0, saved = 0, misses = 0, pause = 0, pauses = 0;
     const uint8_t *future = nq_prime(list, nq_prefetch);
     for(const uint8_t *e=list;;) {
         uint64_t v; memcpy(&v,e,8); unsigned k=ctl_kind(v);
@@ -530,10 +541,37 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
         if (future) future = nq_hint_piece(future);
         e += 8;
         const uint8_t *p=ctl_addr(v),*pe=p+ctl_chunk_bytes(v);
+        // A later recording in the same submission can reuse a layout even
+        // when the first one did not. Restart with no remembered state.
+        if (pause && !--pause) {
+            layout = 1;
+            misses = 0;
+            sizes[0] = sizes[1] = 0;
+        }
         const uint8_t *start = p;
         while(p<pe) { op_hdr h; memcpy(&h,p,8);
             if(h.size<8 || h.size&7 || h.size>(size_t)(pe-p)) die("NVN command list %p: record {op %u, size %u} at %p, %zu bytes into its piece of %zu at %p",(const void *)list,h.op,h.size,(const void *)p,(size_t)(p-ctl_addr(v)),ctl_chunk_bytes(v),(const void *)ctl_addr(v));
+            if (layout && (h.op == OP_BIND_VATTR || h.op == OP_BIND_VSTREAM)) {
+                unsigned slot = h.op == OP_BIND_VSTREAM;
+                if (sizes[slot] == h.size && !memcmp(last[slot], p, h.size)) {
+                    if (p != start) nq_span(j, start, (size_t)(p - start));
+                    p += h.size;
+                    start = p;
+                    elided++;
+                    misses = 0;
+                    saved += h.size;
+                    continue;
+                }
+                last[slot] = p;
+                sizes[slot] = h.size;
+                // Bound comparisons in stretches of constantly changing layouts.
+                if (layout == 1 && ++misses == 64) { layout = 0; pause = 256; pauses++; }
+            }
+            // Keep packet hints adjacent to their original commands. Compact
+            // records can expand to layout writes. Cuts start a fresh node.
+            if (layout && h.op == OP_NATIVE_HINT) sizes[0] = sizes[1] = 0;
             if (!spans || !nq_plain(h)) {
+                sizes[0] = sizes[1] = 0;
                 if (spans && p != start) nq_span(j, start, (size_t)(p - start));
                 nq_record(j,p,h);
                 start = p + h.size;
@@ -541,8 +579,10 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
             p += h.size;
         }
         if (spans && start != pe) nq_span(j, start, (size_t)(pe - start));
-        if(v&CTL_LAST) return;
+        if(v&CTL_LAST) break;
     }
+    if (nq_layout && nq_stats && j->frame % 300 == 0 && (elided || sizes[0] || sizes[1] || pauses))
+        LOG("[nvn] queue layout frame %llu: omitted %u repeated writes, %u bytes, pauses %u", (unsigned long long)j->frame, elided, saved, pauses);
 }
 static void nq_enqueue(nq_queue *q,nq_job *j) {
     if(q->last) q->last->next=j; else q->first=j; q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++; pthread_cond_broadcast(&nq_cv);

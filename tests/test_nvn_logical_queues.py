@@ -213,8 +213,60 @@ static void check_copies(void) {
  assert(!nq_plain((op_hdr){OP_DRAW_IDX,32}) && !nq_plain((op_hdr){OP_BIND_UBO,24}));
  assert(!nq_plain((op_hdr){OPC_DRAW,32}) && !nq_plain((op_hdr){OP_FENCE_SYNC,16}));
 }
+static void check_layout(void) {
+ // Identical writes across pieces and links disappear. Equal sizes with
+ // different data, partial stream updates and the bind after a cut survive.
+ commands base={0}, changed={0}, tail={0}, draw={0};
+ p_bind_vattr a={.n=2,.st={7,9}};
+ p_bind_vstream b={.n=2}; b.st[1].stride=32;
+ emit(&base,OP_BIND_VATTR,&a,16); emit(&base,OP_BIND_VSTREAM,&b,24);
+ a.st[1]=11; emit(&changed,OP_BIND_VATTR,&a,16);
+ b.n=1; emit(&changed,OP_BIND_VSTREAM,&b,16);
+ uint64_t args[6]={0}; emit(&draw,OP_DRAW_IDX,args,sizeof args);
+ static uint32_t word;
+ event(&tail,OP_WAIT_EVENT,&word,3);
+ uint64_t next[]={ctl_e(CTL_CHUNK,base.bytes,base.n),ctl_e(CTL_CHUNK,draw.bytes,draw.n),
+     ctl_e(CTL_CHUNK,changed.bytes,changed.n),ctl_e(CTL_CHUNK,base.bytes,base.n),
+     ctl_e(CTL_CHUNK,tail.bytes,tail.n),ctl_e(CTL_CHUNK,base.bytes,base.n)|CTL_LAST};
+ uint64_t first[]={ctl_e(CTL_CHUNK,base.bytes,base.n),ctl_e(CTL_CHUNK,draw.bytes,draw.n),ctl_e(CTL_LINK,next,0)};
+ int old=nq_layout; nq_layout=1;
+ nq_job j={0}; nq_flatten(&j,(const void *)first); nq_end(&j);
+ nq_layout=old;
+ nq_node *n=j.first;
+ size_t off=0;
+ commands *want[]={&base,&draw,&draw,&changed,&base};
+ for(unsigned i=0;i<5;i++){
+   assert(off+want[i]->n<=n->length && !memcmp(n->bytes+off,want[i]->bytes,want[i]->n));
+   off+=want[i]->n;
+ }
+ assert(n->length==off+8 && n->next->kind==NQ_EVENT && n->next->next==j.last);
+ assert(j.last->length==base.n+8 && !memcmp(j.last->bytes,base.bytes,base.n));
+ while(n){nq_node *after=n->next;free(n->bytes);free(n);n=after;}
+ // First 64 writes differ. During the pause the game changes the binding
+ // back. The first write on resumption must survive, the next may disappear.
+ uint64_t pieces[321];
+ for(unsigned i=0;i<321;i++){
+   commands *v=(i<64 ? i%2 : i>=319) ? &changed : &base;
+   pieces[i]=ctl_e(CTL_CHUNK,v->bytes,24);
+ }
+ pieces[320]|=CTL_LAST;
+ nq_job later={0};
+ nq_layout=1; nq_flatten(&later,(const void *)pieces); nq_end(&later); nq_layout=old;
+ assert(later.first==later.last && later.first->length==320*24+8);
+ for(unsigned i=0;i<320;i++)assert(!memcmp(later.first->bytes+i*24,ctl_addr(pieces[i]),24));
+ free(later.first->bytes);free(later.first);
+ // The continuous mode remembers all the changing writes, including the
+ // first one in the pause above. Only the adjacent identical ones disappear.
+ nq_job full={0};
+ nq_layout=2; nq_flatten(&full,(const void *)pieces); nq_end(&full); nq_layout=old;
+ assert(full.first==full.last && full.first->length==66*24+8);
+ for(unsigned i=0;i<65;i++)assert(!memcmp(full.first->bytes+i*24,ctl_addr(pieces[i]),24));
+ assert(!memcmp(full.first->bytes+65*24,changed.bytes,24));
+ free(full.first->bytes);free(full.first);
+}
+
 int main(void) {
- check_copies();check_lookahead();
+ check_copies();check_layout();check_lookahead();
  atomic_store(&frame_now,3);
  // Disabled hooks preserve physical ticket representation and release-ordered stores.
  uint32_t word=0;nvn_event_publish(&word,0,4);nvn_event_publish_gpu(&word,1,2,99);assert(word==6);
