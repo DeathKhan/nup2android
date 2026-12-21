@@ -22,15 +22,28 @@ class PartPace(unittest.TestCase):
         exe=(ROOT/'nxnative/dm/android/gfx_vk_exec.c').read_text(encoding='utf-8')
         self.assertIn('static int g_pace; static uint64_t g_sub_d0, g_sub_hist[8]; static unsigned g_sub_hn;',exe)
         pace=function(exe,'static uint64_t part_pace(uint64_t floor)')
+        target=function(exe,'static inline uint64_t pass_split_target(void)')
         code=r"""
 #include <assert.h>
 #include <stdint.h>
 static struct { uint64_t draws; } g_vkst;
+static int g_split_gs_depth;
+static struct { int daspect; struct { int dt,dw; } ds; const void *sh[3]; } S;
+static int g_psplit;
 static int parts_left;
 static int vk_cmd_parts_left(void){return parts_left;}
 static int g_pace; static uint64_t g_sub_d0, g_sub_hist[8]; static unsigned g_sub_hn;
-"""+pace+r"""
+"""+target+pace+r"""
 int main(void){
+ for (unsigned mask=0;mask<32;mask++) {
+     g_psplit=1024;
+     g_split_gs_depth=mask&1; S.daspect=mask&2; S.ds.dt=mask&4; S.ds.dw=mask&8; S.sh[2]=(mask&16)?&S:0;
+     assert(pass_split_target()==((mask==31)?2048:1024));
+ }
+ g_split_gs_depth=1; S.daspect=S.ds.dt=1; S.ds.dw=1; S.sh[2]=&S;
+ g_psplit=2147483647;
+ assert(pass_split_target()==4294967294ULL);
+ g_split_gs_depth=0;
  (void)g_sub_hn;
  g_pace=0;parts_left=31;g_sub_hist[0]=12000;assert(part_pace(128)==128);           /* off: the fixed threshold */
  g_pace=1;assert(part_pace(128)==12000/32);                                        /* 12,000 draws over 31 parts and the commit's */

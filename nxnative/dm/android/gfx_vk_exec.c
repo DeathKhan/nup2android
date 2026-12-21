@@ -86,6 +86,7 @@ static const char *qcwa_env(const char *k) {
     return NULL;
 }
 static int g_cb_draws;   // draws in the command buffer being recorded (vk_cmd_split after DM_VK_CB_DRAWS draws, 0 = never)
+static int g_split_gs_depth;
 static int g_psplit, g_psplit_depth, g_psplit_now, g_ord_parts, g_setsplit;   // DM_VK_PASS_SPLIT / _DEPTH (prepare_draw); g_psplit_now: the pass being begun goes on with the one just ended (begin_pass cuts before it);
                                                                     // g_ord_parts: ordinary DM_VK_CB_DRAWS cuts in this submission, kept to the old 15 (MAIN_CBS was 16): the extra parts are for pass splits
 static int g_var_now;   // the bisection's change for the draw being recorded (see g_bis_var)
@@ -613,6 +614,7 @@ static void x_read(void) { { extern void vk_tsg_poll(void) __attribute__((weak))
       if (!key) func = 0;
       if (key != g_depth_func_fs || func != g_depth_func) { g_depth_func_fs = key; g_depth_func = func; VKLOG("depth function diagnostic: %016llx func %d (depth enable/write unchanged)", (unsigned long long)key, func); } }
     g_lrz_touch = (e = qcwa_env("DM_VK_LRZ_TOUCH")) ? atoi(e) : !V.turnip; if (g_lrz_touch == 1) g_lrz_touch = LRZ_ALL;   /* 0 none, 1 all, else LRZ_* bits */ g_fdz = (e = qcwa_env("DM_VK_FDZ")) ? atoi(e) != 0 : !V.turnip; g_xfb_on = !((e = getenv("DM_VK_XFB")) && !atoi(e));
+    g_split_gs_depth = (e = getenv("DM_VK_PASS_SPLIT_GS_DEPTH")) && !strcmp(e, "1");
     g_pace = !((e = getenv("DM_VK_PART_PACE")) && !atoi(e)); g_psplit = (e = getenv("DM_VK_PASS_SPLIT")) ? atoi(e) : 0; g_setsplit = (e = getenv("DM_VK_SETSPLIT")) && atoi(e); g_x_inflkeep = (e = getenv("DM_VK_UBD_KEEP")) && atoi(e); { extern int g_bar_dedup; g_bar_dedup = !((e = getenv("DM_VK_BAR_DEDUP")) && !atoi(e)); } { extern int g_memo_log; g_memo_log = !((e = getenv("DM_VK_MEMO_LOG")) && !atoi(e)); } { extern int g_gpl_dyn_memo; g_gpl_dyn_memo = !((e = getenv("DM_VK_GPL_DYN_MEMO")) && !atoi(e)); } g_ubd_heap = !((e = getenv("DM_VK_UBD_HEAP")) && !atoi(e)); g_pool_slots = !((e = getenv("DM_VK_POOL_SLOTS")) && !atoi(e)); g_psplit_depth = (e = getenv("DM_VK_PASS_SPLIT_DEPTH")) && atoi(e);
     g_x_rdkeep = (e = getenv("DM_VK_X_RDKEEP")) && atoi(e); g_vbound = !((e = getenv("DM_VK_VBOUND")) && !atoi(e)); g_x_logfs = (e = getenv("DM_VK_LOG_FS")) ? strtoull(e, NULL, 16) : 0; g_x_flatfs = 0; if ((e = getenv("DM_VK_X_FLAT_FS")) && *e) { char *nx; g_x_flatfs = strtoull(e, &nx, 16); g_x_flatfs_mode = *nx == ':' ? (int)strtol(nx + 1, NULL, 0) : 7; }
     g_x_cutfs = (e = getenv("DM_VK_X_CUT_AFTER_FS")) ? strtoull(e, NULL, 16) : 0;
@@ -1437,6 +1439,15 @@ static uint64_t part_pace(uint64_t floor) {
     if (left < 1 || est <= done) return floor;
     uint64_t per = (est - done) / (uint64_t)(left + 1);   // (the commit sends the last part)
     return per > floor ? per : floor;
+}
+// Reduce restarts in long depth-writing geometry-shader runs. Both the
+// native lane and ordinary draw path must use the same threshold.
+// The decision is per draw. The next state change can restore the base limit.
+static inline uint64_t pass_split_target(void) {
+    uint64_t target = (uint64_t)g_psplit;
+    if (g_split_gs_depth && S.daspect && S.ds.dt && S.ds.dw && S.sh[2])
+        target *= 2;
+    return target;
 }
 static int pass_cut(int interior, uint64_t *cuts) {
     if (!interior && g_ord_parts >= 15) { vk_cmd_split_refused(0); return 0; }
@@ -5511,7 +5522,7 @@ static int prepare_draw(int prim, int indexed) {
     // depth buffer begun in an earlier command buffer meets Adreno's stale LRZ (begin_pass). DM_VK_PASS_SPLIT_DEPTH=1 (live, A/B) splits those too, with begin_pass's
     // write-back of a depth texel (lrz_touch) before the second part. The pipeline, dynamic state, sets and buffers are bound again (vk_end_pass, g_cmd_gen); deferred
     // uniform updates stay deferred (the draws read their shadows), as at any cut. Only while vk_cmd_split can still begin a part: otherwise the pass would be cut for nothing
-    if (g_psplit > 0 && g_x_cbdraws > 0 && S.pass_open == 1 && g_pass_draws >= (uint64_t)g_psplit && (uint64_t)g_cb_draws >= part_pace((uint64_t)g_psplit) && !S.rast_discard && (!S.daspect || g_psplit_depth)) {
+    if (g_psplit > 0 && g_x_cbdraws > 0 && S.pass_open == 1 && g_pass_draws >= pass_split_target() && (uint64_t)g_cb_draws >= part_pace(pass_split_target()) && !S.rast_discard && (!S.daspect || g_psplit_depth)) {
         if (vk_cmd_parts_left() > 0) { { static int n; if (n++ < 3) VKLOG("pass split: pass %d (%ux%u) after %llu draws, depth %d", g_sub_pass - 1, S.pass_w, S.pass_h, (unsigned long long)g_pass_draws, S.dfmt); }
             vk_end_pass(); g_psplit_now = 1; } else vk_cmd_split_refused(1); }
     else if (g_psplit > 0 && S.pass_open == 1 && g_pass_draws == (uint64_t)g_psplit && S.daspect && !g_psplit_depth) { static int n; if (n++ < 3) VKLOG("pass split: pass %d (%ux%u) has depth (format %d): not split", g_sub_pass - 1, S.pass_w, S.pass_h, S.dfmt); }
@@ -6687,7 +6698,7 @@ static int lane_draw(int prim, int indexed, uint32_t count, uint32_t instances, 
     uint32_t inst = instances ? instances : 1;
     if (count > (1u << 20) || inst > (1u << 16) || (indexed && itype != 1 && itype != 2)) return 0;   // (the unusual ones the full way logs or converts)
     // the draw at which the pass would be split or the command buffer cut (prepare_draw, DM_VK_PASS_SPLIT): the full way's
-    if (g_psplit > 0 && g_x_cbdraws > 0 && g_pass_draws >= (uint64_t)g_psplit && (uint64_t)(g_cb_draws + 1) >= part_pace((uint64_t)g_psplit) && (!S.daspect || g_psplit_depth) && vk_cmd_parts_left() > 0) return 0;   // (no part left to begin: the full way would not split either, and every later draw of the frame would be refused here)
+    if (g_psplit > 0 && g_x_cbdraws > 0 && g_pass_draws >= pass_split_target() && (uint64_t)g_cb_draws + 1 >= part_pace(pass_split_target()) && (!S.daspect || g_psplit_depth) && vk_cmd_parts_left() > 0) return 0;   // (no part left to begin: the full way would not split either, and every later draw of the frame would be refused here)
     uint32_t binst0 = g_draw_binst; g_draw_binst = binst;
     int same = fd_same(prim, indexed, 0); fd_storage_plan storage_plan;
     if (!same || (same == 2 && g_fast_storage != 1)) { g_draw_binst = binst0; return 0; }
