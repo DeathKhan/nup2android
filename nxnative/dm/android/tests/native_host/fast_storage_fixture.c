@@ -183,7 +183,11 @@ static void check_oracle(fd_storage_plan *plan,int checked){
 }
 static void success(int stages){
  setup(stages);change(0);if(stages==3)change(2);assert(fd_same(4,1,0)==2);
- fd_storage_plan p;assert(fd_storage_plan_make(&p));assert(!bound_sets);
+ // Reusing a nonzero plan must initialize every live field without clearing
+ // the unused offset tail. The oracle below checks the full active prefix.
+ fd_storage_plan p;memset(&p,0xa5,sizeof p);
+ assert(fd_storage_plan_make(&p));assert(!bound_sets);
+ for(size_t i=g_fd.ndofs;i<sizeof p.dofs/sizeof p.dofs[0];i++)assert(p.dofs[i]==0xa5a5a5a5u);
  assert(p.stages==(stages==3?5u:1u));assert(p.lo==1&&p.hi==(stages==3?3:1));
  check_oracle(&p,0);fd_storage_apply(NULL,&p);
  assert(bound_sets==1&&last_bind.first==1&&last_bind.nsets==(unsigned)p.hi);
