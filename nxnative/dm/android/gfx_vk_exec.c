@@ -6519,14 +6519,17 @@ _Static_assert(offsetof(xdraw_t, u) == 8 && offsetof(xdraw_t, vb) - offsetof(xdr
                offsetof(xubo_set, e) == 8 && sizeof(xubo_e) == 16 &&
                sizeof(xdraw_t) == 16 + XDRAW_TAIL + 3 * sizeof(xubo_set) + sizeof(((xdraw_t *)0)->vb),
                "packed draw must cover the driver ABI exactly");
-static inline uint32_t xdraw_bytes(const xdraw_t *x) {
+static inline uint32_t xdraw_record_bytes(const xdraw_t *x, uint32_t header) {
     if (x->n_sets > 3 || x->n_vb > 4) return 0;
-    uint32_t bytes = 16 + XDRAW_TAIL + x->n_vb * sizeof x->vb[0];
+    uint32_t bytes = header + x->n_vb * sizeof x->vb[0];
     for (uint32_t i = 0; i < x->n_sets; ++i) {
         if (x->u[i].n > 16) return 0;
         bytes += offsetof(xubo_set, e) + x->u[i].n * sizeof(xubo_e);
     }
     return bytes;
+}
+static inline uint32_t xdraw_bytes(const xdraw_t *x) {
+    return xdraw_record_bytes(x, 16 + XDRAW_TAIL);
 }
 static void xdraw_encode(void *dst, const void *arg) {
     const xdraw_t *x = arg;
@@ -6606,30 +6609,58 @@ static int g_lane = -1;
 static int g_lane_indirect;
 typedef struct { VkBuffer args; VkDeviceSize offset; } indirect_args;
 typedef struct { indirect_args args; const xdraw_t *draw; } indirect_source;
+// Only the GPU uses indirect draw parameters. Keep the bindings, drop the
+// direct parameters and pass the owned uniform entries straight to the driver.
+typedef struct {
+    indirect_args args;
+    VkBuffer ib;
+    VkDeviceSize ib_off;
+    uint32_t index_type;
+    uint16_t n_sets, n_vb;
+} indirect_header;
+_Static_assert(sizeof(indirect_header) % _Alignof(xubo_e) == 0 &&
+               offsetof(xubo_set, e) % _Alignof(xubo_e) == 0, "aligned packed uniforms");
 static void indirect_encode(void *dst, const void *arg) {
     const indirect_source *src = arg;
-    memcpy(dst, &src->args, sizeof src->args);
-    xdraw_encode((uint8_t *)dst + sizeof src->args, src->draw);
+    const xdraw_t *x = src->draw;
+    indirect_header h = {src->args, x->ib, x->ib_off, x->index_type, x->n_sets, x->n_vb};
+    memcpy(dst, &h, sizeof h);
+    uint8_t *p = (uint8_t *)dst + sizeof h;
+    for (uint32_t i = 0; i < x->n_sets; ++i) {
+        size_t n = offsetof(xubo_set, e) + x->u[i].n * sizeof(xubo_e);
+        memcpy(p, &x->u[i], n);
+        p += n;
+    }
+    if (x->n_vb) memcpy(p, x->vb, x->n_vb * sizeof x->vb[0]);
 }
 static void indirect_call(VkCommandBuffer cb, const void *arg) {
     void vk_dq_raw_vertex(VkCommandBuffer, uint32_t, VkBuffer, VkDeviceSize);
     void vk_dq_raw_indexed_indirect(VkCommandBuffer, VkBuffer, VkDeviceSize, VkIndexType, VkBuffer, VkDeviceSize);
-    indirect_args a;
-    memcpy(&a, arg, sizeof a);
-    xdraw_t x;
-    xdraw_decode(&x, (const uint8_t *)arg + sizeof a);
-    for (uint32_t i = 0; i < x.n_sets; ++i) xubo_call(cb, &x.u[i]);
-    for (uint32_t i = 0; i < x.n_vb; ++i)
-        vk_dq_raw_vertex(cb, x.vb[i].binding, x.vb[i].buf, x.vb[i].off);
-    vk_dq_raw_indexed_indirect(cb, x.ib, x.ib_off, (VkIndexType)x.index_type, a.args, a.offset);
+    indirect_header h;
+    memcpy(&h, arg, sizeof h);
+    const uint8_t *p = (const uint8_t *)arg + sizeof h;
+    for (uint32_t i = 0; i < h.n_sets; ++i) {
+        uint32_t count;
+        memcpy(&count, p + offsetof(xubo_set, n), sizeof count);
+        xubo_call(cb, p);
+        p += offsetof(xubo_set, e) + count * sizeof(xubo_e);
+    }
+    for (uint32_t i = 0; i < h.n_vb; ++i) {
+        __typeof__(((xdraw_t *)0)->vb[0]) vb;
+        memcpy(&vb, p, sizeof vb);
+        vk_dq_raw_vertex(cb, vb.binding, vb.buf, vb.off);
+        p += sizeof vb;
+    }
+    vk_dq_raw_indexed_indirect(cb, h.ib, h.ib_off, (VkIndexType)h.index_type, h.args.args, h.args.offset);
 }
 static void indirect_queue(VkCommandBuffer cb, const indirect_source *src) {
     int vk_dq_pack_call(VkCommandBuffer, void (*)(VkCommandBuffer, const void *),
                         void (*)(void *, const void *), const void *, uint32_t);
-    uint32_t n = sizeof src->args + xdraw_bytes(src->draw);
+    // Same variable-length arrays, with an indirect-only header.
+    uint32_t n = xdraw_record_bytes(src->draw, sizeof(indirect_header));
     if (!vk_dq_pack_call(cb, indirect_call, indirect_encode, src, n)) {
         void vk_dq_call(VkCommandBuffer, void (*)(VkCommandBuffer, const void *), const void *, uint32_t);
-        uint8_t buf[sizeof(indirect_args) + sizeof(xdraw_t)];
+        _Alignas(xubo_e) uint8_t buf[sizeof(indirect_header) + sizeof(xdraw_t)];
         indirect_encode(buf, src);
         vk_dq_call(cb, indirect_call, buf, n);
     }

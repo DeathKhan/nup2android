@@ -48,18 +48,42 @@ static int dq_batched(uint32_t op) { return op==OP_DQCALL; }
 typedef uint32_t VkIndexType;
 typedef struct { uint32_t words[5]; } VkDrawIndexedIndirectCommand;
 static unsigned event;
+static const xdraw_t *live;
 static void xubo_call(VkCommandBuffer cb, const void *data) {
     const xubo_set *u=data;
+    assert(!((uintptr_t)data % _Alignof(xubo_e)));
+    if (live) {
+        assert(cb==78 && event<live->n_sets);
+        const xubo_set *want=&live->u[event++];
+        assert(!memcmp(data,want,offsetof(xubo_set,e)+want->n*sizeof(xubo_e)));
+        return;
+    }
     assert(cb==77 && event++==0 && u->set==2 && u->n==1);
     assert(u->e[0].iova==0x123456789ull && u->e[0].binding==4 && u->e[0].range==32);
 }
 static void r_vkCmdBindVertexBuffers(VkCommandBuffer cb,uint32_t b,uint32_t count,const VkBuffer *buf,const VkDeviceSize *off) {
+    if (live) {
+        unsigned i=event++-live->n_sets;
+        assert(cb==78 && count==1 && i<live->n_vb);
+        assert(b==live->vb[i].binding && *buf==live->vb[i].buf && *off==live->vb[i].off);
+        return;
+    }
     assert(cb==77 && event++==1 && b==3 && count==1 && *buf==1234 && *off==0x123456789ull);
 }
 static void r_vkCmdBindIndexBuffer(VkCommandBuffer cb,VkBuffer ib,VkDeviceSize off,VkIndexType type) {
+    if (live) {
+        assert(cb==78 && event++==live->n_sets+live->n_vb);
+        assert(ib==live->ib && off==live->ib_off && type==live->index_type);
+        return;
+    }
     assert(cb==77 && event++==2 && ib==88 && off==0x100000000ull && type==1);
 }
 static void r_vkCmdDrawIndexedIndirect(VkCommandBuffer cb,VkBuffer b,VkDeviceSize off,uint32_t count,uint32_t stride) {
+    if (live) {
+        assert(cb==78 && event++==live->n_sets+live->n_vb+!!live->ib);
+        assert(b==123 && off==0x100000004ull && count==1 && stride==20);
+        return;
+    }
     assert(cb==77 && event++==3 && b==123 && off==0x100000004ull && count==1 && stride==20);
 }
 void vk_dq_call(VkCommandBuffer cb,void(*fn)(VkCommandBuffer,const void *),const void *arg,uint32_t n) {
@@ -69,6 +93,22 @@ void vk_dq_call(VkCommandBuffer cb,void(*fn)(VkCommandBuffer,const void *),const
 """ + section(dq, 'void vk_dq_raw_vertex(', 'void vk_dq_call(')
         code += section(exe, 'typedef struct { VkBuffer args; VkDeviceSize offset; } indirect_args;', 'static int lane_quiet(')
         code += r"""
+// Exercise every live array length in the same corpus as direct draws.
+static void check_indirect(const xdraw_t *x) {
+    _Alignas(xubo_e) uint8_t buf[sizeof(xdraw_t)+sizeof(indirect_header)+16];
+    memset(buf,0xa5,sizeof buf);
+    xdraw_t tmp=*x;
+    indirect_source src={{123,0x100000004ull},&tmp};
+    uint32_t bytes=xdraw_record_bytes(x,sizeof(indirect_header));
+    assert(bytes==xdraw_bytes(x)-(16+XDRAW_TAIL)+sizeof(indirect_header));
+    indirect_encode(buf,&src);
+    memset(&tmp,0x5a,sizeof tmp); memset(&src,0x5a,sizeof src);
+    for (size_t i=bytes;i<bytes+16;i++) assert(buf[i]==0xa5);
+    live=x; event=0;
+    indirect_call(78,buf);
+    assert(event==x->n_sets+x->n_vb+!!x->ib+1);
+    live=NULL;
+}
 static void test_indirect(void) {
     for (unsigned queued=0;queued<2;queued++) {
         g_dq_swapped=queued;
@@ -207,6 +247,8 @@ int main(void) {
                 x.u[i].e[j]=(xubo_e){(uint64_t)k<<32|j, 3*j+i, 128+k};
         }
         assert(xdraw_verify(&x));
+        check_indirect(&x);
+        if (!(k%3)) { xdraw_t reuse=x; reuse.ib=0; check_indirect(&reuse); }
         expected[sent]=x;
 
         assert(xdraw_queue(99+sent,&x));
