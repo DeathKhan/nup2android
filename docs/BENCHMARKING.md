@@ -9,6 +9,14 @@ Any agent or developer testing host (`libdmhost.so`), Turnip driver (`libvulkan_
 - Running `cp` as root onto `vk_pipeline_cache.bin` changes its owner to `root:ext_data_rw` (`0600`), making it unreadable by the app UID.
 - Leaving `DM_VK_PREWARM=0`, `DM_VK_COMPUTE_FILL=0`, or `svc power stayon true` behind breaks normal gameplay (causing 200-1200 ms first-sight hitches or screen burn-in).
 
+### Saving slow graphics builds
+
+`DM_VK_PCACHE_GFX_MISS_SAVE=1` schedules a delayed save after a successful graphics build of at least 50 ms when the calling thread compiled a new library part. Both replay and the background draw queue participate. The save worker coalesces requests, respects the normal startup delay and checks memory pressure. `DM_VK_PCACHE_MISS_SAVE=0` disables that worker.
+
+DK uses mode `2` with the bundled A830 driver. A partial lookup can report an application cache hit on this driver. With pipeline creation cache control, the renderer first requests each new pre-raster or fragment library with `FAIL_ON_PIPELINE_COMPILE_REQUIRED`. A hit returns the usable library immediately. Only a compile-required result triggers a second call. Devices without cache control use the mode 1 feedback path. Other profiles default to off.
+
+To verify persistence, warm through a reproducible camera turn and leave time for the delayed save. Repeat the same inputs in the measured pass using the same isolated tag. Confirm that the second launch loads the saved cache and compare matched shader pairs and long display intervals. This checks repeat hitches. A shader encountered for the first time can still stall.
+
 ## Standard Workflow (`devtools/bench_profile.py`)
 
 Set the target device via `devtools/device.json` or `NX2A_DEVICE` / `NX2A_PACKAGE` (on the `arch` dev host, use the `~/bin/odin-bench --game oot|dk|smo` wrapper):

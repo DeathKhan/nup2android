@@ -28,7 +28,9 @@ class AsyncQueries(unittest.TestCase):
         core = (ROOT / 'nxnative/dm/android/gfx_vk_core.c').read_text(encoding='utf-8')
         worker = function(source, 'static void *async_pipe_thread(')
         self.assertIn('apq_build(&k);', worker)   # (the build itself is shared with the prewarm threads, which take queued keys first)
-        self.assertIn('async_pipe_complete(&k, p);', function(source, 'static void apq_build(const pkey *kp) {'))
+        queued = function(source, 'static void apq_build(const pkey *kp) {')
+        self.assertIn('async_pipe_complete(&k, p);', queued)
+        self.assertIn('graphics_miss_save(p, before, tick() - t0);', queued)
         code = r'''
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
@@ -62,9 +64,46 @@ static uint64_t g_prof_ns[1];
 static struct { vkshader_t *sh[5]; int ncol,rt_has_col[8]; struct { struct { int flags; } d; } rt_col[8]; } S;
 static struct { vkimg_t *im; } P_att[9];
 static struct { int pipes_built; } g_vkst;
-static struct { int dev; } V;
+static struct { int dev, pcache, has_pipeline_cache_control; } V;
 static int builds,records,destroys,creates;
 static unsigned t_gpl_new, saves;
+typedef int VkResult;
+typedef struct { int flags; } VkPipelineCreationFeedback;
+typedef struct { int flags; VkPipelineCreationFeedback *feedback; } VkGraphicsPipelineCreateInfo;
+enum { VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT=1,
+       VK_PIPELINE_COMPILE_REQUIRED=100, VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT=1,
+       VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT=2 };
+static int probes,normal,probe_result,build_result,feedback;
+static VkResult vkCreateGraphicsPipelines(int dev,int cache,int count,
+    const VkGraphicsPipelineCreateInfo *ci,const void *alloc,VkPipeline *out){
+ (void)dev;(void)cache;(void)alloc;assert(count==1);
+ assert(ci->flags&8);
+ if(ci->flags&1){probes++;ci->feedback->flags=3;*out=(void*)2;return probe_result;}
+ normal++;assert(!ci->feedback->flags);ci->feedback->flags=feedback;*out=(void*)3;return build_result;
+}
+CREATE_PART
+static void test_library_probe(void){
+ VkPipelineCreationFeedback fb={0};
+ VkGraphicsPipelineCreateInfo ci={8,&fb};VkPipeline p=NULL;
+ setenv("DM_VK_PCACHE_GFX_MISS_SAVE","2",1);
+ V.has_pipeline_cache_control=1;feedback=3;
+ assert(!create_gpl_part(1,&ci,&p,&fb)&&p==(void*)2);
+ assert(probes==1&&!normal&&!t_gpl_new&&ci.flags==8);
+ // Even incorrect hit feedback on the retry must dirty the cache.
+ probe_result=VK_PIPELINE_COMPILE_REQUIRED;fb.flags=0;
+ assert(!create_gpl_part(2,&ci,&p,&fb)&&p==(void*)3);
+ assert(probes==2&&normal==1&&t_gpl_new==1&&ci.flags==8);
+ build_result=-1;fb.flags=0;assert(create_gpl_part(1,&ci,&p,&fb)==-1);
+ assert(probes==3&&normal==2&&t_gpl_new==1);
+ probe_result=-2;build_result=0;fb.flags=0;
+ assert(create_gpl_part(2,&ci,&p,&fb)==-2&&normal==2&&t_gpl_new==1);
+ fb.flags=0;assert(!create_gpl_part(0,&ci,&p,&fb));
+ V.has_pipeline_cache_control=0;fb.flags=0;assert(!create_gpl_part(2,&ci,&p,&fb));
+ V.has_pipeline_cache_control=1;setenv("DM_VK_PCACHE_GFX_MISS_SAVE","1",1);
+ fb.flags=0;feedback=1;assert(!create_gpl_part(2,&ci,&p,&fb));
+ assert(probes==4&&normal==5&&t_gpl_new==2);
+ t_gpl_new=0;
+}
 static void vk_pipeline_cache_save_after_miss(void){++saves;}
 static _Atomic int waits,returned;
 GETTER
@@ -100,6 +139,7 @@ static VkPipeline result;
 static void *get_counted(void *arg){result=graphics_pipeline(arg,1);atomic_store(&returned,1);return NULL;}
 static void wait_for(int n){while(atomic_load(&waits)<n)sched_yield();assert(!atomic_load(&returned));}
 int main(void){
+ test_library_probe();
  // Only a successful, expensive replay build with new parts qualifies.
  unsetenv("DM_VK_PCACHE_GFX_MISS_SAVE");
  vkimg_t target={.rt_frames=3}; P_att[0].im=&target;
@@ -154,7 +194,8 @@ int main(void){
             'COMPLETE': function(source, 'static void async_pipe_complete('),
             'SHADER': function(source, 'static int async_shader_writes('),
             'ASYNC': function(source, 'static int pipe_must_draw(') + '\n' + function(source, 'static int apq_threads_max(') + '\n' + function(source, 'static void apq_spawn(') + '\n' + function(source, 'static int apq_push(') + '\n' + function(source, 'static int async_pipe('),
-            'MISS_SAVE': function(source, 'static void graphics_miss_save('),
+            'CREATE_PART': function(source, 'static VkResult create_gpl_part('),
+            'MISS_SAVE': function(source, 'static void graphics_miss_save(VkPipeline p, unsigned before, uint64_t ns) {'),
             'GRAPHICS': function(source, 'static VkPipeline graphics_pipeline('),
         }
         for marker, text in pieces.items():

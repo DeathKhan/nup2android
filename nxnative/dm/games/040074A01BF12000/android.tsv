@@ -77,6 +77,9 @@ env	DM_SPV_PACK96=1
 
 # Bundled Mesa Turnip A830 (OOT-fix24) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
 env	DM_VK_PCACHE_SAVE_RSS_MB=9000
+# Save slow graphics compiles on the existing delayed worker. Probe shader
+# libraries first because fix25 can report a hit on a partial cache lookup.
+env	DM_VK_PCACHE_GFX_MISS_SAVE=2
 env	DM_TEXT_PATCH=unit_heap_lazy
 env	TU_DEBUG=hiprio,nocb,sysmem
 env	TU_X_SYSMEM_LEAN=1

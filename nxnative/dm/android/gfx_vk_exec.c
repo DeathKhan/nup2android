@@ -2179,6 +2179,8 @@ static void async_pipe_complete(const pkey *k, VkPipeline p) {
     else { nvn_hm_put(&g_pipes, k, p); if (p != (void *)1 && !pred_pending(k)) pipe_record(k); }
     pthread_cond_broadcast(&g_pipe_ready); pthread_mutex_unlock(&g_pipe_mu);   // wake counted draws waiting on either success or failure
 }
+static __thread unsigned t_gpl_new;
+static void graphics_miss_save(VkPipeline p, unsigned before, uint64_t ns);
 static void apq_build(const pkey *kp);
 static void *async_pipe_thread(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk async pipe");
@@ -2203,7 +2205,9 @@ static void apq_build(const pkey *kp) {
         for (int s = 0; s < 3; s++) if (k.key[s] && !(s == 1 && k.raster_discard)) stg[s] = vk_shader(k.key[s], s);
         if (stg[0]) { VkDescriptorSetLayout dsl[VK_NSETS] = {vk_tbl_dsl()}; int nsets = 1;
             for (int s = 0; s < 3; s++) if (stg[s]) { dsl[stg[s]->set] = stg[s]->dsl; if (stg[s]->set + 1 > nsets) nsets = stg[s]->set + 1; }
+            unsigned before = t_gpl_new;
             uint64_t t0 = tick(); p = build_pipeline(&k, vk_pipeline_layout(dsl, nsets), stg);
+            graphics_miss_save(p, before, tick() - t0);
             { static int n; if (n++ < 6) VKLOG("pipeline built in the background in %.1f ms (shaders %016llx %016llx)", (tick() - t0) / 1e6, (unsigned long long)k.key[0], (unsigned long long)k.key[1]); } }
         async_pipe_complete(&k, p);
     }
@@ -2298,7 +2302,6 @@ void mtl_create_stats(uint64_t *lib, uint64_t *pso) { *lib = 0; *pso = __atomic_
 void mtl_create_ns(uint64_t *lib, uint64_t *pso) { *lib = 0; *pso = __atomic_load_n(&g_sync_pipe_ns, __ATOMIC_RELAXED); }
 static int g_replay_waits;   // the replay thread is building a pipeline or waiting for one (priority: prewarm_thread yields)
 static void predict_rest(const pkey *cur);
-static __thread unsigned t_gpl_new;
 void vk_pipeline_cache_save_after_miss(void);
 // A cold graphics library part can block replay for hundreds of milliseconds.
 // Save it on the same coalesced worker as a compute miss. A slow link or a
@@ -2307,7 +2310,7 @@ static void graphics_miss_save(VkPipeline p, unsigned before, uint64_t ns) {
     if (!p || p == (VkPipeline)1 || before == t_gpl_new || ns < 50000000ull) return;
     const char *e = getenv("DM_VK_PCACHE_GFX_MISS_SAVE");
     if (e && atoi(e)) {
-        VKLOG("graphics cache miss: %u new library parts on replay in %.1f ms", t_gpl_new - before, ns / 1e6);
+        VKLOG("graphics cache miss: %u new library parts in %.1f ms", t_gpl_new - before, ns / 1e6);
         vk_pipeline_cache_save_after_miss();
     }
 }
@@ -2598,6 +2601,29 @@ static __thread const char *t_warm_why; static __thread int t_warm_vr;   // the 
 // 2026-11-27: 328 MB, 110-130 ms each, five saves of the same unchanged cache in one session, while the replay's links waited on that lock).
 // DM_VK_GPL_GEN_ALL=1 (start-up): every linked pipeline counts as a change, as before; DM_VK_GPL_LINK_CACHE=1: links go through the pipeline cache, as before
 static int g_gpl_gen_all = -1, g_gpl_link_cache = -1;
+// Some drivers report an application cache hit even when one shader was
+// missing. On those drivers ask for the cached library first. A successful
+// probe is the library itself, so a hit still takes a single Vulkan call.
+static VkResult create_gpl_part(int kind, VkGraphicsPipelineCreateInfo *ci, VkPipeline *p,
+                                VkPipelineCreationFeedback *fb) {
+    int missed = 0;
+    if ((kind == 1 || kind == 2) && V.has_pipeline_cache_control) {
+        const char *e = getenv("DM_VK_PCACHE_GFX_MISS_SAVE");
+        if (e && atoi(e) == 2) {
+            VkGraphicsPipelineCreateInfo probe = *ci;
+            probe.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+            VkResult r = vkCreateGraphicsPipelines(V.dev, V.pcache, 1, &probe, NULL, p);
+            if (r != VK_PIPELINE_COMPILE_REQUIRED) return r;
+            *fb = (VkPipelineCreationFeedback){0};
+            missed = 1;
+        }
+    }
+    VkResult r = vkCreateGraphicsPipelines(V.dev, V.pcache, 1, ci, NULL, p);
+    if (!r && (missed || !(fb->flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) ||
+               !(fb->flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT)))
+        t_gpl_new++;
+    return r;
+}
 static VkPipeline gpl_part(nvn_hmap *m, const void *key, int kind, VkGraphicsPipelineLibraryFlagsEXT what, VkGraphicsPipelineCreateInfo *ci) {
     if (!m) {   // (the warm pass: into the pipeline cache only)
         VkGraphicsPipelineLibraryCreateInfoEXT li = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT, ci->pNext, what}; ci->pNext = &li; ci->flags |= VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
@@ -2612,9 +2638,8 @@ static VkPipeline gpl_part(nvn_hmap *m, const void *key, int kind, VkGraphicsPip
     ci->pNext = &li; ci->flags |= VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
     VkPipelineCreationFeedback fb = {0}; VkPipelineCreationFeedbackCreateInfo fci = {VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO, li.pNext, &fb, 0, NULL}; li.pNext = &fci;
     struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
-    VkResult r = vkCreateGraphicsPipelines(V.dev, V.pcache, 1, ci, NULL, &p);   // (no lock: see above)
+    VkResult r = create_gpl_part(kind, ci, &p, &fb);
     clock_gettime(CLOCK_MONOTONIC, &b);
-    if (!r && !((fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) && (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT))) t_gpl_new++;
     if (r) { static const char *nm[4] = {"vertex input", "pre-rasterization", "fragment shader", "fragment output"}; static int said[4];
              if (!said[kind]++) VKLOG("[RED] graphics pipeline library: the %s part failed (%d): pipelines are made whole instead where it is needed", nm[kind], r);
              pthread_mutex_lock(&g_gpl_mu); nvn_hm_del(m, key); pthread_cond_broadcast(&g_gpl_cv); pthread_mutex_unlock(&g_gpl_mu); return VK_NULL_HANDLE; }

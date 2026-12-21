@@ -310,7 +310,7 @@ static int pcache_room(void) {
     static int nl; if (nl++<20) VKLOG("vk: pipeline-cache save put off: %llu MB resident + %llu MB for the cache over DM_VK_PCACHE_SAVE_RSS_MB %ld",(unsigned long long)(rss>>20),(unsigned long long)(need>>20),lim);
     return 0;
 }
-// After a pipeline compiled where the replay waited for it (a [RED] MISSED compute kernel), a save soon: on its own thread, 3 s later (more misses meanwhile go
+// After a missed compute kernel or slow graphics compilation, a save soon: on its own thread, 3 s later (more misses meanwhile go
 // with it), once the start's load is past (the same DM_VK_PCACHE_SAVE_DELAY_S rule as the timer's saves; waited for, at most 10 minutes), at nice 10. Before, a
 // kernel missed in play reached the saved cache only with the next burst of 64 pipelines or the timer, and Ocarina of Time's sessions ended (force-stopped) with
 // the save in the middle of its serialization: the same kernels were missed again at the next start (2026-11-30). The write itself is a temporary file renamed
@@ -329,7 +329,9 @@ static void *pcache_miss_main(void *unused) {
     return NULL;
 }
 void vk_pipeline_cache_save_after_miss(void) {
-    static int on=-1; if (on<0) { const char *e=getenv("DM_VK_PCACHE_MISS_SAVE"); on=!(e && *e=='0'); }
+    // Replay and background graphics workers can arrive concurrently.
+    const char *e=getenv("DM_VK_PCACHE_MISS_SAVE");
+    int on=!(e && *e=='0');
     int z=0; if (!on || !V.pcache || !g_pcache_path[0] || !atomic_compare_exchange_strong(&g_pcache_miss_pending,&z,1)) return;
     pthread_t th; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at,PTHREAD_CREATE_DETACHED);
     if (pthread_create(&th,&at,pcache_miss_main,NULL)) atomic_store(&g_pcache_miss_pending,0);
