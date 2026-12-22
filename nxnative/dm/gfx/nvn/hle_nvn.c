@@ -1728,7 +1728,12 @@ static void copy_view(view_t *dst, uint8_t *has, const NVNtextureView *v) { *has
 // Records with textures snapshot the texture objects (0x80 bytes each, after the record struct) and replay reads the snapshots: an NVN command no longer depends on the API object once recorded, and the game may finalize, free or reuse it before submitting.
 // Unity (Engage) does so when it changes scenes; only the object pointer used to be recorded, and replay read other data (a texture 1869367126 high, a Metal assertion abort).
 #define SNAP_OFF(T) ((sizeof(T) + 7) & ~(size_t)7)
-#define REC_SNAP(c, OP, T, K) (CB(c)->chunk_snap = 1, (T *)rec((c), (OP), SNAP_OFF(T) + (size_t)(K) * sizeof(tex_t)))
+static void *rec_snap(NVNcommandBuffer *c, uint32_t op, size_t payload) {
+    void *p = rec(c, op, payload);
+    CB(c)->chunk_snap = 1;
+    return p;
+}
+#define REC_SNAP(c, OP, T, K) ((T *)rec_snap((c), (OP), SNAP_OFF(T) + (size_t)(K) * sizeof(tex_t)))
 static const tex_t *tex_snap(void *rec_, size_t off, int k, const NVNtexture *t, uint64_t ra) {
     if (!t) return NULL;
     tex_t *s = (tex_t *)((uint8_t *)rec_ + off) + k;
@@ -1996,7 +2001,7 @@ NVN(nvnCommandBufferSetTexturePool, void, NVNcommandBuffer *c, const NVNtextureP
 NVN(nvnCommandBufferSetSamplerPool, void, NVNcommandBuffer *c, const NVNsamplerPool *p) { REC(c, OP_SET_SAMP_POOL, p_set_pool)->pool = (const dpool_t *)p; CB(c)->samp_base = dpool_base(g_spb, g_nspb, p); }
 
 // A buffer <-> texture copy: the record, its texture snapshot, and the command buffer's copy strides after them when one is set (p_copy_strides in nvn_obj.h)
-static p_copy_b2t *rec_copy(NVNcommandBuffer *c, uint32_t op) { CB(c)->chunk_snap = 1;
+static p_copy_b2t *rec_copy(NVNcommandBuffer *c, uint32_t op) {
     const cmd_t *o = CB(c); int st = o->copy_row || o->copy_image;
     p_copy_b2t *r = (p_copy_b2t *)rec(c, op, COPY_STRIDES_OFF + (st ? sizeof(p_copy_strides) : 0));
     if (st) { p_copy_strides cs = { o->copy_row, o->copy_image }; memcpy((uint8_t *)r + COPY_STRIDES_OFF, &cs, sizeof cs); }
