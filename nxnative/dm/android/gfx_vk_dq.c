@@ -302,7 +302,7 @@ static void *gate_main(void *arg) {
 }
 int vk_event_gate_on(void) {
     if (g_mode < 2) return 0;
-    if (g_gate_cfg < 0) { const char *e = getenv("DM_VK_EVENT_GATE"); g_gate_cfg = (e && atoi(e) > 0) ? 1 : 0; if (g_gate_cfg) VKLOG("CPU event gates: on (DM_VK_EVENT_GATE=1: held submissions on gate thread)"); }
+    if (g_gate_cfg < 0) { const char *e = getenv("DM_VK_EVENT_GATE"); g_gate_cfg = e ? (atoi(e) > 0 ? 1 : 0) : 1; if (g_gate_cfg) VKLOG("CPU event gates: on (DM_VK_EVENT_GATE=1: held submissions on gate thread)"); }
     return g_gate_cfg;
 }
 void vk_event_gate_arm(volatile uint32_t *word, uint32_t mode, uint32_t value) {
