@@ -3121,7 +3121,6 @@ void mtl_sub_begin(void) {
         vk_pools_sync(NULL);
     }   // (after the completion thread's copy-back of the last submission, not only its GPU work)
     if (g_tsq) { vkCmdResetQueryPool(s->main, g_tsq, 2 * (uint32_t)g_cur, 2); vkCmdWriteTimestamp(s->main, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_tsq, 2 * (uint32_t)g_cur); }
-    if (g_cq) vkCmdResetQueryPool(s->main, g_cq, (uint32_t)g_cur * CQ, CQ);
     s->ncq = 0;
     g_npass[g_cur] = 0; if (pass_times_on()) vkCmdResetQueryPool(s->main, g_pq, (uint32_t)(g_cur * PASSQ * 2), PASSQ * 2);
     vk_exec_reset();
@@ -3131,6 +3130,15 @@ void mtl_sub_counter(uint64_t addr, uint32_t type) {
     if (type == NVN_COUNTER_TYPE_SAMPLES_PASSED) vk_occ_end();
     vksub_t *s = cur(); int q = -1;
     if (g_cq && (type == NVN_COUNTER_TYPE_TIMESTAMP || type == NVN_COUNTER_TYPE_TIMESTAMP_TOP) && s->ncq < CQ) {
+        // The upload buffer runs before this part's main commands, even if
+        // the first report in this range is recorded inside a render pass.
+        // Never reset an earlier range that already contains timestamps.
+        enum { GROUP = 8 };
+        if (s->ncq % GROUP == 0) {
+            int remaining = CQ - s->ncq;
+            vkCmdResetQueryPool(vk_upload_cmd(), g_cq, (uint32_t)(g_cur * CQ + s->ncq),
+                                (uint32_t)(remaining < GROUP ? remaining : GROUP));
+        }
         q = g_cur * CQ + s->ncq++;
         // NVN TIMESTAMP_TOP (0x10) samples the front of the pipeline; the ordinary
         // timestamp samples completed work, matching Metal's start/end distinction.
