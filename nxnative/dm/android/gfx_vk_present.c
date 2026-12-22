@@ -1307,7 +1307,7 @@ static void present_window(vkimg_t *im, const int crop[4], double period, uint64
     if (g_rot.sview[k]) { vkDestroyImageView(V.dev, g_rot.sview[k], NULL); g_rot.sview[k] = VK_NULL_HANDLE; }
     vkResetFences(V.dev, 1, &g_pfence[k]);
     int turned = g_pre != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-    static int rot_direct_env = -1; if (rot_direct_env < 0) { const char *e = getenv("DM_VK_ROT_DIRECT"); rot_direct_env = e ? (*e == '1') : 1; }   // DM_VK_ROT_DIRECT=1 (start-up, default off until gated): the window image sampled straight into the pre-rotated swapchain image, overlays in the same pass
+    const int rot_direct_env = 1;   // DM_VK_ROT_DIRECT=1 (start-up, default off until gated): the window image sampled straight into the pre-rotated swapchain image, overlays in the same pass
     int direct = turned && rot_direct_env && (!im || ((im->usage & VK_IMAGE_USAGE_SAMPLED_BIT) && im->vtype == VK_IMAGE_VIEW_TYPE_2D && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && im->samples == 1));
     if (direct && im) {
         VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, im->img, VK_IMAGE_VIEW_TYPE_2D, im->fmt, {0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};

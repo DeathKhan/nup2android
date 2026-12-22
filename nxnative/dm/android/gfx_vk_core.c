@@ -2308,7 +2308,7 @@ int vk_cs_chained(VkCommandBuffer cb) { return g_cs_chain && g_cs_chain_cb == cb
 static void cs_chain_close(VkCommandBuffer cb) {
     g_cs_chain = 0;
     if (cb == g_cs_chain_cb) {
-        static int nb = -1; if (nb < 0) { const char *e = getenv("DM_VK_CS_NARROW_BAR"); nb = e ? (atoi(e) > 0) : 1; }
+        const int nb = 1;
         if (nb) {
             VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
             vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, NULL, 0, NULL);
@@ -3345,7 +3345,7 @@ void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) {
     if (!n) return;
     if (!vk_buf_at(dst, n, &db, &dof)) { VKRED_ONCE(2, "buffer fill outside the memory pools"); return; }
     vk_end_pass_land();
-    static int x_bopt_f = -1; if (x_bopt_f < 0) { const char *e = getenv("DM_VK_BAR_OPT"); x_bopt_f = e ? atoi(e) : 3; }
+    const int x_bopt_f = 3;
     VkCommandBuffer cb = vk_cmd();
     if (x_bopt_f >= 3) {
         VkMemoryBarrier b1 = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
@@ -3426,7 +3426,7 @@ void vk_ubd_land(VkCommandBuffer cb) {   // outside a render pass
         for (int k = g_x_inflkeep ? -1 : g_ninfl - 1; k >= 0; k--) if (g_infl[k].lo == g_ubd[i].lo && g_infl[k].hi == g_ubd[i].hi) { free(g_infl[k].own); memmove(&g_infl[k], &g_infl[k + 1], sizeof *g_infl * (size_t)(g_ninfl - k - 1)); g_ninfl--; break; }
         g_infl[g_ninfl++] = (ubd_infl_t){g_ubd[i].lo, g_ubd[i].hi, g_fence + 1, g_ubd[i].p, g_ubd[i].own};   // the fence of the submission being recorded; the heap copy goes with it
     }
-    static int x_bopt = -1; if (x_bopt < 0) { const char *e = getenv("DM_VK_BAR_OPT"); x_bopt = e ? atoi(e) : 3; }
+    const int x_bopt = 3;
     if (x_bopt >= 1) {
         VkMemoryBarrier b1 = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &b1, 0, NULL, 0, NULL);
@@ -3787,7 +3787,7 @@ void mtl_sub_coalesce_bar(void) {
     vksub_t *s = cur();
     vk_end_pass_land();
     if (g_cs_chain) g_cs_chain = 0;
-    static int x_bopt = -1; if (x_bopt < 0) { const char *e = getenv("DM_VK_BAR_OPT"); x_bopt = e ? atoi(e) : 3; }
+    const int x_bopt = 3;
     if (x_bopt >= 1 && g_bar_since_pass) return;
     if (x_bopt >= 2) {
         VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
@@ -3811,7 +3811,7 @@ uint64_t mtl_sub_commit(void) {
     if (g_tsq) vkCmdWriteTimestamp(s->main, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_tsq, 2 * (uint32_t)g_cur + 1);
     int occ_parts = s->nmain_used;
     if (g_cs_chain) { g_cs_chain = 0;
-        static int x_bopt_c = -1; if (x_bopt_c < 0) { const char *e = getenv("DM_VK_BAR_OPT"); x_bopt_c = e ? atoi(e) : 3; }
+        const int x_bopt_c = 3;
         if (x_bopt_c >= 3) {
             VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
             vkCmdPipelineBarrier(s->main, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, NULL, 0, NULL);

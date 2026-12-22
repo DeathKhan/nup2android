@@ -552,7 +552,7 @@ static void x_read(void);
 // present instead of at the end of every submission (OoT village: ~9 submissions a frame; getenv was 3.7% of the replay thread's samples, P1 2026-12-02). Live switches
 // then take effect up to one frame later; g_sub_pass, which x_read also resets, is still reset every submission
 static void x_read_sub(void) {
-    static int per_present = -1; if (per_present < 0) { const char *e = getenv("DM_VK_XREAD_PRESENT"); per_present = e ? atoi(e) : 1; }
+    const int per_present = 1;
     static uint64_t last = UINT64_MAX;
     if (per_present && last == g_tex_frame) { g_sub_pass = 0; g_order_pending = g_order_check = 0; return; }   // (the per-submission resets of x_read)
     last = g_tex_frame; x_read();
@@ -1738,8 +1738,8 @@ static int begin_pass(void) {
       for (int i = 0; i < ncol; i++) if (ca[i].imageView) { cs[i] = P_att[i].im->samples; if (cs[i] > 1) any = 1; if (!s0) s0 = cs[i]; else if (cs[i] != s0) mis = 1; }
       if (da.imageView) { cs[8] = dim->samples; if (cs[8] > 1) any = 1; if (s0 && cs[8] != s0) mis = 1; }
       if ((any || mis) && n < 10) { n++; VKLOG("pass %ux%u samples: colour %u %u %u %u, depth %u%s", w, h, cs[0], cs[1], cs[2], cs[3], cs[8], mis ? " MISMATCH" : ""); } }
-    static int pbd = -1; if (pbd < 0) { const char *e = getenv("DM_VK_PASS_BAR_DEDUP"); pbd = e ? atoi(e) : 2; if (pbd) VKLOG("pass barrier dedup: on (DM_VK_PASS_BAR_DEDUP=1)"); }
-    static int x_bopt_bp = -1; if (x_bopt_bp < 0) { const char *e = getenv("DM_VK_BAR_OPT"); x_bopt_bp = e ? atoi(e) : 3; }
+    const int pbd = 2;
+    const int x_bopt_bp = 3;
     static vkimg_t *g_prev_att[9];
     if (g_bar_since_pass) memset(g_prev_att, 0, sizeof g_prev_att);
     if (!g_x_nobar && !(pbd && g_fs_buffer_mesh) && !(pbd >= 2 && g_bar_since_pass)) {
@@ -4174,7 +4174,7 @@ static int xubo_sets_impl(int raster_discard, xubo_set *out, int elide, int comm
     static struct { const vkshader_t *s; int n; uint8_t i[16]; } xl[3];
     static struct { const vkshader_t *s; uint64_t addr, size, ubd, epoch, iova; uint32_t pool, range; } xc[3][16];
     extern uint64_t g_ubd_gen; uint32_t vk_pool_gen(void); uint32_t pg = vk_pool_gen(); int ns = 0;
-    if (g_xubo_elide < 0) { const char *e = getenv("DM_VK_XUBO_ELIDE"); g_xubo_elide = !(e && !atoi(e)); }
+    if (g_xubo_elide < 0) g_xubo_elide = 1;
     int do_elide = elide && g_xubo_elide && !g_tracing && !g_var_now;
     for (int st = 0; st < 3; st++) { const vkshader_t *s = S.sh[st]; if (!s || (st == 1 && raster_discard)) continue;
         __typeof__(&g_xubo_cache[0]) sc = &g_xubo_cache[st];
@@ -4974,7 +4974,7 @@ static int ring_entry(int st, ring_slot *r, int ps, int k, VkDescriptorImageInfo
 // Not past 80% of the texture budget: what the budget drops is ready again, and the prefetch would bring it straight back.
 // A cycle that finds nothing to do slows the walk to PF_IDLE_IDS a present
 static void pool_prefetch(void) {
-    static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_POOL_PREFETCH"); on = e ? atoi(e) : 1; if (on) VKLOG("pool prefetch: on (DM_VK_POOL_PREFETCH)"); }
+    static int on = 1;
     static uint64_t last = ~0ull; if (!on || g_tex_frame == last) return; last = g_tex_frame;
     void vk_fb_poll(void); int vk_fb_active(void); int vk_fb_wanted(const tex_t *t); vk_fb_poll(); { void vk_compute_fill_poll(void); vk_compute_fill_poll(); }
     static uint64_t fb_b, fb_n, fb_cap; static int fb_said; if (!fb_cap) { const char *e = getenv("DM_VK_FIRSTBIND_MB"); fb_cap = (uint64_t)(e ? atol(e) : 384) << 20; if (!fb_cap) fb_cap = 1; }
@@ -7952,7 +7952,7 @@ static void dispatch(const p_dispatch *d) {
     if (cs_plain && !d->ind && vk_cs_chained(cb)) g_cs_free++;   // the command before this one is a dispatch, with no barrier of the game's since; an indirect one reads counts a dispatch may have written
     else {
         g_cs_chain = 0;
-        static int nb = -1; if (nb < 0) { const char *e = getenv("DM_VK_CS_NARROW_BAR"); nb = e ? (atoi(e) > 0) : 1; }
+        const int nb = 1;
         if (nb) {
             VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
             vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, d->ind ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT) : (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT), 0, 1, &b, 0, NULL, 0, NULL);
@@ -8560,7 +8560,7 @@ static void mesh_draw_one(const p_draw *d, uint32_t batch) {
         mesh_helper(cb, g_mesh_k.prep, (mesh_buf[3]){rec, ctl, launch}, pc);
         if (!ts && mesh_drops_on()) mesh_drops_copy(cb, &launch, 1);
     } else if (!ts) {   // no task: the header is known here
-        uint32_t hdr[MESH_HDR] = {nmesh, 1, 1, 0, nmesh * ipw, 1, 0, 0, 0, 0, 0, 0, nmesh, 1, 1, 0}; vkCmdUpdateBuffer(cb, launch.b, launch.off, sizeof hdr, hdr); if (!getenv("DM_VK_PASS_BAR_DEDUP") || atoi(getenv("DM_VK_PASS_BAR_DEDUP")) > 0) mesh_bar(cb); else vk_img_barrier_all(cb);
+        uint32_t hdr[MESH_HDR] = {nmesh, 1, 1, 0, nmesh * ipw, 1, 0, 0, 0, 0, 0, 0, nmesh, 1, 1, 0}; vkCmdUpdateBuffer(cb, launch.b, launch.off, sizeof hdr, hdr); mesh_bar(cb);
     }
     g_mesh.ctl = ctl; g_mesh.taskout = taskout; g_mesh.launch = launch; g_mesh.vtx = vtx; g_mesh.idx = idx;
     if (ts) {
@@ -8792,12 +8792,12 @@ static void copy_t2t(const p_copy_t2t *c) {
         vkCmdBlitImage(cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r, (c->flags & 1) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
     vk_img_barrier_all(cb);
-    { static int x_bopt = -1; if (x_bopt < 0) { const char *e = getenv("DM_VK_BAR_OPT"); x_bopt = e ? atoi(e) : 3; } if (x_bopt >= 1) g_bar_since_pass = 1; }
+    g_bar_since_pass = 1;
 }
 static void clear_tex(const p_clear_tex *c) {
     vk_end_pass();
     vkimg_t *im = vk_tex(c->tex); if (!im) return;
-    static int x_bopt = -1; if (x_bopt < 0) { const char *e = getenv("DM_VK_BAR_OPT"); x_bopt = e ? atoi(e) : 3; }
+    const int x_bopt = 3;
     VkCommandBuffer cb = x_bopt >= 1 ? vk_cmd() : vk_cmd_for_full_bar(); vk_tex_prepare(cb, im);
     VkImageSubresourceLayers l = sub_of(im, &c->view, c->has_view, c->r.zoffset);
     VkImageSubresourceRange rg = {l.aspectMask, l.mipLevel, 1, l.baseArrayLayer, im->layers > 1 ? (uint32_t)(c->r.depth ? c->r.depth : 1) : 1};
@@ -9199,7 +9199,7 @@ static void exec_ops(const uint8_t *p, const uint8_t *end) {
                 g_order_keep && S.pass_open == 1 && !(bits & ~g_order_keep) ? " (order only: decided at the next draw)" : "");
             // A deferred pass (pass_open == 2) holds only folded loadOp clears and has not begun yet: record the barrier before the pass begins and keep the pass deferred so clears fold into the first draw instead of forcing a GMEM clear-store-load round trip (upstream 78f32031d / 4032aba81).
             if (S.pass_open == 2) {
-                static int bn2 = -1; if (bn2 < 0) { const char *e = getenv("DM_VK_BAR_NARROW"); bn2 = e ? atoi(e) : 5; }
+                const int bn2 = 5;
                 if (bn2 >= 4 && (bits == 0x12 || bits == 0x11)) {
                     VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
                                          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -9229,7 +9229,7 @@ static void exec_ops(const uint8_t *p, const uint8_t *end) {
             }
             if (g_order_keep && S.pass_open == 1 && !(bits & ~g_order_keep)) { g_order_pending = 1; break; }   // (g_order_keep)
             vk_end_pass();
-            { static int bn = -1; if (bn < 0) { const char *e = getenv("DM_VK_BAR_NARROW"); bn = e ? atoi(e) : 5; }
+            { const int bn = 5;
               int cs_open = vk_cs_chained(vk_cmd_peek());
               VkAccessFlags cs_dst_a = cs_open ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : 0;
               VkPipelineStageFlags cs_dst_s = cs_open ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : 0;
