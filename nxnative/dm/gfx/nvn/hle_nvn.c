@@ -2420,9 +2420,15 @@ static uint64_t sub_copy(uint64_t h) {
         size_t at = sub_flat(h, c, cap - 8); op_hdr e = {OP_END, 8}; memcpy(c + at, &e, 8);
         g_flat_bytes += at + 8; return (uint64_t)(uintptr_t)c;
     }
+    size_t total = 8;
+    if (ctl_handle_ok(h)) {
+        ctl_iter sz_it = { (const uint8_t *)(uintptr_t)h, 0 }; uint64_t sz_v;
+        while (ctl_next(&sz_it, &sz_v)) total += ctl_chunk_bytes(sz_v);
+    }
     size_t hint = atomic_load_explicit(&g_sub_last_cap, memory_order_relaxed);
+    size_t need = total > (hint ? hint : 262144) ? total : (hint ? hint : 262144);
     size_t cap = 0, at = 0;
-    uint8_t *c = sub_buf_alloc(hint ? hint : 262144, &cap);
+    uint8_t *c = sub_buf_alloc(need, &cap);
     if (ctl_handle_ok(h)) {
         ctl_iter it = { (const uint8_t *)(uintptr_t)h, 0 }; uint64_t v;
         while (ctl_next(&it, &v)) {
