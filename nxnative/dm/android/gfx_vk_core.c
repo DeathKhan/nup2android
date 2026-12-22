@@ -2490,7 +2490,7 @@ static void df_add(int kind, void *a, void *b) {
 enum { IMG_CLASSES = 18, IMG_BLOCK = 32 << 20 };
 #define IMG_SLOT_MAX ((VkDeviceSize)2 << 20)
 typedef struct imgblk { VkDeviceMemory m; uint32_t type, cls, nslot, nfree; uint64_t bits[128]; struct imgblk *next; } imgblk;   // bits: 1 = slot free
-typedef struct { imgblk *b; uint32_t slot; } imgsub;
+typedef struct { imgblk *b; uint32_t slot, count; } imgsub;
 static imgblk *g_imgblk[IMG_CLASSES]; static pthread_mutex_t g_imgblk_mu = PTHREAD_MUTEX_INITIALIZER;
 static VkDeviceSize img_class_size(int c) { return (c & 1 ? 6144ull : 4096ull) << (c >> 1); }   // 4K, 6K, 8K, 12K, 16K, 24K, ... 2M
 static imgblk *img_block_new(int c, uint32_t type) {   // a block of the class, every slot free (not in the list yet); NULL: no memory
@@ -2665,6 +2665,56 @@ VkDeviceMemory vk_image_memory(const VkMemoryRequirements *req, uint32_t type, V
     if (g_prof_on) { clock_gettime(CLOCK_MONOTONIC, &b); __atomic_add_fetch(&g_prof2_ns[5], (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)), __ATOMIC_RELAXED); }
     return m;
 }
+// Called with g_imgblk_mu held, just like the slot search.
+static int img_runs_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("DM_VK_IMG_RUNS");
+        enabled = e && !strcmp(e, "1");
+    }
+    return enabled;
+}
+
+// Only consider existing image blocks with at most one bitmap word. Keep
+// the class refill reserve available for ordinary single-slot allocations.
+// Ordinary images grow from the low end, so borrow from the high end.
+static VkDeviceMemory img_borrow_run(const VkMemoryRequirements *req, uint32_t type,
+                                     VkDeviceSize *off, void **sub) {
+    if (req->alignment > 4096 || !req->size || req->size > IMG_BLOCK / 2) return VK_NULL_HANDLE;
+    imgblk *best = NULL;
+    VkDeviceSize waste = UINT64_MAX;
+    uint32_t first = 0, count = 0;
+    for (int c = IMG_CLASSES - 1; c >= 0; c--) {
+        VkDeviceSize step = img_class_size(c);
+        if (step < (128u << 10)) break;
+        uint32_t n = (uint32_t)((req->size + step - 1) / step);
+        VkDeviceSize pad = n * step - req->size;
+        if (n < 2 || n > 60 || pad >= waste || pad > req->size / 4) continue;
+        for (imgblk *b = g_imgblk[c]; b; b = b->next) {
+            uint32_t reserve = b->nslot / 4;
+            if (reserve < 4) reserve = 4;
+            if (b->type != type || b->nslot > 64 || b->nfree < n + reserve) continue;
+            uint64_t starts = b->bits[0];
+            for (uint32_t i = 1; i < n && starts; i++) starts &= b->bits[0] >> i;
+            if (!starts) continue;
+            best = b;
+            first = 63u - (uint32_t)__builtin_clzll(starts);
+            count = n;
+            waste = pad;
+            break;
+        }
+    }
+    if (!best) return VK_NULL_HANDLE;
+    imgsub *s = malloc(sizeof *s);
+    if (!s) return VK_NULL_HANDLE;
+    best->bits[0] &= ~(((1ull << count) - 1) << first);
+    best->nfree -= count;
+    *s = (imgsub){best, first, count};
+    *sub = s;
+    *off = first * img_class_size(best->cls);
+    return best->m;
+}
+
 static VkDeviceMemory vk_image_memory_(const VkMemoryRequirements *req, uint32_t type, VkDeviceSize *off, void **sub) {
     *off = 0; *sub = NULL; t_img_soft_failed = 0;
     int c = 0; while (c < IMG_CLASSES && img_class_size(c) < req->size) c++;
@@ -2673,8 +2723,11 @@ static VkDeviceMemory vk_image_memory_(const VkMemoryRequirements *req, uint32_t
         spare_cfg(); int left;
         pthread_mutex_lock(&g_imgblk_mu);
         m = img_spare_take(req->size, type, t_img_soft, &left);
+        if (!m && !t_img_soft && req->size <= IMG_BLOCK / 2 && img_runs_enabled())
+            m = img_borrow_run(req, type, off, sub);
         if (!m && !t_img_soft) { g_own_sync++; g_own_sync_b += req->size; }
         pthread_mutex_unlock(&g_imgblk_mu);
+        if (*sub) return m;
         if (m) { if (!left) img_own_ahead(type, req->size); return m; }
         if (t_img_soft) return img_soft_request(-1, type, req->size);
         VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req->size, type};
@@ -2692,11 +2745,16 @@ static VkDeviceMemory vk_image_memory_(const VkMemoryRequirements *req, uint32_t
     int ahead = 0; if (b->nfree < 4 && (VkDeviceSize)b->nslot * img_class_size(c) <= (8u << 20)) { uint32_t fr = 0; for (imgblk *o = g_imgblk[c]; o; o = o->next) if (o->type == type) fr += o->nfree; ahead = fr < 4; }   // (DM_VK_IMG_AHEAD)   // (blocks up to 8 MB only: a 32 MB block made ahead may stay mostly empty)
     pthread_mutex_unlock(&g_imgblk_mu);
     if (ahead) img_ahead_request(c, type);
-    imgsub *s = malloc(sizeof *s); s->b = b; s->slot = i; *sub = s; *off = (VkDeviceSize)i * img_class_size(c);
+    imgsub *s = malloc(sizeof *s); s->b = b; s->slot = i; s->count = 1; *sub = s; *off = (VkDeviceSize)i * img_class_size(c);
     return b->m;
 }
-static void img_sub_free(imgsub *s) {   // the slot is free again; blocks are kept (the next images of the class take them)
-    pthread_mutex_lock(&g_imgblk_mu); s->b->bits[s->slot >> 6] |= 1ull << (s->slot & 63); s->b->nfree++; pthread_mutex_unlock(&g_imgblk_mu); free(s);
+static void img_sub_free(imgsub *s) {
+    pthread_mutex_lock(&g_imgblk_mu);
+    // Every borrowed range fits in one word. Ordinary slots may use any word.
+    s->b->bits[s->slot >> 6] |= ((1ull << s->count) - 1) << (s->slot & 63);
+    s->b->nfree += s->count;
+    pthread_mutex_unlock(&g_imgblk_mu);
+    free(s);
 }
 void vk_defer_free_buffer(VkBuffer b, VkDeviceMemory m) { df_add(0, (void *)b, (void *)m); }
 void vk_defer_free_image_sub(VkImage i, void *sub) { df_add(4, (void *)i, sub); }

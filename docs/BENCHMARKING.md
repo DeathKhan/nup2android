@@ -86,3 +86,9 @@ On Android, `DM_NVN_NQ_STREAM=1` allows logical queue replay to start on a compl
 With the same prerequisites, `DM_NVN_NQ_STREAM=2` starts after 128 KiB and allows a second handoff after another 256 KiB. Both points fall between complete control entries. A wait or fence ends eligibility for the second handoff. The producer can finish the remaining commands while the worker processes the middle section.
 
 The replay worker keeps the same submission open until the producer finishes. Event signals and fences still cover their original commands. Compare displayed intervals, CPU time, GPU time and screenshots with the same warmed cache. Shorter elapsed time can come from overlap even when CPU usage increases.
+
+## Reusing consecutive image slots
+
+On Android, `DM_VK_IMG_RUNS=1` lets a foreground image borrow adjacent free slots when no suitable standalone spare is available. This experiment is off by default. It keeps a reserve for small images and returns the full range at the existing GPU retirement point. It never waits for the allocation helper. Requests that do not fit use the usual allocation path.
+
+Compare from launch with the same camera route and prewarmed pipelines. Check allocation time on the recording thread, live image memory, display intervals and slow game frames. Borrowing slots may make another class block necessary later.
