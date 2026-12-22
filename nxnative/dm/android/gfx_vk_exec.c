@@ -4092,7 +4092,7 @@ enum { MEMO_CB = 48 }; // bounded CBUF/direct-SSBO/c0/claim dependencies
 // hub collected about 18,500 sets a frame for 6,300 different ones. An entry keeps the images its set was collected with (g_stimg: what the feedback checks read),
 // put back when a hit is not the entry of the draw before; one that reads the push bank holds only while the push constants are unchanged (g_memo_push).
 // DM_VK_X_MEMO1=1 (start-up): one entry a stage, as before
-enum { MEMO_N = 1024 };
+enum { MEMO_N = 2048 };
 typedef struct { vkshader_t *s; uint64_t epoch, bind, ssbo, ubo, ubd, tex, samp, h, um, im, sig, push; uint32_t pool, binst, dofs[96]; int ncb, nimg, uses_push; uint8_t no_cbuf, no_sbuf, no_c0; uint8_t ci[MEMO_CB], cpos[MEMO_CB]; VkDescriptorBufferInfo cd[MEMO_CB]; VkDescriptorSet set; stimg_t img[32]; } set_memo_t;
 static set_memo_t g_smt[3][MEMO_N], *g_smcur[3], *g_smsaved[3], *g_smown[3]; static uint64_t g_memo_push = 1;   // g_smcur: the entry of the last hit; g_smsaved: of the last collection (NULL: not kept); g_smown: whose images g_stimg holds
 static uint64_t g_memo_why[10]; static uint64_t g_state_gen;   // commands replayed that change what a draw is drawn with, other than uniform buffers (exec_ops)
@@ -4100,9 +4100,17 @@ static inline uint64_t bind_sig_of(int op, int slot, uint64_t h, uint64_t sq) { 
 static inline set_memo_t *set_memo_slot(int st, const vkshader_t *s) {
     static int one = -1;
     if (one < 0) { const char *e = getenv("DM_VK_X_MEMO1"); one = e && atoi(e); }
+    if (one) return &g_smt[st][0];
     uint64_t x = (uint64_t)(uintptr_t)s * 0x9E3779B97F4A7C15ull ^ S.bind_sig[st];
     x ^= x >> 29;
-    return &g_smt[st][one ? 0 : (x * 0xD6E8FEB86659FD93ull >> 40) % MEMO_N];
+    unsigned base = ((unsigned)(x * 0xD6E8FEB86659FD93ull >> 40) % (MEMO_N / 4)) * 4u;
+    set_memo_t *evict = &g_smt[st][base];
+    for (unsigned i = 0; i < 4; i++) {
+        set_memo_t *m = &g_smt[st][base + i];
+        if (m->s == s && m->sig == S.bind_sig[st]) return m;
+        if (m->epoch != g_set_epoch) evict = m;
+    }
+    return evict;
 }
 uint64_t g_set_memo, g_set_memo_bad;   // memo hits, and differences the verify mode found
 extern uint64_t g_ubd_gen; uint32_t vk_pool_gen(void);
