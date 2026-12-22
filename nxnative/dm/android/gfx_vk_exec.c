@@ -5434,6 +5434,20 @@ static int fd_reads_ssbo(const vkshader_t *sh) {
     for (int i = 0; i < sh->nbind; i++) if (sh->b[i].kind == RK_SBUF || (sh->b[i].kind == RK_DRV && sh->b[i].reg == 0)) return 1;
     return 0;
 }
+// The two snapshots span blend through vertex streams and viewport through
+// alpha reference. A draw can keep their equality through buffer bindings.
+// Other commands and new command lists require a full comparison again.
+static int g_fd_static_clean;
+static inline int fd_preserves_static(unsigned op) {
+    switch (op) {
+    case OP_DRAW: case OP_DRAW_IDX:
+    case OP_BIND_VBUF: case OP_BIND_VBUF1:
+    case OP_BIND_UBO: case OP_BIND_UBO_SMALL: case OP_BIND_SSBO:
+        return 1;
+    default:
+        return 0;
+    }
+}
 static int fd_same(int prim, int indexed, int var) {
     uint32_t vk_pool_gen(void); int w, ssbo_other = 0;
     // the storage buffers: their change counter first, and their bytes only when it moved. The game binds a register to another buffer and back between two draws
@@ -5465,9 +5479,9 @@ static int fd_same(int prim, int indexed, int var) {
     else if ((const void *)S.prog != g_fd.prog || S.prog_ok != g_fd.prog_ok || memcmp(S.sh, g_fd.sh, sizeof S.sh)) w = 3;
     else if (memcmp(S.bind_sig, g_fd.bind_sig, sizeof S.bind_sig)) w = 4;
     else if (ssbo_other) w = 5;
-    else if (memcmp(&S.blend, g_fd.a, sizeof g_fd.a)) w = 6;
+    else if (!g_fd_static_clean && memcmp(&S.blend, g_fd.a, sizeof g_fd.a)) w = 6;
     else if (g_memo_push != g_fd.push_gen) w = 7;   // (counted where the graphics bank changes, push_constants)
-    else if (memcmp(&S.vp, g_fd.b, sizeof g_fd.b)) w = 8;
+    else if (!g_fd_static_clean && memcmp(&S.vp, g_fd.b, sizeof g_fd.b)) w = 8;
     else w = 0;
     if (!w || w == 5) {
         enum table_reuse_reason reason = fd_table_reuse_reason();
@@ -5490,8 +5504,9 @@ static int fd_same(int prim, int indexed, int var) {
               (unsigned long long)atomic_load(&g_nat_rec[4]), (unsigned long long)atomic_load(&g_nat_rec[5]), (unsigned long long)atomic_load(&g_nat_rec[6]), (unsigned long long)atomic_load(&g_nat_rec[7])); } }
     // Storage can differ only when every other existing fast-draw condition
     // still holds. Preserve the original reason counters and default-off path.
-    if (w == 5 && g_fast_storage && !memcmp(&S.blend, g_fd.a, sizeof g_fd.a) &&
-        g_memo_push == g_fd.push_gen && !memcmp(&S.vp, g_fd.b, sizeof g_fd.b)) return 2;
+    if (w == 5 && g_fast_storage && (g_fd_static_clean || !memcmp(&S.blend, g_fd.a, sizeof g_fd.a)) &&
+        g_memo_push == g_fd.push_gen && (g_fd_static_clean || !memcmp(&S.vp, g_fd.b, sizeof g_fd.b))) return 2;
+    if (!w) g_fd_static_clean = 1;
     return !w;
 }
 #include "gfx_vk_fast_storage.inc"
@@ -5717,6 +5732,7 @@ static int prepare_draw(int prim, int indexed) {
         if (g_fd.ok) { g_fd.prim = prim; g_fd.indexed = indexed; g_fd.sub_pass = g_sub_pass; g_fd.nsets = nsets; g_fd.binst = g_draw_binst; g_fd.pool = vk_pool_gen(); g_fd.ndofs = ndofs; g_fd.gen = g_cmd_gen; g_fd.epoch = g_set_epoch;
             g_fd.p = p; g_fd.prog = (const void *)S.prog; memcpy(g_fd.sh, S.sh, sizeof S.sh); g_fd.prog_ok = S.prog_ok; g_fd.ssbo_gen = g_ssbo_gen[0] + g_ssbo_gen[1] + g_ssbo_gen[2]; memcpy(g_fd.ssbo, S.ssbo, sizeof g_fd.ssbo); memcpy(g_fd.stage_gen, g_ssbo_gen, sizeof g_fd.stage_gen); g_fd.reads_ssbo = fd_reads_ssbo(S.sh[0]) || fd_reads_ssbo(S.sh[1]) || fd_reads_ssbo(S.sh[2]); g_fd.push_gen = g_memo_push; memcpy(g_fd.bind_sig, S.bind_sig, sizeof S.bind_sig);
             memcpy(g_fd.a, &S.blend, sizeof g_fd.a); memcpy(g_fd.b, &S.vp, sizeof g_fd.b);
+            g_fd_static_clean = 1;
             memcpy(g_fd.sets, sets, sizeof g_fd.sets); g_fd.tbl = tbl; memcpy(g_fd.dall, dall, sizeof *dall * ndofs); g_fd.k = k; memcpy(g_fd.at, at, sizeof g_fd.at); g_fd.tex = g_tex_gen; g_fd.samp = __atomic_load_n(&g_samp_gen, __ATOMIC_ACQUIRE);
             g_fd.poolmask = poolmask; g_fd.handle_table = ts != NULL; g_fd.table_frame = g_tex_frame; g_fd.ubd = g_ubd_gen; }
     }
@@ -8629,9 +8645,11 @@ done:
     { static int n; static uint64_t tq; tq += queued; if (queued && (n++ < 16 || n % 64 == 0)) VKLOG("batch: %d pipelines of the rest of the submission queued ahead of their draws (%d draws read%s, %.2f ms; %llu queued, %llu taken so far)", queued, draws, stopped ? ", stopped at the cap" : "", (tick() - t0) / 1e6, (unsigned long long)tq, (unsigned long long)g_pred_hit); }
 }
 static void exec_ops(const uint8_t *p, const uint8_t *end) {
+    g_fd_static_clean = 0;
     for (;;) {
         if (end && p >= end) return;
         op_hdr h; memcpy(&h, p, sizeof h);
+        if (!fd_preserves_static(h.op)) g_fd_static_clean = 0;
         if (h.op < 64) g_sub_ops[h.op]++;
         static uint64_t skip = ~0ull; if (skip == ~0ull) { skip = 0; const char *e = getenv("DM_VK_SKIP_OPS"); for (const char *q = e; q && *q;) { char *n; long v = strtol(q, &n, 10); if (n == q) break; if (v > 0 && v < 64) skip |= 1ull << v; q = *n ? n + 1 : n; } }   // debugging: record ops not replayed
         if (h.op < 64 && h.op > 3 && (skip >> h.op & 1)) { p += h.size; continue; }
