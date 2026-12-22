@@ -573,6 +573,32 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
         const uint8_t *start = p;
         while(p<pe) { op_hdr h; memcpy(&h,p,8);
             if(h.size<8 || h.size&7 || h.size>(size_t)(pe-p)) die("NVN command list %p: record {op %u, size %u} at %p, %zu bytes into its piece of %zu at %p",(const void *)list,h.op,h.size,(const void *)p,(size_t)(p-ctl_addr(v)),ctl_chunk_bytes(v),(const void *)ctl_addr(v));
+            // Common vertex layout pair. The two remembered records are
+            // independently validated and need not be adjacent in memory.
+            // Compare both headers and both payloads before skipping either.
+            if (layout && h.op == OP_BIND_VATTR && sizes[0] == 80 &&
+                sizes[1] == 144 && (size_t)(pe - p) >= 224 &&
+                (nq_layout_equal(last[0], p, 80) & nq_layout_equal(last[1], p + 80, 144))) {
+                if (p != start) nq_span(j, start, (size_t)(p - start));
+                p += 224;
+                start = p;
+                elided += 2;
+                saved += 224;
+                misses = 0;
+                // The following single-buffer bind and indexed draw have
+                // only no-op address visitors. Keep their full bytes in the
+                // open span and never read across a piece boundary.
+                if ((size_t)(pe - p) >= 64) {
+                    op_hdr vbuf, draw;
+                    memcpy(&vbuf, p, 8);
+                    memcpy(&draw, p + 24, 8);
+                    if (vbuf.op == OP_BIND_VBUF1 && vbuf.size == 24 &&
+                        draw.op == OP_DRAW_IDX && (draw.size == 40 || draw.size == 72) &&
+                        draw.size <= (size_t)(pe - p) - 24)
+                        p += 24 + draw.size;
+                }
+                continue;
+            }
             if (layout && (h.op == OP_BIND_VATTR || h.op == OP_BIND_VSTREAM)) {
                 unsigned slot = h.op == OP_BIND_VSTREAM;
                 if (sizes[slot] == h.size && nq_layout_equal(last[slot], p, h.size)) {

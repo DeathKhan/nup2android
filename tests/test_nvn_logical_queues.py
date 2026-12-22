@@ -274,6 +274,38 @@ static void check_layout(void) {
    assert(!memcmp(node->bytes+base.n,pair.bytes+24,pair.n-24));
    free(node->bytes);free(node);
  }
+ // Full-size layout pairs can be followed by a compact vertex buffer
+ // and either form of indexed draw. Preserve every payload byte and
+ // fall back for a changed stream or a new piece before the draw.
+ commands layouts={0}, binds={0}, draws={0};
+ uint8_t raw[136]={0};
+ emit(&layouts,OP_BIND_VATTR,raw,72);
+ emit(&layouts,OP_BIND_VSTREAM,raw,136);
+ raw[4]=13;
+ emit(&binds,OP_BIND_VBUF1,raw,16);
+ for (int indirect=0;indirect<=1;indirect++) {
+   draws.n=0;
+   raw[31]=17; raw[63]=42;
+   emit(&draws,OP_DRAW_IDX,raw,indirect?64:32);
+   commands series={0};
+   memcpy(cmd_bytes(&series),layouts.bytes,layouts.n);
+   memcpy(series.bytes+layouts.n,binds.bytes,binds.n);
+   memcpy(series.bytes+layouts.n+binds.n,draws.bytes,draws.n);
+   size_t cut=layouts.n+binds.n;
+   for(int split=0;split<=1;split++) for(int changed=0;changed<=1;changed++) {
+     series.bytes[layouts.n-1]=changed;
+     uint64_t stream[]={ctl_e(CTL_CHUNK,layouts.bytes,layouts.n),
+         ctl_e(CTL_CHUNK,series.bytes,split?cut:cut+draws.n),
+         ctl_e(CTL_CHUNK,draws.bytes,split?draws.n:0)|CTL_LAST};
+     nq_job test={0};nq_layout=2;nq_flatten(&test,(const void *)stream);nq_end(&test);nq_layout=old;
+     nq_node *node=test.first;
+     size_t kept=changed?144:0;
+     assert(node==test.last && node->length==cut+draws.n+kept+8);
+     assert(!memcmp(node->bytes,layouts.bytes,layouts.n));
+     assert(!memcmp(node->bytes+layouts.n,series.bytes+layouts.n-kept,kept+binds.n+draws.n));
+     free(node->bytes);free(node);
+   }
+ }
  // First 64 writes differ. During the pause the game changes the binding
  // back. The first write on resumption must survive, the next may disappear.
  uint64_t pieces[321];
