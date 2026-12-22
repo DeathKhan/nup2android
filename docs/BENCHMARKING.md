@@ -78,3 +78,9 @@ Use `DM_NVN_NQ_STATS=1` to see omitted writes, bytes and pause counts every 300 
 To measure command queue prefetch, launch the same warmed host with `--env DM_NVN_NQ_PREFETCH=0` (default) and `--env DM_NVN_NQ_PREFETCH=16` in both orders. The setting counts upcoming control entries and is capped at 64. The queue hints up to four cache lines per piece, stops at the last entry or a link, and starts again when the main walker follows the link. A single record with an implicit length gets only a header hint. No command data is retained.
 
 Keep `--env DM_NVN_NQ_SPAN=1 --env DM_NVN_NQ_STATS=1` fixed for this comparison. Compare the `queue copy frame` lines for equivalent 300-job windows and check the byte counts. This timer includes setup, copying and object snapshots for jobs of at least 128 KiB. Measure displayed FPS separately and compare frame and GPU percentiles at matching clocks. The timings overlap.
+
+## Streaming command lists
+
+On Android, `DM_NVN_NQ_STREAM=1` allows logical queue replay to start on a complete piece of a large recording while the submitting thread copies the rest. This requires `DM_NVN_ENQ_FAST=2`, one handle, an empty queue and a contiguous command block of at least 256 KiB, optionally following waits. Capture disables it. The default is off.
+
+The replay worker keeps the same submission open until the producer finishes. Event signals and fences still cover their original commands. Compare displayed intervals, CPU time, GPU time and screenshots with the same warmed cache. Shorter elapsed time can come from overlap even when CPU usage increases.

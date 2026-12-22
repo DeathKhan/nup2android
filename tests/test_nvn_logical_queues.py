@@ -329,7 +329,92 @@ static void check_layout(void) {
  free(full.first->bytes);free(full.first);
 }
 
+static int check_stream(void) {
+    int stream = atoi(getenv("TEST_STREAM"));
+    enabled=1; frame_now=3;
+    queue_t a={.serial=1};
+    uint32_t word=0;
+    commands one={0},two={0},three={0};
+    mark(&one,11); mark(&two,22);mark(&three,33);
+    event(&two,OP_SIGNAL_EVENT,&word,7);
+    // One padded marker ends exactly on the streaming threshold. The next
+    // piece signals an event. The three pieces share one submission fence.
+    uint8_t *large=cmd_arena()+CMD_RECORDS;
+    memcpy(large,one.bytes,one.n);
+    ((op_hdr *)large)->size=(256u << 10);
+    for(int j=0;j<32;j++) {
+        int hold=(j/2)%2;
+        if(hold)nvn_queue_test_hold(1);
+        uint64_t entries[]={ctl_e(CTL_CHUNK,large,(256u << 10)),ctl_e(CTL_CHUNK,two.bytes,two.n),ctl_e(CTL_CHUNK,three.bytes,three.n)|CTL_LAST};
+        uint64_t handle=(uintptr_t)entries;
+        int before=nids;
+        sync_t done={0};
+        nvn_queue_submit(&a,1,&handle);
+        nvn_queue_fence(&a,&done);
+        if(hold) { assert(!nvn_sync_wait(&done,0));nvn_queue_test_hold(0); }
+        finish(&done);retired();
+        assert(nmarkers==3*(j+1)&&markers[nmarkers-3]==11&&markers[nmarkers-2]==22&&markers[nmarkers-1]==33);
+        assert(nids-before==1+stream);
+        assert(atomic_load(&last_fence)==j+1 && word==7);word=0;
+        assert(replay_ids[nids-1]==replay_ids[before]);
+    }
+    if (stream) {
+        // Stop the producer after the first piece. The worker can consume it,
+        // but cannot submit, retire the job or publish its fence yet.
+        nq_job *job = calloc(1, sizeof *job);
+        assert(job);
+        job->receipt = nq_new();
+        job->objects.klen = 16;
+        job->frame = 3;
+        nq_id_assign(job);
+        uint64_t prefix = ctl_e(CTL_CHUNK, one.bytes, one.n) | CTL_LAST;
+        nq_flatten(job, (const uint8_t *)&prefix);
+        nq_stream_state state = {.queue = &a};
+        nq_job *tail = nq_stream_start(&state, job);
+        assert(tail == &state.suffix);
+        sync_t done = {0};
+        nvn_queue_fence(&a, &done);
+        uint64_t start = now_ns();
+        for (;;) {
+            pthread_mutex_lock(&mock_mu);
+            int seen = nmarkers == 97;
+            pthread_mutex_unlock(&mock_mu);
+            if (seen) break;
+            assert(now_ns() - start < 2000000000ull);
+            usleep(100);
+        }
+        assert(!nvn_sync_wait(&done, 0) && atomic_load(&last_fence) == 32);
+        // Keep the real event cut in the suffix. The last marker must wait.
+        volatile uint32_t gate = 0;
+        commands rest = {0};
+        mark(&rest, 44);
+        event(&rest, OP_WAIT_EVENT, &gate, 1);
+        mark(&rest, 55);
+        uint64_t handle = ctl_e(CTL_CHUNK, rest.bytes, rest.n) | CTL_LAST;
+        nq_flatten(tail, (const uint8_t *)&handle);
+        nq_end(tail);
+        nq_stream_finish(&state);
+        while (atomic_load(&completed) < 33) {
+            assert(now_ns() - start < 2000000000ull);
+            usleep(100);
+        }
+        assert(!nvn_sync_wait(&done, 0));
+        pthread_mutex_lock(&mock_mu);
+        assert(nmarkers == 98 && markers[97] == 44);
+        pthread_mutex_unlock(&mock_mu);
+        nvn_event_publish(&gate, 0, 1);
+        finish(&done);
+        retired();
+        assert(nmarkers == 99 && markers[98] == 55 && atomic_load(&last_fence) == 34);
+        assert(!nq_building);
+    }
+    nvn_queue_forget(&a);
+    assert(!registry_pins&&!prog_pins&&!tex_pins);
+    return 0;
+}
+
 int main(void) {
+ if (getenv("TEST_STREAM")) return check_stream();
  check_copies();check_layout();check_lookahead();
  atomic_store(&frame_now,3);
  // Disabled hooks preserve physical ticket representation and release-ordered stores.
@@ -398,6 +483,14 @@ class LogicalQueues(unittest.TestCase):
                 "-I"+str(ROOT/"nxnative/dm/gfx/nvn/include"),
                 "-I"+str(ROOT/"nxnative/dm/android/compat/include"),
                 str(c), str(ROOT/"nxnative/dm/gfx/nvn/nvn_capture.c"), "-o", str(exe)], check=True)
+            for stream, fast, capture, expected in ((0, 2, False, 0), (1, 2, False, 1),
+                                                     (1, 1, False, 0), (1, 2, True, 0)):
+                env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0", DM_NVN_ENQ_FAST=str(fast),
+                           DM_NVN_NQ_STREAM=str(stream), TEST_STREAM=str(expected))
+                env.pop("DM_NVN_CAPTURE", None)
+                if capture:
+                    env["DM_NVN_CAPTURE"] = "1:1:unused"
+                subprocess.run([str(exe)], check=True, timeout=15, env=env)
             for span, ahead, expected in (
                 (0, None, 0), (1, 0, 0), (0, 1, 1), (1, 4, 4),
                 (1, 16, 16), (1, 64, 64), (1, 65, 64), (1, -1, 0),

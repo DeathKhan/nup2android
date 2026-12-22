@@ -41,6 +41,10 @@ typedef struct nq_receipt { unsigned refs, published; uint64_t fence, present; }
 typedef struct nq_signal { volatile uint32_t *event; unsigned mode; uint32_t value; } nq_signal;
 typedef struct nq_node {
     struct nq_node *next;
+    // A closed prefix can run while its producer finishes the same submission.
+    // Only the worker reads continuation, after observing ready under nq_mu.
+    struct nq_node *continuation;
+    unsigned streaming, ready;
     uint8_t *bytes; size_t length, capacity;
     unsigned kind, mode, closed, waiting; volatile uint32_t *event; uint32_t value;
     uint64_t wait_fence, event_predecessor; unsigned wait_kind; const sync_t *sync_source; nq_receipt *receipt;
@@ -48,7 +52,7 @@ typedef struct nq_node {
     tex_t texture; double period; int crop[4];
 } nq_node;
 static pthread_once_t nq_copy_once = PTHREAD_ONCE_INIT;
-static int nq_spans, nq_stats, nq_prefetch, nq_layout;
+static int nq_spans, nq_stats, nq_prefetch, nq_layout, nq_stream;
 static void nq_copy_init(void) {
     const char *e = getenv("DM_NVN_NQ_SPAN");
     nq_spans = e && atoi(e) == 1;
@@ -56,6 +60,8 @@ static void nq_copy_init(void) {
     long ahead = e ? strtol(e, NULL, 10) : 0;
     nq_prefetch = ahead > 64 ? 64 : ahead > 0 ? (int)ahead : 0;
 #ifdef __ANDROID__
+    e = getenv("DM_NVN_NQ_STREAM");
+    nq_stream = e && !strcmp(e, "1") && !getenv("DM_NVN_CAPTURE");
     e = getenv("DM_NVN_NQ_LAYOUT");
     nq_layout = e && !strcmp(e, "2") ? 2 : e && !strcmp(e, "1");
 #endif
@@ -118,6 +124,7 @@ static pthread_mutex_t nq_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t nq_cv = PTHREAD_COND_INITIALIZER;
 static pthread_once_t nq_once = PTHREAD_ONCE_INIT;
 static nq_queue *nq_queues;
+static unsigned nq_building;   // nq_mu: a suffix can still contain a GPU event writer
 static int nq_test_held;   // nvn_queue_test_hold: replay takes no queued work while set (unit tests only)
 // The last GPU write of each event word not yet landed: its submission's fence, and for a WRITE signal the value it leaves (exact). A wait the queued value satisfies needs no
 // completion: its continuation is encoded after the writer's on the one ordered Metal queue, as the next submission of one NVN queue is, and memory the writer's completion lands
@@ -264,7 +271,7 @@ static void *nq_worker(void *unused) {
 #ifdef __ANDROID__
             // Pass 2 (DM_VK_EVENT_GATE=1): only when NO queue has ready work, pick a parked queue whose wait is on a pure CPU-written event
             // (no in-flight GPU writer and no queued OP_SIGNAL_EVENT for that word anywhere in nq_queues), arm a held CPU gate, and pre-record!
-            if(mapped_event_wait && vk_event_gate_on && vk_event_gate_arm && vk_event_gate_on()) {
+            if(mapped_event_wait && !nq_building && vk_event_gate_on && vk_event_gate_arm && vk_event_gate_on()) {
                 for(nq_queue *gq=nq_queues;gq;gq=gq->next) {
                     nq_job *gj=gq->first; if(!gj||!gj->first) continue;
                     nq_node *gn=gj->first;
@@ -330,6 +337,20 @@ static void *nq_worker(void *unused) {
                 nvn_cap_submit(1,&handle);
                 mtl_sub_begin(); ft_del_drain(); nvn_ft_poll(); mtl_sub_index(&handle,1);
                 mtl_exec_rest(NULL,0); mtl_exec(n->bytes);
+                if (n->streaming) {
+                    // Only the fast producer can enter this path. It never needs
+                    // g_sub_mu to publish the remainder. Keep this submission open.
+                    pthread_mutex_lock(&nq_mu);
+                    while (!n->ready) pthread_cond_wait(&nq_cv, &nq_mu);
+                    pthread_mutex_unlock(&nq_mu);
+                    nq_node *rest = n->continuation;
+                    if (rest) {
+                        mtl_exec(rest->bytes);
+                        free(rest->bytes);
+                        free(rest->signals);
+                        free(rest);
+                    }
+                }
                 while(x_coal>1 && ncoal<(unsigned)x_coal && npfence<64 && ndjobs<64) {
                     pthread_mutex_lock(&nq_mu);
                     nq_job *j2=q->first;
@@ -374,6 +395,7 @@ static void *nq_worker(void *unused) {
                         free(n2); continue;
                     }
                     if(n2->kind==NQ_COMMANDS) {
+                        if (n2->streaming) { pthread_mutex_unlock(&nq_mu); break; }
                         j2->first=n2->next; if(!j2->first) j2->last=NULL;
                         coal[ncoal++]=n2;
                         pthread_mutex_unlock(&nq_mu);
@@ -546,7 +568,79 @@ static inline int nq_layout_equal(const uint8_t *a, const uint8_t *b, size_t n) 
     return !memcmp(a, b, n);
 }
 // A handle is the recording's control list (nvn_obj.h ctl_e): its pieces of records, its links to more control memory. Calls were copied in when they were recorded
-static void nq_flatten(nq_job *j,const uint8_t *list) {
+static void nq_enqueue(nq_queue *q,nq_job *j);
+static void nq_resolve_syncs(nq_job *j) {
+    for(nq_node *node=j->first;node;node=node->next) if(node->sync_source) {
+        if(node->kind==NQ_FENCE) nq_set_sync((sync_t *)node->sync_source,node->receipt); else nq_snapshot_sync(node,node->sync_source);
+        node->sync_source=NULL;
+    }
+}
+
+// Only the original job is queued, pinned and eventually retired. A producer
+// working on the remaining pieces keeps the snapshot map and the same job ID.
+// Its private suffix never appears in the list of live jobs.
+typedef struct {
+    queue_t *queue;
+    nq_node *prefix;
+    nq_job *job, suffix;
+    size_t prefix_bytes;
+    int eligible;
+} nq_stream_state;
+
+static nq_job *nq_stream_start(nq_stream_state *s, nq_job *j) {
+    s->eligible = 0;
+    nq_node *prefix = j->last;
+    // Never move a signal or a fence past a wait. Allow only leading waits
+    // and the first contiguous run of commands on an otherwise empty queue.
+    for (nq_node *n = j->first; n != prefix; n = n->next)
+        if (n->kind != NQ_EVENT && n->kind != NQ_SYNC) return j;
+    pthread_mutex_lock(&nq_mu);
+    nq_queue *q = nq_get(s->queue);
+    if (q->first) { pthread_mutex_unlock(&nq_mu); return j; }
+    s->job = j;
+    s->prefix = prefix;
+    s->prefix_bytes = prefix->length;
+    nq_end(j);
+    s->suffix.frame = j->frame;
+    s->suffix.id = j->id;
+    s->suffix.objects = j->objects;
+    s->suffix.owned = j->owned;
+    prefix->streaming = 1;
+    nq_building++;
+    nq_resolve_syncs(j);
+    nq_enqueue(q, j);
+    pthread_mutex_unlock(&nq_mu);
+    return &s->suffix;
+}
+
+static void nq_stream_finish(nq_stream_state *s) {
+    nq_job *job = s->job, *suffix = &s->suffix;
+    nq_node *prefix = s->prefix;
+    pthread_mutex_lock(&nq_mu);
+    nq_resolve_syncs(suffix);
+    nq_node *rest = suffix->first;
+    if (rest && rest->kind == NQ_COMMANDS) {
+        // Two immutable buffers, one logical command block and one fence.
+        prefix->continuation = rest;
+        suffix->first = rest->next;
+        rest->next = NULL;
+        for (unsigned i = 0; i < rest->signal_count; ++i) nq_signal_add(prefix, rest->signals[i]);
+    }
+    job->objects = suffix->objects;
+    job->owned = suffix->owned;
+    if (suffix->first) {
+        // The worker may already have removed the prefix from the queue.
+        if (job->last) job->last->next = suffix->first;
+        else job->first = suffix->first;
+        job->last = suffix->last;
+    }
+    nq_building--;
+    prefix->ready = 1;
+    pthread_cond_broadcast(&nq_cv);
+    pthread_mutex_unlock(&nq_mu);
+}
+
+static void nq_flatten_pieces(nq_job *j, const uint8_t *list, nq_stream_state *stream) {
     // Only compare immutable source records within this handle. Vulkan replaces
     // the attribute array and updates a stream range. Repeating the exact same
     // write to either is idempotent. Never infer equality from the source address.
@@ -639,10 +733,14 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
         }
         if (spans && start != pe) nq_span(j, start, (size_t)(pe - start));
         if(v&CTL_LAST) break;
+        if (stream && stream->eligible && j->last && j->last->kind == NQ_COMMANDS &&
+            j->last->length >= (256u << 10))
+            j = nq_stream_start(stream, j);
     }
     if (nq_layout && nq_stats && j->frame % 300 == 0 && (elided || sizes[0] || sizes[1] || pauses))
         LOG("[nvn] queue layout frame %llu: omitted %u repeated writes, %u bytes, pauses %u", (unsigned long long)j->frame, elided, saved, pauses);
 }
+static void nq_flatten(nq_job *j, const uint8_t *list) { nq_flatten_pieces(j, list, NULL); }
 static void nq_enqueue(nq_queue *q,nq_job *j) {
     if(q->last) q->last->next=j; else q->first=j; q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++; pthread_cond_broadcast(&nq_cv);
 #ifdef SEQ_ACTIVE
@@ -661,6 +759,7 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     SEQ("submit enter queue %llu frame %llu receipt %p handles %d", (unsigned long long)q->serial, (unsigned long long)j->frame, (void *)j->receipt, count);
 #endif
     pthread_once(&nq_copy_once, nq_copy_init);
+    nq_stream_state stream = {0};
     uint64_t start_ns = nq_stats ? now_ns() : 0;
     // No scheduler lock while copying descriptors or resolving shader libraries.
 #ifdef __ANDROID__
@@ -668,7 +767,15 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     if (!fast_sub) dm_host_mutex_lock(&g_sub_mu);
     void *pool=nq_pool_push(); if (!fast_sub) { dm_host_work++; mtl_prepare(); dm_host_work--; } nq_cost cost=nq_cost_begin();
     nq_id_assign(j);
-    for(int i=0;i<count;i++) nq_flatten(j,(const uint8_t *)(uintptr_t)handles[i]); nq_end(j);
+    if (fast_sub && nq_stream && count == 1) {
+        stream.eligible = 1;
+        stream.queue = q;
+        nq_flatten_pieces(j, (const uint8_t *)(uintptr_t)handles[0], &stream);
+        if (stream.job) j = &stream.suffix;
+    } else {
+        for (int i = 0; i < count; ++i) nq_flatten(j, (const uint8_t *)(uintptr_t)handles[i]);
+    }
+    nq_end(j);
     nq_cost_end(cost); nq_pool_pop(pool); if (!fast_sub) pthread_mutex_unlock(&g_sub_mu);
 #else
     dm_host_mutex_lock(&g_sub_mu); void *pool=nq_pool_push(); dm_host_work++; mtl_prepare(); dm_host_work--; nq_cost cost=nq_cost_begin();
@@ -677,7 +784,7 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
 #endif
     if (nq_stats) {
         static _Thread_local uint64_t ns, bytes, count;
-        size_t size = 0;
+        size_t size = stream.prefix_bytes;
         for (nq_node *node = j->first; node; node = node->next) size += node->length;
         if (size >= (128u << 10)) {
             ns += now_ns() - start_ns;
@@ -691,11 +798,9 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     }
     int waits=0; for(nq_node *node=j->first;node;node=node->next) waits|=node->kind==NQ_EVENT || node->kind==NQ_SYNC;
     nvn_cap_queue(q->serial,waits);
+    if (stream.job) { nq_stream_finish(&stream); return; }
     pthread_mutex_lock(&nq_mu);
-    for(nq_node *node=j->first;node;node=node->next) if(node->sync_source) {
-        if(node->kind==NQ_FENCE) nq_set_sync((sync_t *)node->sync_source,node->receipt); else nq_snapshot_sync(node,node->sync_source);
-        node->sync_source=NULL;
-    }
+    nq_resolve_syncs(j);
     nq_enqueue(nq_get(q),j); pthread_mutex_unlock(&nq_mu);
 }
 // The window retains this logical receipt until it reacquires or finalizes that image.
