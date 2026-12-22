@@ -1472,15 +1472,53 @@ static int ctl_handle_ok(NVNcommandHandle h) {
 
 // CallCommands: the called recording's pieces join the caller's list (its records run in place at submit, so its command memory must stay as it was until then; its control
 // memory need not). It takes no command memory
+static inline void ctl_put_fast(cmd_t *o, uint64_t e) {
+    if (__builtin_expect(o->ctl_mem && o->ctl_size - o->ctl_used >= 16, 1)) {
+        uint8_t *p = o->ctl_mem + o->ctl_used;
+        memcpy(p, &e, 8);
+        o->ctl_used += 8;
+        if (!o->ctl_list) o->ctl_list = p;
+        return;
+    }
+    ctl_put(o, e);
+}
+static inline void ctl_push_flush_fast(cmd_t *o, uint64_t e) {
+    if (o->ctl_q[0]) {
+        ctl_put_fast(o, o->ctl_q[0]);
+        o->ctl_q[0] = e;
+    } else {
+        o->ctl_q[0] = e;
+    }
+}
 NVN(nvnCommandBufferCallCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *h) {
     cmd_t *o = CB(c);
-    if (!o->recording) { LOG("[RED] CallCommands outside a recording"); return; }
+    if (__builtin_expect(!o->recording, 0)) { LOG("[RED] CallCommands outside a recording"); return; }
 #ifdef __ANDROID__
-    if (V_nat_rec()) {
+    if (__builtin_expect(V_nat_rec(), 0)) {
         nat_flush(c);
         if (!nvn_cmd_artifacts_enabled()) mtl_nat_begin(c);   // (the called commands draw and bind in between: this recording's next draw has no packets of its own)
     }
 #endif
+    if (__builtin_expect(!o->native_builder, 1)) {
+        if (o->chunk) ctl_chunk_close(o);
+        if (o->ctl_q[1]) ctl_flush(o);
+        for (int i = 0; i < n; i++) {
+            uint64_t hi = h[i];
+            if (__builtin_expect(!hi || (hi & 7) || (hi >> 47), 0)) { ctl_handle_ok(hi); continue; }
+            const uint8_t *e = (const uint8_t *)(uintptr_t)hi;
+            for (;;) {
+                uint64_t v; memcpy(&v, e, 8);
+                unsigned k = ctl_kind(v);
+                if (__builtin_expect(k == CTL_LINK, 0)) { e = ctl_addr(v); continue; }
+                if (__builtin_expect(!ctl_is_chunk(k), 0)) { LOG("[RED] NVN command list: control entry %#llx at %p is no piece", (unsigned long long)v, (const void *)e); break; }
+                uint64_t clean = v & ~CTL_LAST;
+                if (ctl_len(clean)) ctl_push_flush_fast(o, clean);
+                if (v & CTL_LAST) break;
+                e += 8;
+            }
+        }
+        return;
+    }
     for (int i = 0; i < n; i++) {
         if (!ctl_handle_ok(h[i])) continue;
         ctl_chunk_close(o);
@@ -1793,9 +1831,9 @@ NVN(nvnCommandBufferSetScissor, void, NVNcommandBuffer *c, int x, int y, int w, 
     if (g_rec_compact && (unsigned)x < 0x10000 && (unsigned)y < 0x10000 && (unsigned)w < 0x10000 && (unsigned)h < 0x10000) {
         uint16_t v[4] = {(uint16_t)x, (uint16_t)y, (uint16_t)w, (uint16_t)h}; memcpy(crec(c, OPC_SCISSOR, 0, 8), v, 8); return;
     }
-    *REC(c, OP_SCISSOR, p_scissor) = (p_scissor){x, y, w, h};
+    *(p_scissor *)rec_raw(c, OP_SCISSOR, sizeof(p_scissor)) = (p_scissor){x, y, w, h};
 }
-NVN(nvnCommandBufferSetDepthRange, void, NVNcommandBuffer *c, float n, float f) { *REC(c, OP_DEPTH_RANGE, p_depth_range) = (p_depth_range){n, f}; }
+NVN(nvnCommandBufferSetDepthRange, void, NVNcommandBuffer *c, float n, float f) { *(p_depth_range *)rec_raw(c, OP_DEPTH_RANGE, sizeof(p_depth_range)) = (p_depth_range){n, f}; }
 NVN(nvnCommandBufferBindProgram, void, NVNcommandBuffer *c, const NVNprogram *p, int stages) {
 #ifdef __ANDROID__
     mtl_nat_prog(c, p, stages);
@@ -1841,7 +1879,7 @@ NVN(nvnCommandBufferBindVertexBuffers, void, NVNcommandBuffer *c, int first, int
     if (V_nat_rec()) for (int i = 0; i < n; i++) mtl_nat_vbuf(c, first + i, rg[i].address, rg[i].size);
 #endif
     if (n == 1 && (unsigned)first < 16 && rg[0].size <= UINT32_MAX) {
-        *REC(c, OP_BIND_VBUF1, p_bind_vbuf1) = (p_bind_vbuf1){(uint32_t)first, (uint32_t)rg[0].size, rg[0].address}; return;
+        *(p_bind_vbuf1 *)rec_raw(c, OP_BIND_VBUF1, sizeof(p_bind_vbuf1)) = (p_bind_vbuf1){(uint32_t)first, (uint32_t)rg[0].size, rg[0].address}; return;
     }
     int fit = g_rec_compact && first >= 0; for (int i = 0; i < n && fit; i++) fit = rg[i].size <= UINT32_MAX;
     if (fit) { uint8_t *q = crec(c, OPC_VBUFS, (uint32_t)first | (uint32_t)n << 8, 12 * (size_t)n); for (int i = 0; i < n; i++) { put64(&q, rg[i].address); put32(&q, (uint32_t)rg[i].size); } return; }
@@ -1885,12 +1923,12 @@ static void ssbo_slot_check(int st, int i) {   // the replay keeps 16 storage bu
 NVN(nvnCommandBufferBindStorageBuffer, void, NVNcommandBuffer *c, NVNshaderStage st, int i, NVNbufferAddress a, size_t n) { st = st_host(st);
     ssbo_slot_check(st, i);
     NVNbufferRange r = {a, n}; if (rec_bufs(c, OP_BIND_SSBO, st, i, 1, &r, 256)) return;
-    *REC(c, OP_BIND_SSBO, p_bind_buf) = (p_bind_buf){st, i, a, n};
+    *(p_bind_buf *)rec_raw(c, OP_BIND_SSBO, sizeof(p_bind_buf)) = (p_bind_buf){st, i, a, n};
 }
 NVN(nvnCommandBufferBindStorageBuffers, void, NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNbufferRange *rg) { st = st_host(st);
     for (int i = 0; i < n; i++) ssbo_slot_check(st, first + i);
     if (rec_bufs(c, OP_BIND_SSBO, st, first, n, rg, 256)) return;
-    for (int i = 0; i < n; i++) *REC(c, OP_BIND_SSBO, p_bind_buf) = (p_bind_buf){st, first + i, rg[i].address, rg[i].size};
+    for (int i = 0; i < n; i++) *(p_bind_buf *)rec_raw(c, OP_BIND_SSBO, sizeof(p_bind_buf)) = (p_bind_buf){st, first + i, rg[i].address, rg[i].size};
 }
 // The backend's count of sampler registrations so far, kept with each texture / sampler bind (gfx_vk_tex.c: a bind sees the samplers as registered when it was recorded); 0 without one
 __attribute__((weak)) uint64_t mtl_samp_seq(void) { return 0; }
@@ -4207,7 +4245,7 @@ NVN_NOPROTO(nvnProgramSetSampleShading, NVNboolean, NVNprogram *p, int mode) { (
 // One combined handle: recorded as the hardware lays the command out, the handle 16 bytes in, where Luigi's Mansion 3 patches it after recording (nvn_obj.h p_bind_tex1)
 NVN(nvnCommandBufferBindTexture, void, NVNcommandBuffer *c, NVNshaderStage st, int i, NVNtextureHandle h) { st = st_host(st);
     int32_t tb = CB(c)->tex_base, sb = CB(c)->samp_base; uint64_t sseq = mtl_samp_seq();   // sseq: Android's Vulkan backend (gfx_vk_tex.c), 0 elsewhere
-    if (tb || sb || sseq) { *REC(c, OP_BIND_TEX1, p_bind_tex1) = (p_bind_tex1){st, i, (uint64_t)h, tb, sb, sseq}; return; }
+    if (tb || sb || sseq) { *(p_bind_tex1 *)rec_raw(c, OP_BIND_TEX1, sizeof(p_bind_tex1)) = (p_bind_tex1){st, i, (uint64_t)h, tb, sb, sseq}; return; }
     p_bind_tex1 *r = rec(c, OP_BIND_TEX1, offsetof(p_bind_tex1, tbase)); r->stage = st | BIND_TEX1_NOBASE; r->slot = i; r->h = (uint64_t)h;   // no bases: the record ends after h
 }
 _Static_assert(offsetof(p_bind_tex1, h) == 8, "a single texture bind keeps its handle 16 bytes into the record (8 of header)");
@@ -4407,7 +4445,7 @@ NVN(nvnCommandBufferSetPointSize, void, NVNcommandBuffer *c, float s) { (void)c;
 NVN(nvnCommandBufferSetPrimitiveRestart, void, NVNcommandBuffer *c, uint32_t en, int idx) {
     uint32_t on = (en & 0xff) != 0, ix = (uint32_t)idx;
     if (g_rec_compact && (ix == UINT32_MAX || ix < (1u << 22))) { crec(c, OPC_PRIM_RESTART, on | (ix == UINT32_MAX) << 1 | (ix == UINT32_MAX ? 0 : ix << 2), 0); return; }
-    *REC(c, OP_PRIM_RESTART, p_prim_restart) = (p_prim_restart){on, ix};
+    *(p_prim_restart *)rec_raw(c, OP_PRIM_RESTART, sizeof(p_prim_restart)) = (p_prim_restart){on, ix};
 }
 // Rasterizer discard: draws run their vertex stage only (with transform feedback, the capture); recorded, and at replay such a draw rasterizes nothing (nvn_mtl.m)
 NVN(nvnCommandBufferSetRasterizerDiscard, void, NVNcommandBuffer *c, uint32_t en) { REC(c, OP_RAST_DISCARD, p_rast_discard)->on = (en & 0xff) != 0; }
