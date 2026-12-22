@@ -58,7 +58,8 @@ static int fd_storage_plan_make(fd_storage_plan *out) {
     memcpy(out->dofs, g_fd.dall, (size_t)g_fd.ndofs * sizeof(uint32_t));
     for (int st = 0; st < 3; st++) {
         vkshader_t *s = S.sh[st];
-        int changed = memcmp(S.ssbo[st], g_fd.ssbo[st], sizeof g_fd.ssbo[st]) != 0;
+        int changed = g_fd.stage_gen[st] != g_ssbo_gen[st] &&
+                      memcmp(S.ssbo[st], g_fd.ssbo[st], sizeof g_fd.ssbo[st]) != 0;
         if (changed) out->changed |= 1u << st;
         if (!s) continue;
         if (s->storage_images != 2 || s->gs_claim_invocations || s->ntbl || !fd_shader(s))
@@ -156,6 +157,7 @@ static void fd_storage_apply(VkCommandBuffer cb, const fd_storage_plan *p) {
     if (p->stages) vk_readback_unknown();
     for (int st = 0; st < 3; st++) if (p->changed & (1u << st))
         memcpy(g_fd.ssbo[st], S.ssbo[st], sizeof g_fd.ssbo[st]);
+    memcpy(g_fd.stage_gen, g_ssbo_gen, sizeof g_fd.stage_gen);
     g_fd.ssbo_gen = g_ssbo_gen[0] + g_ssbo_gen[1] + g_ssbo_gen[2];
     g_fstorage_n[FS_TAKEN]++;
 }

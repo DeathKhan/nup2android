@@ -5380,7 +5380,7 @@ static void pkey_fill(pkey *kp, int prim, int indexed, int var, int predict) {
 // DM_VK_FAST_DRAW=2: such a draw is derived in full all the same and what comes out is compared with what the fast way would have used; differences are counted and
 // the first ones logged (the pipeline or its key, the dynamic offsets, the sets' handles: a set made again with the same content is a difference too)
 static struct { int ok, prim, indexed, sub_pass, nsets; uint32_t binst, pool, ndofs; uint64_t gen, epoch; VkPipeline p; const void *prog; vkshader_t *sh[6]; int prog_ok;
-                uint64_t ssbo_gen, push_gen, bind_sig[6], tex, samp, table_frame, ubd; unsigned poolmask; int handle_table; p_bind_buf ssbo[3][16]; int reads_ssbo; uint8_t a[offsetof(__typeof__(S), vbuf) - offsetof(__typeof__(S), blend)],
+                uint64_t stage_gen[3], ssbo_gen, push_gen, bind_sig[6], tex, samp, table_frame, ubd; unsigned poolmask; int handle_table; p_bind_buf ssbo[3][16]; int reads_ssbo; uint8_t a[offsetof(__typeof__(S), vbuf) - offsetof(__typeof__(S), blend)],
                 b[offsetof(__typeof__(S), rt_col) - offsetof(__typeof__(S), vp)]; VkDescriptorSet sets[VK_NSETS], tbl; uint32_t dall[3 * 96], at[VK_NSETS + 1]; pkey k; } g_fd;
 static int g_fd_mode = -1; static uint64_t g_fd_n[12], g_fd_brk[64];   // [0] taken, [1] not ok, [2..8] the first thing that differed, [9..11] checked: pipeline, offsets, sets
 static uint8_t g_fd_keeps[64]; static uint64_t g_nat_n, g_nat_refused, g_nat_why[5]; static _Atomic uint64_t g_nat_rec[8]; static uint64_t g_lane_n;   // (g_nat_rec: draws recorded, with packets, and without: first of its recording, no program facts, a buffer, other; g_nat_why: hints not called: none in front of the draw, the draw before did not draw, deferred updates wait, stale)   // (g_lane_n: the taken ones that went to the driver's draw entry, lane_draw)
@@ -5439,7 +5439,26 @@ static int fd_same(int prim, int indexed, int var) {
     // the storage buffers: their change counter first, and their bytes only when it moved. The game binds a register to another buffer and back between two draws
     // (Donkey Kong Bananza: by the counter alone 29 % of the hub's draws were refused, by the bytes 0.05 %); comparing the bytes at every draw was 1.2 KB a draw
     if (g_fd.ok) { uint64_t g = g_ssbo_gen[0] + g_ssbo_gen[1] + g_ssbo_gen[2];
-        if (g != g_fd.ssbo_gen) { if (!g_fd.reads_ssbo || !memcmp(S.ssbo, g_fd.ssbo, sizeof g_fd.ssbo)) { g_fd.ssbo_gen = g; memcpy(g_fd.ssbo, S.ssbo, sizeof g_fd.ssbo); } else ssbo_other = 1; } }
+        if (g != g_fd.ssbo_gen) {
+            // Unchanged stages retain their snapshots. An intervening bind
+            // may restore the original bytes, so still compare changed stages.
+            if (g_fd.reads_ssbo) {
+                for (int st = 0; st < 3; ++st) {
+                    if (g_fd.stage_gen[st] != g_ssbo_gen[st] &&
+                        memcmp(S.ssbo[st], g_fd.ssbo[st], sizeof g_fd.ssbo[st])) {
+                        ssbo_other = 1;
+                        break;
+                    }
+                }
+            } else {
+                memcpy(g_fd.ssbo, S.ssbo, sizeof g_fd.ssbo);
+            }
+            if (!ssbo_other) {
+                g_fd.ssbo_gen = g;
+                memcpy(g_fd.stage_gen, g_ssbo_gen, sizeof g_fd.stage_gen);
+            }
+        }
+    }
     if (!g_fd.ok) w = 1;
     else if (var || g_tracing || g_fd.prim != prim || g_fd.indexed != indexed || g_fd.binst != g_draw_binst || g_fd.gen != g_cmd_gen || g_bc.gen != g_cmd_gen || g_bc_stale || g_fd.epoch != g_set_epoch ||
              g_fd.sub_pass != g_sub_pass || S.pass_open != 1 || S.bound_pipe != g_fd.p || g_fd.pool != vk_pool_gen()) w = 2;
@@ -5696,7 +5715,7 @@ static int prepare_draw(int prim, int indexed) {
         g_fd.ok = !var && !g_tracing && !g_mrt_active && !capture_buffers && !k.raster_discard && (!S.sh[2] || V.tu_gs_once) && !dbg_draw() && S.pass_open == 1 && g_bis_trace < 0 && !g_tf_on && !pass_dump_draw_ready() &&
                   nsets <= VK_NSETS && ndofs <= 3 * 96 && fd_shader(S.sh[0]) && fd_shader(S.sh[1]) && fd_shader(S.sh[2]);   // (a geometry stage only where the driver runs its memory writes once: no primitive claims to prepare)
         if (g_fd.ok) { g_fd.prim = prim; g_fd.indexed = indexed; g_fd.sub_pass = g_sub_pass; g_fd.nsets = nsets; g_fd.binst = g_draw_binst; g_fd.pool = vk_pool_gen(); g_fd.ndofs = ndofs; g_fd.gen = g_cmd_gen; g_fd.epoch = g_set_epoch;
-            g_fd.p = p; g_fd.prog = (const void *)S.prog; memcpy(g_fd.sh, S.sh, sizeof S.sh); g_fd.prog_ok = S.prog_ok; g_fd.ssbo_gen = g_ssbo_gen[0] + g_ssbo_gen[1] + g_ssbo_gen[2]; memcpy(g_fd.ssbo, S.ssbo, sizeof g_fd.ssbo); g_fd.reads_ssbo = fd_reads_ssbo(S.sh[0]) || fd_reads_ssbo(S.sh[1]) || fd_reads_ssbo(S.sh[2]); g_fd.push_gen = g_memo_push; memcpy(g_fd.bind_sig, S.bind_sig, sizeof S.bind_sig);
+            g_fd.p = p; g_fd.prog = (const void *)S.prog; memcpy(g_fd.sh, S.sh, sizeof S.sh); g_fd.prog_ok = S.prog_ok; g_fd.ssbo_gen = g_ssbo_gen[0] + g_ssbo_gen[1] + g_ssbo_gen[2]; memcpy(g_fd.ssbo, S.ssbo, sizeof g_fd.ssbo); memcpy(g_fd.stage_gen, g_ssbo_gen, sizeof g_fd.stage_gen); g_fd.reads_ssbo = fd_reads_ssbo(S.sh[0]) || fd_reads_ssbo(S.sh[1]) || fd_reads_ssbo(S.sh[2]); g_fd.push_gen = g_memo_push; memcpy(g_fd.bind_sig, S.bind_sig, sizeof S.bind_sig);
             memcpy(g_fd.a, &S.blend, sizeof g_fd.a); memcpy(g_fd.b, &S.vp, sizeof g_fd.b);
             memcpy(g_fd.sets, sets, sizeof g_fd.sets); g_fd.tbl = tbl; memcpy(g_fd.dall, dall, sizeof *dall * ndofs); g_fd.k = k; memcpy(g_fd.at, at, sizeof g_fd.at); g_fd.tex = g_tex_gen; g_fd.samp = __atomic_load_n(&g_samp_gen, __ATOMIC_ACQUIRE);
             g_fd.poolmask = poolmask; g_fd.handle_table = ts != NULL; g_fd.table_frame = g_tex_frame; g_fd.ubd = g_ubd_gen; }

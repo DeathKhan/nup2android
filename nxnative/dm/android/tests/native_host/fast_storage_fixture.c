@@ -118,7 +118,7 @@ static void snapshot(void){
  g_fd.tex=g_tex_gen;g_fd.samp=g_samp_gen;g_fd.binst=g_draw_binst;
  memcpy(g_fd.sh,S.sh,sizeof S.sh);memcpy(g_fd.bind_sig,S.bind_sig,sizeof S.bind_sig);
  g_fd.push_gen=g_memo_push;g_fd.ssbo_gen=g_ssbo_gen[0]+g_ssbo_gen[1]+g_ssbo_gen[2];
- memcpy(g_fd.ssbo,S.ssbo,sizeof g_fd.ssbo);g_fd.reads_ssbo=1;
+ memcpy(g_fd.ssbo,S.ssbo,sizeof g_fd.ssbo);memcpy(g_fd.stage_gen,g_ssbo_gen,sizeof g_fd.stage_gen);g_fd.reads_ssbo=1;
  memcpy(g_fd.a,&S.blend,sizeof g_fd.a);memcpy(g_fd.b,&S.vp,sizeof g_fd.b);
 }
 static void setup(int stages){
@@ -227,6 +227,20 @@ static void queued_bind_tests(void){
 }
 static void tests(void){
  success(2);success(3);
+ // A bind and restore changes the generation alone. A real mutation
+ // in another stage must still enter the storage refresh path.
+ setup(3);
+ g_ssbo_gen[0]+=2;
+ assert(fd_same(4,1,0)==1);
+ assert(g_fd.stage_gen[0]==g_ssbo_gen[0]);
+ S.ssbo[2][0].addr+=256;g_ssbo_gen[2]++;
+ assert(fd_same(4,1,0)==2);
+ fd_storage_plan single;
+ assert(fd_storage_plan_make(&single) && single.changed==4);
+ assert(g_fd.stage_gen[2]!=g_ssbo_gen[2]);
+ fd_storage_apply(NULL,&single);
+ assert(!memcmp(g_fd.stage_gen,g_ssbo_gen,sizeof g_fd.stage_gen));
+ assert(fd_same(4,1,0)==1);
  setup(2);S.ssbo[0][0].addr+=256;g_ssbo_gen[0]++;fd_storage_plan noop;assert(fd_same(4,1,0)==2);assert(fd_storage_plan_make(&noop));assert(noop.lo<0);fd_storage_apply(NULL,&noop);assert(!bound_sets&&fd_same(4,1,0)==1);
  setup(2);g_tex_gen++;assert(fd_same(4,1,0)==0);
  setup(2);g_samp_gen++;assert(fd_same(4,1,0)==0);
@@ -320,7 +334,7 @@ static void component_benchmark(void){
     // Ordinary prepare_draw passes the complete set range to bc_sets. All sets are unchanged; at least VS offsets differ.
     vkCmdBindDescriptorSets(NULL,VK_PIPELINE_BIND_POINT_GRAPHICS,g_bc.lay,1,2,handles+1,g_fd.ndofs,offsets);
     memcpy(g_fd.dall,offsets,g_fd.ndofs*4);memcpy(g_bc.dofs,offsets,g_fd.ndofs*4);
-    memcpy(g_fd.ssbo,S.ssbo,sizeof g_fd.ssbo);g_fd.ssbo_gen=g_ssbo_gen[0]+g_ssbo_gen[1]+g_ssbo_gen[2];
+    memcpy(g_fd.ssbo,S.ssbo,sizeof g_fd.ssbo);memcpy(g_fd.stage_gen,g_ssbo_gen,sizeof g_fd.stage_gen);g_fd.ssbo_gen=g_ssbo_gen[0]+g_ssbo_gen[1]+g_ssbo_gen[2];
     checksum+=offsets[0];
    }
   }
