@@ -876,7 +876,7 @@ void vk_dq_report(unsigned frames) {
 void vk_dq_init(void) {   // vk_init, after the device's entry points are loaded
     const char *e = getenv("DM_VK_MT_REPLAY"); int m = e ? atoi(e) : 0; if (m <= 0) return; { const char *b = getenv("DM_VK_DQ_BATCH"); if (b && *b) g_batch = (uint32_t)strtoul(b, NULL, 10); }
     const char *retire = getenv("DM_VK_DQ_RETIRE");
-    g_retire = retire && atoi(retire) == 1;
+    g_retire = !(retire && atoi(retire) == 0);
     if (g_retire) VKLOG("DM_VK_DQ_RETIRE=1");
     const char *cache = getenv("DM_VK_DQ_CACHE_READ");
     g_cache_read = cache && atoi(cache) == 1;

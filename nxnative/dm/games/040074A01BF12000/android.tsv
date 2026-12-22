@@ -60,7 +60,7 @@ env	TU_X_PREAMBLE=0
 # Uniform buffers as each stage's own state in nx2android's Turnip (TU_X_UBO_STATE=1; no effect on another driver), which is what lets a draw's GPU packets be written by the
 # thread that records it (gfx_vk_exec.c "draws written when they are recorded"; DM_VK_NATIVE_REC=0: at replay as before)
 # (off until the record-time draws are fixed: a run with it drew a black screen from broken records, and older recordings drew fur and foliage black)
-#env	TU_X_UBO_STATE=1
+env	TU_X_UBO_STATE=1
 
 env	DM_VK_MT_REPLAY=2
 env	DM_PIN_REPLAY=prime_split
@@ -114,10 +114,13 @@ env	IR3_X_SCHED_READY_PRIO=1
 env	IR3_X_FS_SAM_HOIST=1
 env	IR3_X_SAM_CLUSTER=3
 env	IR3_X_POSTSCHED=1
-env	DM_VK_GPL=0
+env	DM_VK_GPL=1
 env	DM_VK_PASS_BUDGET=3
 env	DM_VK_DQ_WAKE=4096
 env	DM_VK_PASS_SPLIT_GS_DEPTH=1
 env	DM_SPV_GS_U16=1
 env	IR3_X_WAVE_NIR=1
 env	IR3_X_WORD_INDEX=1
+env	IR3_X_FS_SINK_TRIAL=1
+env	IR3_X_VS_TEX_LAYOUT=1
+env	IR3_X_CS_BYTE_LOADS=1

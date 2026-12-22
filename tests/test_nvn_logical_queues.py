@@ -557,7 +557,7 @@ class LogicalQueues(unittest.TestCase):
                     env["DM_NVN_CAPTURE"] = "1:1:unused"
                 subprocess.run([str(exe)], check=True, timeout=15, env=env)
             for reuse, span, ahead, expected in (
-                (0, 0, None, 0), (0, 1, 0, 0), (1, 0, 1, 1), (0, 1, 4, 4),
+                (0, 0, None, 4), (0, 1, 0, 0), (1, 0, 1, 1), (0, 1, 4, 4),
                 (1, 1, 16, 16), (0, 1, 64, 64), (0, 1, 65, 64), (0, 1, -1, 0),
             ):
                 env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0",

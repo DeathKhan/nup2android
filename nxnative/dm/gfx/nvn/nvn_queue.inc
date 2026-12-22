@@ -66,18 +66,18 @@ static pthread_once_t nq_spare_once = PTHREAD_ONCE_INIT;
 static int nq_spare_on, nq_spans, nq_stats, nq_prefetch, nq_layout, nq_stream;
 static void nq_spare_init(void) {
     const char *e = getenv("DM_NVN_NQ_REUSE");
-    nq_spare_on = e && atoi(e) == 1;
+    nq_spare_on = !(e && atoi(e) == 0);
     e = getenv("DM_NVN_NQ_SPAN");
-    nq_spans = e && atoi(e) == 1;
+    nq_spans = !(e && atoi(e) == 0);
     e = getenv("DM_NVN_NQ_PREFETCH");
-    long ahead = e ? strtol(e, NULL, 10) : 0;
+    long ahead = e ? strtol(e, NULL, 10) : 4;
     nq_prefetch = ahead > 64 ? 64 : ahead > 0 ? (int)ahead : 0;
 #ifdef __ANDROID__
     e = getenv("DM_NVN_NQ_STREAM");
-    if (e && !getenv("DM_NVN_CAPTURE"))
-        nq_stream = !strcmp(e, "2") ? 2 : !strcmp(e, "1");
+    if (!getenv("DM_NVN_CAPTURE"))
+        nq_stream = e ? (!strcmp(e, "2") ? 2 : !strcmp(e, "1")) : 2;
     e = getenv("DM_NVN_NQ_LAYOUT");
-    nq_layout = e && !strcmp(e, "2") ? 2 : e && !strcmp(e, "1");
+    nq_layout = e ? (!strcmp(e, "2") ? 2 : !strcmp(e, "1")) : 2;
 #endif
     e = getenv("DM_NVN_NQ_STATS");
     nq_stats = e && atoi(e) == 1;

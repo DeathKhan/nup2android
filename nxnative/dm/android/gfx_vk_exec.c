@@ -2224,7 +2224,12 @@ typedef struct {
     uint32_t atest, aref;   // the alpha test: NVN_ALPHA_FUNC_* (0 none) and the reference's bits (the fragment shader's alpha test variant, its specialization constants). Last: older records read with zeros
 } pkey;
 static nvn_hmap g_pipes = {.klen = sizeof(pkey)}; static pthread_mutex_t g_pipe_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_pipe_ready = PTHREAD_COND_INITIALIZER;   // the replay thread and the prewarm threads
-static VkPipeline build_pipeline(const pkey *k, VkPipelineLayout layout, vkshader_t *const stg[3]);
+static VkPipeline build_pipeline_ex(const pkey *k, VkPipelineLayout layout, vkshader_t *const stg[3], int force_mono);
+static VkPipeline build_pipeline(const pkey *k, VkPipelineLayout layout, vkshader_t *const stg[3]) { return build_pipeline_ex(k, layout, stg, 0); }
+int vk_gpl_on(void);
+static int gpl_promote_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_GPL_PROMOTE"); on = !(e && atoi(e) == 0) && vk_gpl_on(); if (on) VKLOG("graphics pipeline library: async monolithic promotion enabled (DM_VK_GPL_PROMOTE=1)"); } return on; }
+static void promo_push(const pkey *k);
+static uint32_t g_pipe_promo_gen;
 static VkPipeline gpl_build(const pkey *k, VkPipelineLayout layout, vkshader_t *const stg[3]);
 static void pipe_record(const pkey *k);
 // The last key and its pipeline (the replay thread's only; pipelines are never dropped): runs of draws with one pipeline skip the pipeline-key hash and the lock
@@ -2395,10 +2400,11 @@ static void graphics_miss_save(VkPipeline p, unsigned before, uint64_t ns) {
     }
 }
 static VkPipeline graphics_pipeline(const pkey *k, VkPipelineLayout layout) {
-    if (g_last_p && !memcmp(k, &g_last_k, sizeof *k)) return g_last_p == (void *)1 ? VK_NULL_HANDLE : g_last_p;
-    // The pipelines of the last few hundred keys, in front of the locked map: materials alternate, so the one-entry memo above misses most draws and each miss
-    // took the mutex and the map's hash of the whole key (Donkey Kong Bananza's hub: nvn_hm_get 2.6% of the replay thread). A pipeline once in the map is never destroyed
     static struct { pkey k; VkPipeline p; } *fc; if (!fc) fc = calloc(2048, sizeof *fc);   // (2,048: Breath of the Wild alternates more materials than 256 slots kept)
+    static uint32_t fc_pgen;
+    uint32_t pgen = __atomic_load_n(&g_pipe_promo_gen, __ATOMIC_ACQUIRE);
+    if (pgen != fc_pgen) { g_last_p = VK_NULL_HANDLE; if (fc) memset(fc, 0, 2048 * sizeof *fc); fc_pgen = pgen; }
+    if (g_last_p && !memcmp(k, &g_last_k, sizeof *k)) return g_last_p == (void *)1 ? VK_NULL_HANDLE : g_last_p;
     const uint64_t *kw = (const uint64_t *)(const void *)k; size_t nkw = sizeof *k / 8;
     uint64_t fh = (k->key[0] ^ k->key[1] * 3 ^ k->key[2] * 5 ^ kw[3] * 7 ^ kw[nkw / 4] * 11 ^ kw[nkw / 2] * 13 ^ kw[nkw - 1] * 17) * 0x9E3779B97F4A7C15ull; unsigned fi = (unsigned)(fh >> 53);
     if (fc && fc[fi].p && !memcmp(k, &fc[fi].k, sizeof *k)) return fc[fi].p == (void *)1 ? VK_NULL_HANDLE : fc[fi].p;
@@ -3182,7 +3188,65 @@ static void gpl_warm_start(void) {
     const char *e = getenv("DM_VK_GPL_WARM"); if (!V.has_gpl_dyn || !vk_gpl_on() || (e && *e == '0')) return;
     pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_create(&t, &a, gpl_warm_late, NULL); pthread_attr_destroy(&a);
 }
-static VkPipeline build_pipeline(const pkey *k, VkPipelineLayout layout, vkshader_t *const stg_in[3]) {
+
+// ---- async monolithic promotion (DM_VK_GPL_PROMOTE=1): GPL links draw immediately on first sight (zero hitch), then this single low-priority
+// worker compiles the cross-stage optimized monolithic pipeline in the background and swaps it into g_pipes (keeping the old GPL handle alive).
+enum { PROMO_Q = 2048 };
+static pkey g_promo_q[PROMO_Q];
+static uint32_t g_promo_h, g_promo_t;
+static int g_promo_started;
+static uint64_t g_promo_done, g_promo_ns;
+static pthread_mutex_t g_promo_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_promo_cv = PTHREAD_COND_INITIALIZER;
+static nvn_hmap g_promo_seen = {.klen = sizeof(pkey)};
+
+static void *promo_thread(void *arg) {
+    (void)arg; pthread_setname_np(pthread_self(), "vk mono promo");
+    warm_to_bg(gettid());
+    for (;;) {
+        pthread_mutex_lock(&g_promo_mu);
+        while (g_promo_h == g_promo_t) pthread_cond_wait(&g_promo_cv, &g_promo_mu);
+        pkey k = g_promo_q[g_promo_t % PROMO_Q]; g_promo_t++;
+        pthread_mutex_unlock(&g_promo_mu);
+        while (__atomic_load_n(&g_replay_waits, __ATOMIC_RELAXED) > 0) usleep(1000);
+        vkshader_t *stg[3] = {0};
+        for (int i = 0; i < 3; i++) if (k.key[i] && !(i == 1 && k.raster_discard)) stg[i] = vk_shader(k.key[i], i);
+        if (!stg[0]) continue;
+        VkDescriptorSetLayout dsl[VK_NSETS] = {vk_tbl_dsl()}; int nsets = 1;
+        for (int i = 0; i < 3; i++) if (stg[i]) { dsl[stg[i]->set] = stg[i]->dsl; if (stg[i]->set + 1 > nsets) nsets = stg[i]->set + 1; }
+        uint64_t t0 = tick();
+        VkPipeline mp = build_pipeline_ex(&k, vk_pipeline_layout(dsl, nsets), stg, 1);
+        uint64_t dt = tick() - t0;
+        if (mp && mp != (void *)1) {
+            pthread_mutex_lock(&g_pipe_mu);
+            nvn_hm_put(&g_pipes, &k, mp);   // old GPL handle stays alive so in-flight CBs remain valid
+            pthread_mutex_unlock(&g_pipe_mu);
+            __atomic_add_fetch(&g_pipe_promo_gen, 1, __ATOMIC_RELEASE);
+            vk_pipeline_cache_changed();
+            g_promo_done++; g_promo_ns += dt;
+            if (g_promo_done == 1 || g_promo_done % 25 == 0)
+                VKLOG("monolithic promotion: %llu hot pipelines promoted (avg %.1f ms, last %.1f ms)", (unsigned long long)g_promo_done, g_promo_ns / 1e6 / g_promo_done, dt / 1e6);
+        }
+        if (dt > 2000000ull) usleep(25000);
+    }
+    return NULL;
+}
+static void promo_push(const pkey *k) {
+    pthread_mutex_lock(&g_promo_mu);
+    if (!nvn_hm_get(&g_promo_seen, k) && g_promo_h - g_promo_t < PROMO_Q) {
+        nvn_hm_put(&g_promo_seen, k, (void *)1);
+        g_promo_q[g_promo_h % PROMO_Q] = *k; g_promo_h++;
+        if (!g_promo_started) {
+            g_promo_started = 1;
+            pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+            pthread_create(&t, &a, promo_thread, NULL); pthread_attr_destroy(&a);
+        }
+        pthread_cond_signal(&g_promo_cv);
+    }
+    pthread_mutex_unlock(&g_promo_mu);
+}
+
+static VkPipeline build_pipeline_ex(const pkey *k, VkPipelineLayout layout, vkshader_t *const stg_in[3], int force_mono) {
     VkPipeline p; vkshader_t *stg[3] = {stg_in[0], stg_in[1], stg_in[2] ? vk_shader_gs_topo(stg_in[2], (VkPrimitiveTopology)k->topo) : NULL};
     int bs = build_begin();
     if (bs >= 0) { snprintf(g_build[bs].what, sizeof g_build[bs].what, "graphics pipeline, shaders %016llx %016llx %016llx; topology %u, polygon mode %u, samples %u, "
@@ -3192,7 +3256,7 @@ static VkPipeline build_pipeline(const pkey *k, VkPipelineLayout layout, vkshade
             k->dfmt, k->raster_discard, k->fdz, k->dual, stg[0] ? stg[0]->xfb : 0, k->logic_en ? k->logic_op : 0, k->nattr, k->nbind,
             (unsigned long long)k->um[0], (unsigned long long)k->im[0], (unsigned long long)k->um[1], (unsigned long long)k->im[1], k->alt); g_build[bs].phase = 1; }
     { if (g_gpl_gen_all < 0) { const char *e = getenv("DM_VK_GPL_GEN_ALL"); g_gpl_gen_all = e && *e == '1'; }
-      unsigned n0 = t_gpl_new; VkPipeline q = gpl_build(k, layout, stg); if (q) { if (g_gpl_gen_all || t_gpl_new != n0) vk_pipeline_cache_changed(); build_end(bs); __atomic_add_fetch(&g_vkst.pipes_built, 1, __ATOMIC_RELAXED); return q; } }   // (linked from parts, V.has_gpl)
+      unsigned n0 = t_gpl_new; VkPipeline q = force_mono ? VK_NULL_HANDLE : gpl_build(k, layout, stg); if (q) { if (g_gpl_gen_all || t_gpl_new != n0) vk_pipeline_cache_changed(); build_end(bs); __atomic_add_fetch(&g_vkst.pipes_built, 1, __ATOMIC_RELAXED); return q; } }   // (linked from parts, V.has_gpl)
     VkPipelineShaderStageCreateInfo ss[3]; uint32_t ns = 0;
     VkShaderStageFlagBits fl[3] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_GEOMETRY_BIT};
     // the outputs each stage must declare for the next (vk_shader_module): vertex → geometry or fragment, geometry → fragment
@@ -6018,7 +6082,15 @@ static int prepare_draw(int prim, int indexed) {
     if (p != S.bound_pipe) { uint64_t tb = g_prof_on ? tick() : 0; vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p); S.bound_pipe = p; S.bound_dyn = gpl_is_dyn(p); if (!S.bound_dyn) g_gd.valid = 0; if (g_prof_on) g_prof_ns[4] += tick() - tb; }
     if ((S.sh[0] && (S.sh[0]->xfb || shader_wmem(S.sh[0]))) || (S.sh[1] && shader_wmem(S.sh[1])) || (S.sh[2] && (S.sh[2]->xfb || shader_wmem(S.sh[2])))) vk_dq_mark_shwrite(cb);
     set_dynamic(cb);
-    if (S.bound_dyn) gpl_set_dynamic(cb, &k);   // (a pipeline linked from per-shader parts: its vertex input, rasterizer and depth / stencil state, V.has_gpl_dyn)
+    if (S.bound_dyn) {
+        gpl_set_dynamic(cb, &k);   // (a pipeline linked from per-shader parts: its vertex input, rasterizer and depth / stencil state, V.has_gpl_dyn)
+        if (gpl_promote_on()) {
+            static struct { VkPipeline p; uint16_t n; } ph[1024];
+            unsigned pi = (unsigned)(((uintptr_t)p * 0x9E3779B97F4A7C15ull) >> 54);
+            if (ph[pi].p != p) { ph[pi].p = p; ph[pi].n = 1; }
+            else if (ph[pi].n < 17 && ++ph[pi].n == 16) promo_push(&k);
+        }
+    }
     if (var == 1) { vkCmdSetDepthBias(cb, 0, 0, 0); memset(&g_bc.po, 0xff, sizeof g_bc.po); }
     if (pass_dump_draw_ready()) VKLOG("pd draw dynamic: prepared-draw=%d viewport=%a/%a/%a/%a/%a/%a scissor=%d/%d/%u/%u bias=%a/%a/%a stencil-mask=%#x/%#x stencil-write=%#x/%#x stencil-ref=%#x/%#x",
         g_draw_i, g_bc.vp.x, g_bc.vp.y, g_bc.vp.width, g_bc.vp.height, g_bc.vp.minDepth, g_bc.vp.maxDepth,
@@ -7054,9 +7126,9 @@ static int lane_draw(int prim, int indexed, uint32_t count, uint32_t instances, 
     void vk_dq_call(VkCommandBuffer, void (*)(VkCommandBuffer, const void *), const void *, uint32_t); uint32_t vk_pool_gen(void);
     if (g_lane < 0) { if (g_fd_mode < 0) fd_init(); const char *e = getenv("DM_VK_NATIVE_DRAW"); g_lane = V.tu_x_draw && g_fd_mode == 1 && !(e && *e == '0');
         const char *ind = getenv("DM_VK_INDIRECT_LANE");
-        g_lane_indirect = ind && atoi(ind) == 1;
+        g_lane_indirect = !(ind && atoi(ind) == 0);
         const char *pack = getenv("DM_VK_XDRAW_PACK");
-        g_xdraw_pack = pack ? atoi(pack) : 0;
+        g_xdraw_pack = pack ? atoi(pack) : 1;
         if (g_xdraw_pack != 1 && g_xdraw_pack != 2) g_xdraw_pack = 0;
         if (g_lane && g_xdraw_pack) VKLOG("DM_VK_XDRAW_PACK=%d", g_xdraw_pack);
         if (g_lane) VKLOG("draws that change only buffers go to the driver from their record (tu_x_draw; DM_VK_NATIVE_DRAW=0: through the full draw path)"); }
