@@ -2484,18 +2484,78 @@ static int spare_put(VkDeviceMemory m, VkDeviceSize size, uint32_t type, VkDevic
         if (o < 0) break; out[nout++] = g_img_spare[o].m; g_spare_bytes -= g_img_spare[o].size; g_img_spare[o].m = VK_NULL_HANDLE; }
     return nout;
 }
-static struct { VkDeviceMemory m; VkDeviceSize size; uint32_t type; } *g_img_own; static int g_img_own_n, g_img_own_cap;   // images' memories of their own in use (under g_imgblk_mu)
+// Track actual allocation capacity, including any space left over when
+// reusing a larger memory. All spare and live accounting uses g_imgblk_mu.
+static struct { VkDeviceMemory m; VkDeviceSize size, padding; uint32_t type; } *g_img_own;
+static int g_img_own_n, g_img_own_cap;
+static VkDeviceSize g_img_padding;
+
+static int img_own_track(VkDeviceMemory m, VkDeviceSize size, uint32_t type, VkDeviceSize padding) {
+    if (size > g_spare_max) return 0;
+    if (g_img_own_n == g_img_own_cap) {
+        int nc = g_img_own_cap ? g_img_own_cap * 2 : 256;
+        void *np = realloc(g_img_own, (size_t)nc * sizeof *g_img_own);
+        if (!np) return 0;
+        g_img_own = np;
+        g_img_own_cap = nc;
+    }
+    g_img_own[g_img_own_n++] = (__typeof__(*g_img_own)){m, size, padding, type};
+    g_img_padding += padding;
+    return 1;
+}
+
 static VkDeviceMemory img_own_note(VkDeviceMemory m, VkDeviceSize size, uint32_t type) {
     spare_cfg(); if (!m || size > g_spare_max) return m;
     pthread_mutex_lock(&g_imgblk_mu);
-    if (g_img_own_n == g_img_own_cap) { int nc = g_img_own_cap ? g_img_own_cap * 2 : 256; void *np = realloc(g_img_own, (size_t)nc * sizeof *g_img_own); if (np) { g_img_own = np; g_img_own_cap = nc; } }
-    if (g_img_own_n < g_img_own_cap) { g_img_own[g_img_own_n].m = m; g_img_own[g_img_own_n].size = size; g_img_own[g_img_own_n].type = type; g_img_own_n++; }
-    pthread_mutex_unlock(&g_imgblk_mu); return m;
+    img_own_track(m, size, type, 0);
+    pthread_mutex_unlock(&g_imgblk_mu);
+    return m;
 }
+
+// All these memories were allocated without a dedicated image and have
+// retired from GPU use. Bind at offset zero, within the same memory type.
+// A speculative fill should not consume a spare for a larger render target.
+// Bound both per-image padding and total padding in live oversized images.
+static VkDeviceMemory img_spare_take(VkDeviceSize size, uint32_t type, int soft,
+                                     int *left) {
+    int best = -1;
+    VkDeviceSize padding = 0, budget = g_spare_cap / 4;
+    if (budget > (24u << 20)) budget = 24u << 20;
+    *left = 0;
+    for (int i = 0; i < g_spares_n; i++) {
+        if (!g_img_spare[i].m || g_img_spare[i].type != type) continue;
+        VkDeviceSize bytes = g_img_spare[i].size;
+        if (bytes < size) continue;
+        VkDeviceSize extra = bytes - size;
+        // A soft request can leave an allocation larger than the tracking
+        // limit. Use those for exact matches only, as before.
+        if (extra && (soft || bytes > g_spare_max || extra > size ||
+                      extra > (6u << 20) || extra + g_img_padding > budget)) continue;
+        if (best >= 0) {
+            *left = 1;
+            if (extra >= padding) continue;
+        }
+        best = i;
+        padding = extra;
+    }
+    if (best < 0) return VK_NULL_HANDLE;
+    VkDeviceMemory m = g_img_spare[best].m;
+    VkDeviceSize capacity = g_img_spare[best].size;
+    // Without a tracking entry, a padded allocation could escape the
+    // live budget. Leave it in the pool and take the usual miss path.
+    if (!img_own_track(m, capacity, type, padding) && padding) return VK_NULL_HANDLE;
+    g_img_spare[best].m = VK_NULL_HANDLE;
+    g_spare_bytes -= capacity;
+    g_spare_hits++;
+    return m;
+}
+
 void img_own_free_(VkDeviceMemory m) {   // (the GPU is past its image's last use: the deferred free)
     VkDeviceMemory fr[IMG_SPARES_CAP + 2]; int nfr = 1; fr[0] = m; pthread_mutex_lock(&g_imgblk_mu);
     int k = 0; while (k < g_img_own_n && g_img_own[k].m != m) k++;
-    if (k < g_img_own_n) { nfr = spare_put(m, g_img_own[k].size, g_img_own[k].type, fr); g_img_own[k] = g_img_own[--g_img_own_n];
+    if (k < g_img_own_n) {
+        g_img_padding -= g_img_own[k].padding;
+        nfr = spare_put(m, g_img_own[k].size, g_img_own[k].type, fr); g_img_own[k] = g_img_own[--g_img_own_n];
         static uint64_t n; n++; if (!(n & (n - 1))) VKLOG("image memory: %llu freed memories of their own kept as spares so far (%d spares of up to %llu MB, %llu MB in all at most; %llu MB held now; %llu taken, %llu allocated on the recording thread, %llu MB)",
             (unsigned long long)n, g_spares_n, (unsigned long long)(g_spare_max >> 20), (unsigned long long)(g_spare_cap >> 20), (unsigned long long)(g_spare_bytes >> 20), (unsigned long long)g_spare_hits, (unsigned long long)g_own_sync, (unsigned long long)(g_own_sync_b >> 20)); }
     pthread_mutex_unlock(&g_imgblk_mu); for (int i = 0; i < nfr; i++) if (fr[i]) vkFreeMemory(V.dev, fr[i], NULL);
@@ -2569,9 +2629,12 @@ static VkDeviceMemory vk_image_memory_(const VkMemoryRequirements *req, uint32_t
     int c = 0; while (c < IMG_CLASSES && img_class_size(c) < req->size) c++;
     if (c == IMG_CLASSES || req->size > IMG_SLOT_MAX || req->alignment > 4096) {   // memory of its own
         VkDeviceMemory m = VK_NULL_HANDLE;
-        spare_cfg(); int left = 0; pthread_mutex_lock(&g_imgblk_mu); for (int i = 0; i < g_spares_n; i++) if (g_img_spare[i].m && g_img_spare[i].size == req->size && g_img_spare[i].type == type) { if (!m) { m = g_img_spare[i].m; g_img_spare[i].m = VK_NULL_HANDLE; g_spare_bytes -= req->size; g_spare_hits++; } else { left = 1; break; } }
+        spare_cfg(); int left;
+        pthread_mutex_lock(&g_imgblk_mu);
+        m = img_spare_take(req->size, type, t_img_soft, &left);
         if (!m && !t_img_soft) { g_own_sync++; g_own_sync_b += req->size; }
-        pthread_mutex_unlock(&g_imgblk_mu); if (m) { if (!left) img_own_ahead(type, req->size); return img_own_note(m, req->size, type); }
+        pthread_mutex_unlock(&g_imgblk_mu);
+        if (m) { if (!left) img_own_ahead(type, req->size); return m; }
         if (t_img_soft) return img_soft_request(-1, type, req->size);
         VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req->size, type};
         vk_mem_tag = "image"; VkResult r = vkAllocateMemory(V.dev, &ai, NULL, &m); vk_mem_tag = NULL; if (!r) img_own_ahead(type, req->size); return r ? VK_NULL_HANDLE : img_own_note(m, req->size, type);
