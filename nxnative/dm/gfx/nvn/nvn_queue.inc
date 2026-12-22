@@ -582,6 +582,17 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
                     elided++;
                     misses = 0;
                     saved += h.size;
+                    // A repeated attribute/stream pair can be consumed together.
+                    // Match the entire validated companion, including its opcode
+                    // and length, without looking past the current piece.
+                    unsigned other = slot ^ 1;
+                    if (sizes[other] && (size_t)(pe - p) >= sizes[other] &&
+                        nq_layout_equal(last[other], p, sizes[other])) {
+                        p += sizes[other];
+                        start = p;
+                        elided++;
+                        saved += sizes[other];
+                    }
                     continue;
                 }
                 last[slot] = p;

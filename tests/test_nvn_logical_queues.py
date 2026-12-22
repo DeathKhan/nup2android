@@ -257,6 +257,23 @@ static void check_layout(void) {
  assert(n->length==off+8 && n->next->kind==NQ_EVENT && n->next->next==j.last);
  assert(j.last->length==base.n+8 && !memcmp(j.last->bytes,base.bytes,base.n));
  while(n){nq_node *after=n->next;free(n->bytes);free(n);n=after;}
+ // A matching first record must not hide a changed companion. Stop at
+ // the piece boundary even if a matching record follows it in memory.
+ commands pair={0};
+ a.st[1]=9; b.n=2; b.st[1].stride=64;
+ emit(&pair,OP_BIND_VATTR,&a,16); emit(&pair,OP_BIND_VSTREAM,&b,24);
+ for (int mode=1;mode<=2;mode++) {
+   uint64_t pairs[]={ctl_e(CTL_CHUNK,base.bytes,base.n),
+       ctl_e(CTL_CHUNK,base.bytes,base.n),ctl_e(CTL_CHUNK,base.bytes,24),
+       ctl_e(CTL_CHUNK,pair.bytes,pair.n),ctl_e(CTL_CHUNK,pair.bytes,pair.n)|CTL_LAST};
+   nq_job both={0};
+   nq_layout=mode; nq_flatten(&both,(const void *)pairs); nq_end(&both); nq_layout=old;
+   nq_node *node=both.first;
+   assert(node==both.last && node->length==base.n+pair.n-24+8);
+   assert(!memcmp(node->bytes,base.bytes,base.n));
+   assert(!memcmp(node->bytes+base.n,pair.bytes+24,pair.n-24));
+   free(node->bytes);free(node);
+ }
  // First 64 writes differ. During the pause the game changes the binding
  // back. The first write on resumption must survive, the next may disappear.
  uint64_t pieces[321];
