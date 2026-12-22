@@ -32,7 +32,7 @@ class PackedDraw(unittest.TestCase):
 #define VKLOG(...) do { if (0) printf(__VA_ARGS__); } while (0)
 typedef uint64_t VkCommandBuffer, VkDeviceSize, VkBuffer;
 static struct { void (*tu_x_draw)(VkCommandBuffer, const void *); } V;
-enum { OP_DQCALL=1, OP_WRAP, OP_SUBMIT, RING=8192 };
+enum { OP_DQCALL=1, OP_WRAP, OP_SUBMIT, OP_PRESENT, RING=8192 };
 static uint64_t g_dq_recs;
 static _Atomic int ready, done;
 static void wake(void) { atomic_store(&ready,1); }
@@ -121,14 +121,14 @@ static void test_indirect(void) {
         memset(&src,0xa5,sizeof src); memset(&x,0x5a,sizeof x);
         if (queued) {
             assert(event==0);
-            rec_hdr *h=(void *)(g_ring+g_rd%RING);
-            if (h->op==OP_WRAP) {g_rd+=h->size;h=(void *)g_ring;}
+            rec_hdr *h=(void *)(g_ring+g_reader.pos%RING);
+            if (h->op==OP_WRAP) {g_reader.pos+=h->size;h=(void *)g_ring;}
             const a_call *a=(const void *)(h+1);
             assert(h->op==OP_DQCALL && a->fn==indirect_call);
             a->fn(h->cb,a+1);
-            g_rd+=h->size;
+            g_reader.pos+=h->size;
         }
-        assert(event==4 && g_rd==g_w);
+        assert(event==4 && g_reader.pos==g_w);
     }
 }
 static xdraw_t expected[8];
@@ -149,15 +149,15 @@ static void receive(VkCommandBuffer cb, const void *arg) {
     ++seen;
 }
 static void flush(void) {
-    while (g_rd < g_w) {
-        rec_hdr *h=(void *)(g_ring + g_rd%RING);
-        if (h->op == OP_WRAP) { wraps++; g_rd+=h->size; continue; }
+    while (g_reader.pos < g_w) {
+        rec_hdr *h=(void *)(g_ring + g_reader.pos%RING);
+        if (h->op == OP_WRAP) { wraps++; g_reader.pos+=h->size; continue; }
         assert(h->op==OP_DQCALL);
         const a_call *a=(const void *)(h+1);
         assert(a->n==xdraw_bytes(&expected[seen]));
         assert(h->size == ((sizeof *h+sizeof *a+a->n+15)&~(size_t)15));
         a->fn(h->cb, a+1);
-        g_rd+=h->size;
+        g_reader.pos+=h->size;
     }
     assert(sent==seen);
     sent=seen=0;
@@ -184,7 +184,7 @@ static void *produce(void *id) {
 static void stress(int cache) {
     pthread_t threads[PRODUCERS];
     unsigned seq[PRODUCERS]={0};
-    (void)cache;
+    g_cache_read=cache;
     g_batch=1024;
     g_wake_bytes=1LL<<40;
     g_pub=g_w;
@@ -192,7 +192,7 @@ static void stress(int cache) {
     for (uintptr_t i=0;i<PRODUCERS;i++)
         assert(!pthread_create(&threads[i],NULL,produce,(void *)i));
     while (!atomic_load(&ready)) sched_yield();
-    uint64_t r=atomic_load(&g_rd);
+    uint64_t r=atomic_load(&g_reader.pos);
     while (1) {
         int ended=atomic_load(&done)==PRODUCERS;
         uint64_t pub=atomic_load(&g_pub);
@@ -215,7 +215,7 @@ static void stress(int cache) {
             for(unsigned j=8;j<n;j++) assert(((const uint8_t *)data)[j]==(uint8_t)(i+p));
         }
         r+=h->size;
-        atomic_store_explicit(&g_rd,r,memory_order_release);
+        atomic_store_explicit(&g_reader.pos,r,memory_order_release);
     }
     for (unsigned i=0;i<PRODUCERS;i++) {
         assert(!pthread_join(threads[i],NULL));
@@ -228,8 +228,8 @@ int main(void) {
     assert(!pthread_spin_init(&g_pl,0));
     xdraw_t x={.size=sizeof(x)};
     assert(!xdraw_queue(99,&x) && !g_w);
-    g_dq_swapped=1;
-
+    g_dq_swapped=1; g_cache_read=1;
+    unsigned refreshes=0;
     for (unsigned k=0; k<24000; ++k) {
         g_xdraw_pack=1+(k&1);
         memset(&x,0,sizeof x);
@@ -250,14 +250,19 @@ int main(void) {
         check_indirect(&x);
         if (!(k%3)) { xdraw_t reuse=x; reuse.ib=0; check_indirect(&reuse); }
         expected[sent]=x;
-
+        uint64_t floor=g_read_floor;
         assert(xdraw_queue(99+sent,&x));
+        if (g_w-floor<=RING) assert(g_read_floor==floor);
+        else {
+            assert(g_read_floor==g_reader.pos && g_w-g_read_floor<=RING);
+            refreshes++;
+        }
         ++sent;
         memset(&x,0x5a,sizeof x);
         if (sent==5) flush();
     }
     flush(); assert(wraps>100 && g_dq_recs==24000);
-
+    assert(refreshes>100 && refreshes<g_dq_recs/2);
     memset(&x,0,sizeof x); x.size=sizeof x; x.n_vb=4; x.n_sets=3;
     for(int i=0;i<3;i++) x.u[i].n=16;
     assert(xdraw_bytes(&x)==sizeof x && !xdraw_queue(99,&x));

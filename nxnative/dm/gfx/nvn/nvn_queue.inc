@@ -52,10 +52,22 @@ typedef struct nq_node {
     nq_signal *signals; unsigned signal_count;   // NQ_COMMANDS: every event signal it records, in order (nq_event_issued at its commit)
     tex_t texture; double period; int crop[4];
 } nq_node;
-static pthread_once_t nq_copy_once = PTHREAD_ONCE_INIT;
-static int nq_spans, nq_stats, nq_prefetch, nq_layout, nq_stream;
-static void nq_copy_init(void) {
-    const char *e = getenv("DM_NVN_NQ_SPAN");
+
+// Only the byte allocation survives replay. Never retain a node, a receipt or
+// a guest pointer as live state. A large submission often builds the same few
+// multi-MiB streams every frame. Take a buffer once, on crossing the threshold,
+// and grow normally if this job turns out to be larger. No lock per command.
+enum { NQ_REUSE_MIN = 128 << 10, NQ_REUSE_MAX = 16 << 20, NQ_REUSE_SLOTS = 8 };
+typedef struct { uint8_t *bytes; size_t capacity; } nq_storage;
+static nq_storage nq_spare[NQ_REUSE_SLOTS];
+static size_t nq_spare_bytes;
+static pthread_mutex_t nq_spare_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t nq_spare_once = PTHREAD_ONCE_INIT;
+static int nq_spare_on, nq_spans, nq_stats, nq_prefetch, nq_layout, nq_stream;
+static void nq_spare_init(void) {
+    const char *e = getenv("DM_NVN_NQ_REUSE");
+    nq_spare_on = e && atoi(e) == 1;
+    e = getenv("DM_NVN_NQ_SPAN");
     nq_spans = e && atoi(e) == 1;
     e = getenv("DM_NVN_NQ_PREFETCH");
     long ahead = e ? strtol(e, NULL, 10) : 0;
@@ -69,6 +81,47 @@ static void nq_copy_init(void) {
 #endif
     e = getenv("DM_NVN_NQ_STATS");
     nq_stats = e && atoi(e) == 1;
+}
+static int nq_spare_enabled(void) {
+    pthread_once(&nq_spare_once, nq_spare_init);
+    return nq_spare_on;
+}
+// Leaf lock. Both normal and coalesced replay release under nq_mu.
+// The smallest fit leaves larger blocks available for other submitters.
+static nq_storage nq_take(size_t want) {
+    nq_storage result = {0};
+    pthread_mutex_lock(&nq_spare_mu);
+    unsigned best = NQ_REUSE_SLOTS;
+    for (unsigned i = 0; i < NQ_REUSE_SLOTS; ++i) {
+        size_t cap = nq_spare[i].capacity;
+        if (cap >= want && (!result.capacity || cap < result.capacity)) {
+            best = i;
+            result = nq_spare[i];
+        }
+    }
+    if (result.bytes) {
+        nq_spare[best] = (nq_storage){0};
+        nq_spare_bytes -= result.capacity;
+    }
+    pthread_mutex_unlock(&nq_spare_mu);
+    return result;
+}
+static void nq_release_bytes(nq_node *n) {
+    uint8_t *bytes = n->bytes;
+    if (n->capacity >= NQ_REUSE_MIN && n->capacity <= NQ_REUSE_MAX && nq_spare_enabled()) {
+        pthread_mutex_lock(&nq_spare_mu);
+        if (n->capacity <= NQ_REUSE_MAX - nq_spare_bytes) {
+            for (unsigned i = 0; i < NQ_REUSE_SLOTS; ++i) {
+                if (nq_spare[i].bytes) continue;
+                nq_spare[i] = (nq_storage){bytes, n->capacity};
+                nq_spare_bytes += n->capacity;
+                bytes = NULL;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&nq_spare_mu);
+    }
+    free(bytes);
 }
 typedef struct nq_owned { struct nq_owned *next; unsigned kind; uint64_t data[]; } nq_owned;
 typedef struct nq_job { struct nq_job *next; nq_node *first, *last; nq_receipt *receipt; nq_owned *owned; nvn_hmap objects; uint64_t frame, id; struct nq_job *live_prev, *live_next; } nq_job;
@@ -352,7 +405,7 @@ static void *nq_worker(void *unused) {
                         pthread_mutex_unlock(&nq_mu);
                         if (piece) {
                             mtl_exec(piece->bytes);
-                            free(piece->bytes);
+                            nq_release_bytes(piece);
                             free(piece->signals);
                             free(piece);
                         }
@@ -433,7 +486,7 @@ static void *nq_worker(void *unused) {
                         for(unsigned si=0; si<coal[ci]->signal_count; si++)
                             nq_event_issued(coal[ci]->signals[si].event,fence,coal[ci]->signals[si].mode,coal[ci]->signals[si].value);
                         if(coal[ci]->receipt) nq_put(coal[ci]->receipt);
-                        free(coal[ci]->signals); free(coal[ci]->bytes); free(coal[ci]);
+                        free(coal[ci]->signals); nq_release_bytes(coal[ci]); free(coal[ci]);
                     }
                     for(unsigned fi=0; fi<npfence; fi++) { nq_publish(pfence[fi],fence); nq_put(pfence[fi]); }
                     for(unsigned di=0; di<ndjobs; di++) { nq_publish(djobs[di]->receipt,fence); nq_put(djobs[di]->receipt); }
@@ -451,7 +504,7 @@ static void *nq_worker(void *unused) {
 #endif
             nq_cost_end(cost); gfx_leave(); nq_pool_pop(pool); pthread_mutex_unlock(&g_sub_mu);
         }
-        pthread_mutex_lock(&nq_mu); if(n->kind==NQ_PRESENT) { q->present=present; j->receipt->present=present; } if(fence) { q->physical=fence; for(unsigned i=0;i<n->signal_count;i++) { nq_event_issued(n->signals[i].event,fence,n->signals[i].mode,n->signals[i].value); nq_trace("signal-encoded",q,j,n,fence); } } if(n->receipt) nq_put(n->receipt); free(n->signals); free(n->bytes); free(n); pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
+        pthread_mutex_lock(&nq_mu); if(n->kind==NQ_PRESENT) { q->present=present; j->receipt->present=present; } if(fence) { q->physical=fence; for(unsigned i=0;i<n->signal_count;i++) { nq_event_issued(n->signals[i].event,fence,n->signals[i].mode,n->signals[i].value); nq_trace("signal-encoded",q,j,n,fence); } } if(n->receipt) nq_put(n->receipt); free(n->signals); nq_release_bytes(n); free(n); pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
     }
     return NULL;
 }
@@ -468,7 +521,38 @@ static nq_node *nq_append(nq_job *j,unsigned kind) { nq_node *n=calloc(1,sizeof 
 // 300 KB OoT village node cost about 75 copies, ~11 MB of memcpy, on the game's presentation thread while it held g_sub_mu (simpleperf P1 2026-12-02: 63% of that thread,
 // ~2 ms a frame). Doubling copies each byte at most about twice. DM_NVN_NQ_GROW=1 (start-up; off by default): doubling; otherwise the page rounding as before
 static int nq_grow_geometric(void) { static int on=-1; if(on<0) { const char *e=getenv("DM_NVN_NQ_GROW"); on=!(e && !atoi(e)); } return on; }
-static void nq_bytes(nq_node *n,const void *bytes,size_t length) { if(n->length+length>n->capacity) { size_t want=n->length+length; if(nq_grow_geometric()) { size_t c=n->capacity<4096?4096:n->capacity; while(c<want) c*=2; n->capacity=c; } else n->capacity=(want+4095)&~(size_t)4095; n->bytes=realloc(n->bytes,n->capacity); if(!n->bytes) die("queue commands allocation failed"); } memcpy(n->bytes+n->length,bytes,length); n->length+=length; } // NOLINT(bugprone-suspicious-realloc-usage): allocation failure aborts, so the old buffer cannot leak into a continuing process
+static void nq_grow(nq_node *n, size_t want) {
+    if (n->capacity < NQ_REUSE_MIN && want >= NQ_REUSE_MIN &&
+        want <= NQ_REUSE_MAX && nq_spare_enabled()) {
+        nq_storage spare = nq_take(want);
+        if (spare.bytes) {
+            if (n->length) memcpy(spare.bytes, n->bytes, n->length);
+            free(n->bytes);
+            n->bytes = spare.bytes;
+            n->capacity = spare.capacity;
+            return;
+        }
+    }
+    size_t cap = n->capacity < 4096 ? 4096 : n->capacity;
+    if (want > SIZE_MAX / 2) die("queue command stream too large");
+    if (nq_grow_geometric()) {
+        while (cap < want) cap *= 2;
+    } else {
+        cap = (want + 4095) & ~(size_t)4095;
+    }
+    uint8_t *bytes = realloc(n->bytes, cap);
+    if (!bytes) die("queue commands allocation failed");
+    n->bytes = bytes;
+    n->capacity = cap;
+}
+static void nq_bytes(nq_node *n, const void *bytes, size_t length) {
+    if (length > n->capacity - n->length) {
+        if (length > SIZE_MAX - n->length) die("queue command stream too large");
+        nq_grow(n, n->length + length);
+    }
+    memcpy(n->bytes + n->length, bytes, length);
+    n->length += length;
+}
 static void nq_signal_add(nq_node *n,nq_signal s) {
     if(!(n->signal_count&(n->signal_count-1))) { n->signals=realloc(n->signals,(n->signal_count?2*n->signal_count:1)*sizeof *n->signals); if(!n->signals) die("queue signals allocation failed"); } // NOLINT(bugprone-suspicious-realloc-usage): allocation failure aborts
     n->signals[n->signal_count++]=s;
@@ -790,7 +874,7 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
 #ifdef SEQ
     SEQ("submit enter queue %llu frame %llu receipt %p handles %d", (unsigned long long)q->serial, (unsigned long long)j->frame, (void *)j->receipt, count);
 #endif
-    pthread_once(&nq_copy_once, nq_copy_init);
+    pthread_once(&nq_spare_once, nq_spare_init);
     nq_stream_state stream = {0};
     uint64_t start_ns = nq_stats ? now_ns() : 0;
     // No scheduler lock while copying descriptors or resolving shader libraries.
@@ -818,12 +902,12 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
         static _Thread_local uint64_t ns, bytes, count;
         size_t size = stream.prefix_bytes;
         for (nq_node *node = j->first; node; node = node->next) size += node->length;
-        if (size >= (128u << 10)) {
+        if (size >= NQ_REUSE_MIN) {
             ns += now_ns() - start_ns;
             bytes += size;
             if (++count == 300) {
-                LOG("[nvn] queue copy frame %llu: 300 large jobs, %.3f ms and %.0f bytes per job, spans %d prefetch %d",
-                    (unsigned long long)j->frame, ns / 3e8, bytes / 300.0, nq_spans, nq_prefetch);
+                LOG("[nvn] queue copy frame %llu: 300 large jobs, %.3f ms and %.0f bytes per job, reuse %d spans %d",
+                    (unsigned long long)j->frame, ns / 3e8, bytes / 300.0, nq_spare_on, nq_spans);
                 ns = bytes = count = 0;
             }
         }

@@ -48,17 +48,21 @@
 #define DQ_REAL(f) static PFN_##f r_##f;
 DQ_CMDS(DQ_REAL) DQ_SYNC(DQ_REAL) DQ_MODE2(DQ_REAL)
 #define DQ_OP(f) OP_##f,
-enum { OP_WRAP, DQ_CMDS(DQ_OP) OP_UPDDS, OP_BEGINCB, OP_ENDCB, OP_SUBMIT, OP_DQCALL, OP_SHWRITE, OP_N };
+enum { OP_WRAP, DQ_CMDS(DQ_OP) OP_UPDDS, OP_BEGINCB, OP_ENDCB, OP_SUBMIT, OP_PRESENT, OP_DQCALL, OP_SHWRITE, OP_N };
 // a driver's own command (vk_dq_call): its function and n bytes of argument after this
 typedef struct { void (*fn)(VkCommandBuffer, const void *); uint32_t n, pad; } a_call;
 static int g_dq_swapped;
 
 #define DQ_DRAIN_SPIN_NS 20000
+typedef struct { VkQueue q; VkSemaphore wsem; VkSwapchainKHR swap; uint32_t img, has_time; uint64_t gate; VkPresentTimeGOOGLE ptm; } a_present;
+static _Atomic int g_dq_present_err;
 // ---- the queue: one producer, one consumer; positions count bytes since the start (the ring index is position % RING), records 16-byte aligned ----
 enum { RING = 32 << 20 };
 typedef struct { uint32_t op, size; VkCommandBuffer cb; } rec_hdr;   // size: the whole record, header included
 static uint8_t *g_ring; static uint64_t g_w;   // the producer's write position
-static _Atomic uint64_t g_pub, g_rd;           // published end, the recorder's read position
+static _Atomic uint64_t g_pub;   // published end
+// Isolate the recorder's per-command stores from the producer's hot data.
+static struct { _Alignas(128) _Atomic uint64_t pos; } g_reader;
 static _Atomic int g_sleeping, g_draining;   // g_draining: the producers waiting in vk_dq_drain (a count: the replay and the present thread can drain at once)
 static pthread_spinlock_t g_pl;   // the producers' lock, from rec_begin to rec_end
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER, g_dcv = PTHREAD_COND_INITIALIZER;
@@ -67,6 +71,7 @@ static pthread_mutex_t g_qmu = PTHREAD_MUTEX_INITIALIZER;   // mode 2: the VkQue
 uint64_t g_dq_recs, g_dq_drains, g_dq_direct;   // records queued, drains, calls made directly (unknown arguments)
 static uint64_t g_dq_desc, g_dq_desc_direct, g_dq_subs, g_dq_refused;   // mode 2: descriptor set writes queued / made directly, submissions queued, command buffers the driver refused
 static _Atomic uint64_t g_dq_wait_ns;   // the producers' time in drains that waited
+uint64_t vk_dq_wait_ns(void) { return atomic_load(&g_dq_wait_ns); }   // (DM_VK_PROF_SLOW: recorder drains)
 static clockid_t g_rec_clk, g_rep_clk; static _Atomic int g_rec_clk_ok, g_rep_clk_ok; static pthread_t g_rep_thr;   // the recorder's and the replay thread's CPU-time clocks (vk_dq_report)
 static uint64_t ns_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 
@@ -81,28 +86,28 @@ static void vk_dq_drain_(void);
 void vk_dq_drain(void) { if (!g_on) return; vk_dq_drain_(); atomic_fetch_add_explicit(&g_drain_ep, 1, memory_order_release); }
 static void vk_dq_drain_(void) {
     pthread_spin_lock(&g_pl); uint64_t w = g_w; atomic_store(&g_pub, w); pthread_spin_unlock(&g_pl);   // the records queued so far, published (another producer may add more meanwhile)
-    if (atomic_load_explicit(&g_rd, memory_order_acquire) >= w) return;
+    if (atomic_load_explicit(&g_reader.pos, memory_order_acquire) >= w) return;
     g_dq_drains++; wake(); uint64_t t0 = ns_now();
     // The recorder is usually a few calls behind: poll for DQ_DRAIN_SPIN_NS, then sleep until it has made them (it signals g_dcv after each run of records while a
     // drain waits). This used to be 2,000 sched_yields, which return at once on a core with nothing else to run: Tears of the Kingdom's replay thread spun 0.8-2.2 ms
     // a frame in its 8-10 drains (about 130 us each) on a prime core
-    for (unsigned i = 1; atomic_load_explicit(&g_rd, memory_order_acquire) < w; i++) {
+    for (unsigned i = 1; atomic_load_explicit(&g_reader.pos, memory_order_acquire) < w; i++) {
 #if defined(__aarch64__)
         __asm__ __volatile__("yield");
 #else
         sched_yield();
 #endif
         if (!(i & 31) && ns_now() - t0 > DQ_DRAIN_SPIN_NS) break; }
-    if (atomic_load_explicit(&g_rd, memory_order_acquire) >= w) { atomic_fetch_add(&g_dq_wait_ns, ns_now() - t0); return; }
+    if (atomic_load_explicit(&g_reader.pos, memory_order_acquire) >= w) { atomic_fetch_add(&g_dq_wait_ns, ns_now() - t0); return; }
     // A count, not a flag: with two producers draining at once (the replay thread and the present thread), the first to finish used to clear the flag, the recorder then
     // skipped its broadcast and the other slept out its whole 1 s timed wait (game time 0.79 of real time). Hidden while the drains spun 2,000 sched_yields first
     pthread_mutex_lock(&g_mu); atomic_fetch_add(&g_draining, 1);
     // The timed wait looks again every 5 ms: a missed wake costs 5 ms, not a second, and is reported
     int slow = 0;
-    while (atomic_load_explicit(&g_rd, memory_order_acquire) < w) { pthread_cond_signal(&g_cv);
+    while (atomic_load_explicit(&g_reader.pos, memory_order_acquire) < w) { pthread_cond_signal(&g_cv);
         struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 5000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
         if (!pthread_cond_timedwait(&g_dcv, &g_mu, &dl)) continue;
-        uint64_t rd = atomic_load(&g_rd);
+        uint64_t rd = atomic_load(&g_reader.pos);
         if (rd >= w) { static int m; if (m++ < 10) VKLOG("[RED] two-stage replay: a drain missed the recorder's wake (it had made every call; found 5 ms later)"); break; }
         if (!slow && ns_now() - t0 > 1000000000ull) { slow = 1; const rec_hdr *h = (const rec_hdr *)(g_ring + rd % RING); static int n;
             if (n++ < 20) VKLOG("[RED] two-stage replay: a drain waits over 1 s: written %llu, published %llu, read %llu; the record there: op %u size %u",
@@ -117,16 +122,34 @@ static void vk_dq_drain_(void) {
 // pass's begin and end, copies, clears, barriers) publishes at once with what is before it, and so do a drain and a full ring: nothing waits on an unpublished record
 static uint32_t g_batch = 16384;
 static int dq_batched(uint32_t op);
+// Under g_pl, a previously acquired read position is a lower bound on how
+// much space is reusable. Refresh it before waiting, including for OP_WRAP.
+// Drains still observe the live cursor, including the tail of every published batch.
+static int g_cache_read;
+static uint64_t g_read_floor;
+static inline void rec_room(uint64_t end) {
+    if (g_cache_read && end - g_read_floor <= RING) return;
+    for (;;) {
+        uint64_t r = atomic_load_explicit(&g_reader.pos, memory_order_acquire);
+        if (end - r <= RING) {
+            if (g_cache_read) g_read_floor = r;
+            return;
+        }
+        atomic_store(&g_pub, g_w);
+        wake();
+        sched_yield();
+    }
+}
 static void *rec_begin(uint32_t op, VkCommandBuffer cb, size_t n) {   // room for a record with n bytes after its header
     size_t need = (sizeof(rec_hdr) + n + 15) & ~(size_t)15;   // 16-byte records: the ring's end always has room for a whole header
     if (need > RING / 4) return NULL;   // (no call copies that much: such a call is made directly)
     pthread_spin_lock(&g_pl);   // released by rec_end
     size_t off = (size_t)(g_w % RING);
     if (off + need > RING) {   // the rest of the ring is skipped
-        while (g_w + (RING - off) - atomic_load_explicit(&g_rd, memory_order_acquire) > RING) { atomic_store(&g_pub, g_w); wake(); sched_yield(); }
+        rec_room(g_w + (RING - off));
         rec_hdr *h = (rec_hdr *)(g_ring + off); h->op = OP_WRAP; h->size = (uint32_t)(RING - off); g_w += RING - off; atomic_store_explicit(&g_pub, g_w, memory_order_release); off = 0;
     }
-    while (g_w + need - atomic_load_explicit(&g_rd, memory_order_acquire) > RING) { atomic_store(&g_pub, g_w); wake(); sched_yield(); }
+    rec_room(g_w + need);
     rec_hdr *h = (rec_hdr *)(g_ring + off); h->op = op; h->size = (uint32_t)need; h->cb = cb;
     return h + 1;
 }
@@ -139,8 +162,8 @@ static void rec_end(void *payload) {
     rec_hdr *h = (rec_hdr *)payload - 1; g_w += h->size; g_dq_recs++;
     if (g_batch && dq_batched(h->op) && g_w - atomic_load_explicit(&g_pub, memory_order_relaxed) < g_batch) { pthread_spin_unlock(&g_pl); return; }   // (g_pub is only written under g_pl)
     atomic_store(&g_pub, g_w);   // (seq_cst, against the recorder's sleep flag: either it sees this record or this sees it asleep)
-    if (g_wake_bytes < 0) { const char *e = getenv("DM_VK_DQ_WAKE"); g_wake_bytes = e ? atoll(e) : 65536; if (g_wake_bytes < 0) g_wake_bytes = 0; }
-    int now = !g_wake_bytes || h->op == OP_SUBMIT || g_w - g_woke >= (uint64_t)g_wake_bytes;
+    if (g_wake_bytes < 0) { const char *e = getenv("DM_VK_DQ_WAKE"); g_wake_bytes = e ? atoll(e) : 4096; if (g_wake_bytes < 0) g_wake_bytes = 0; }
+    int now = !g_wake_bytes || h->op == OP_SUBMIT || h->op == OP_PRESENT || g_w - g_woke >= (uint64_t)g_wake_bytes;
     if (now) g_woke = g_w; else g_dq_wakes_skipped++;
     pthread_spin_unlock(&g_pl);
     if (now) { g_dq_wakes++; wake(); }
@@ -500,6 +523,17 @@ static void run_(const rec_hdr *h, int lb_prev, int *lb_now_p) {
     case OP_BEGINCB: begin_rec(cb, (const a_begincb *)(const void *)p); dom = 15; break;
     case OP_ENDCB: { VkResult r = r_vkEndCommandBuffer(cb); if (r < 0) cb_refused(cb, r, "vkEndCommandBuffer"); break; }
     case OP_SUBMIT: submit_rec(p); dom = 15; break;
+    case OP_PRESENT: {
+        const a_present *a = (const void *)p;
+        vk_gate_wait_for(a->gate);
+        VkPresentTimesInfoGOOGLE pti = {VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, NULL, 1, &a->ptm};
+        VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, a->has_time ? &pti : NULL, a->wsem ? 1u : 0u, a->wsem ? &a->wsem : NULL, 1, &a->swap, &a->img, NULL};
+        pthread_mutex_lock(&g_qmu);
+        VkResult r = r_vkQueuePresentKHR(a->q, &pi);
+        pthread_mutex_unlock(&g_qmu);
+        if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) atomic_store_explicit(&g_dq_present_err, (int)r, memory_order_release);
+        dom = 15; break;
+    }
     default: break;
     }
 }
@@ -521,7 +555,7 @@ static inline uint64_t retire_draws(uint64_t r, uint64_t pub) {
             h = (const rec_hdr *)(g_ring + r % RING);
             if (!dq_batched(h->op)) break;
         }
-        atomic_store_explicit(&g_rd, r, memory_order_release);
+        atomic_store_explicit(&g_reader.pos, r, memory_order_release);
     }
     return r;
 }
@@ -546,7 +580,7 @@ static void *recorder_main(void *arg) {
             }
         }
         if (g_retire) r = retire_draws(r, pub);
-        else while (r != pub) { const rec_hdr *h = (const rec_hdr *)(g_ring + r % RING); run(h); r += h->size; atomic_store_explicit(&g_rd, r, memory_order_release); }
+        else while (r != pub) { const rec_hdr *h = (const rec_hdr *)(g_ring + r % RING); run(h); r += h->size; atomic_store_explicit(&g_reader.pos, r, memory_order_release); }
         if (atomic_load(&g_draining)) { pthread_mutex_lock(&g_mu); pthread_cond_broadcast(&g_dcv); pthread_mutex_unlock(&g_mu); }
     }
     return NULL;
@@ -759,7 +793,28 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_vkQueueSubmit(VkQueue q, uint32_t n, con
     g_dq_subs++; rec_end(a); return VK_SUCCESS;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL w_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi) {
+    static int qpres = -1;
+    if (qpres < 0) { const char *e = getenv("DM_VK_DQ_PRESENT"); qpres = !(e && !atoi(e)); }
     uint64_t gate = atomic_load_explicit(&g_gate_armed, memory_order_acquire);
+    if (qpres && g_mode >= 2 && pi && pi->swapchainCount == 1 && pi->waitSemaphoreCount <= 1 && !pi->pResults) {
+        int has_time = 0; VkPresentTimeGOOGLE ptm = {0, 0};
+        if (!pi->pNext) {
+            has_time = 0;
+        } else if (((const VkBaseInStructure *)pi->pNext)->sType == VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE &&
+                   !((const VkBaseInStructure *)pi->pNext)->pNext) {
+            const VkPresentTimesInfoGOOGLE *pti = (const VkPresentTimesInfoGOOGLE *)pi->pNext;
+            if (pti->swapchainCount == 1 && pti->pTimes) { has_time = 1; ptm = pti->pTimes[0]; }
+            else goto sync_present;
+        } else goto sync_present;
+        a_present *a = rec_begin(OP_PRESENT, VK_NULL_HANDLE, sizeof *a);
+        if (a) {
+            *a = (a_present){q, pi->waitSemaphoreCount ? pi->pWaitSemaphores[0] : VK_NULL_HANDLE, pi->pSwapchains[0], pi->pImageIndices[0], (uint32_t)has_time, gate, ptm};
+            rec_end(a);
+            int err = atomic_exchange_explicit(&g_dq_present_err, 0, memory_order_acq_rel);
+            return err ? (VkResult)err : VK_SUCCESS;
+        }
+    }
+sync_present:
     vk_dq_drain(); if (g_mode < 2) return r_vkQueuePresentKHR(q, pi);
     vk_gate_wait_for(gate);
     pthread_mutex_lock(&g_qmu); VkResult r = r_vkQueuePresentKHR(q, pi); pthread_mutex_unlock(&g_qmu); return r;
@@ -823,6 +878,9 @@ void vk_dq_init(void) {   // vk_init, after the device's entry points are loaded
     const char *retire = getenv("DM_VK_DQ_RETIRE");
     g_retire = retire && atoi(retire) == 1;
     if (g_retire) VKLOG("DM_VK_DQ_RETIRE=1");
+    const char *cache = getenv("DM_VK_DQ_CACHE_READ");
+    g_cache_read = cache && atoi(cache) == 1;
+    if (g_cache_read) VKLOG("DM_VK_DQ_CACHE_READ=1");
     pthread_spin_init(&g_pl, PTHREAD_PROCESS_PRIVATE);
     if (!(g_ring = malloc(RING))) { VKLOG("[RED] DM_VK_MT_REPLAY: no memory for the queue; recording on the replay thread"); return; }
     g_mode = m >= 2 ? 2 : 1;

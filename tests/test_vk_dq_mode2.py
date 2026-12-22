@@ -237,7 +237,7 @@ int main(int argc, char **argv) {
             vk_dq_call(H(VkCommandBuffer, 0xA0), consume, &v, sizeof v);
         }
         vk_dq_drain();
-        assert(delivered == sent && atomic_load(&g_rd) == g_w);
+        assert(delivered == sent && atomic_load(&g_reader.pos) == g_w);
     }
 
     // 7. two producers at once, 400 command buffers each: each keeps its order (begin, its set written, bound, drawn, ended, submitted)

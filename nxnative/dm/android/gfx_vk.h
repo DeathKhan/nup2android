@@ -56,7 +56,7 @@ typedef struct {
     VkPhysicalDeviceProperties props; VkPhysicalDeviceMemoryProperties mem;
     VkPipelineCache pcache;
     // nx2android's Turnip with TU_X_UBO_STATE=1 (nat_on): a draw's own packets written by tu_x_enc_draw outside any command buffer and called by tu_x_run (gfx_vk_exec.c mtl_nat_draw, lane_draw)
-    uint32_t (*tu_x_enc)(VkDevice, uint32_t *, uint32_t, uint64_t, const void *); int (*tu_x_words)(VkCommandBuffer, const uint32_t *, uint32_t, uint32_t, uint32_t); int nat_on;
+    uint32_t (*tu_x_enc)(VkDevice, uint32_t *, uint32_t, uint64_t, const void *); int (*tu_x_words)(VkCommandBuffer, const uint32_t *, uint32_t, uint32_t, uint32_t); int nat_on, ubo_state_on;
     void (*tu_x_draw)(VkCommandBuffer, const void *);   // nx2android's Turnip (tu_x_draw): a draw's uniform buffers, vertex and index buffers and range in one call (gfx_vk_exec.c lane_draw); NULL elsewhere and without tu_x_ubos
     void (*tu_x_ubos)(VkCommandBuffer, uint32_t, uint32_t, const void *);   // nx2android's Turnip (tu_x_dyn_ubos) with DM_VK_XUBO=1: dynamic uniform buffers by GPU address (gfx_vk_exec.c xubo_send), NULL elsewhere
     // Immutable stage sets only: 1 updates offsets in place, 0 performs the canonical bind internally.

@@ -917,6 +917,24 @@ static prog_keys_t *pk_get(uint64_t serial) {
     pthread_mutex_unlock(&g_pk_mu);
     return k;
 }
+#ifdef __ANDROID__
+// The Android decoder may speculate only on keys already captured by
+// SetShaders. Never hash borrowed program memory or allocate a record here.
+int nvn_program_known_keys(uint64_t serial, uint64_t keys[6]) {
+    pthread_mutex_lock(&g_pk_mu);
+    const prog_keys_t *k = g_pk ? CFDictionaryGetValue(g_pk, (const void *)(uintptr_t)serial) : NULL;
+    pthread_mutex_unlock(&g_pk_mu);
+    if (!k) return 0;   // records have process lifetime
+    unsigned ok = __atomic_load_n(&k->ok, __ATOMIC_ACQUIRE);
+    int n = 0;
+    for (unsigned i = 0; i < 6; i++) if (ok & (1u << i)) {
+        uint64_t value = 0;
+        for (unsigned j = 0; j < 8; j++) value = (value << 8) | k->key[i][j];
+        if (value) keys[n++] = value;
+    }
+    return n;
+}
+#endif
 // Set by a backend whose shaders are translated before the game runs (Android's Vulkan bundle, gfx_vk_shader.c): called at SetShaders for each stage whose key is known then, while the
 // control section is still the game's to read, so a shader whose code no game file holds can be saved and translated by the next port (Xenoblade Chronicles 3 sets hundreds)
 void (*g_nvn_on_shader)(const uint8_t key[8], const void *control, uint64_t data, uint32_t ncode);

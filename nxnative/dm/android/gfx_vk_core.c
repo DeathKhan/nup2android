@@ -568,7 +568,7 @@ void vk_init(void) {
               if (V.tu_x_bind_offsets) VKLOG("storage refresh can bind immutable stage-set offsets directly (tu_x_bind_offsets); unsupported driver state binds canonically");
               { unsigned (*us)(void) = (unsigned (*)(void))dm_loaded_symbol(drv, "tu_x_ubo_state"); const char *ne = getenv("DM_VK_NATIVE_REC");
                 V.tu_x_enc = (uint32_t (*)(VkDevice, uint32_t *, uint32_t, uint64_t, const void *))dm_loaded_symbol(drv, "tu_x_enc_draw"); V.tu_x_words = (int (*)(VkCommandBuffer, const uint32_t *, uint32_t, uint32_t, uint32_t))dm_loaded_symbol(drv, "tu_x_words");
-                V.nat_on = V.tu_x_draw && V.tu_x_enc && V.tu_x_words && us && us() && !(ne && *ne == '0');
+                V.ubo_state_on = us && us(); const char *mte = getenv("DM_VK_MT_REPLAY"); int mt2 = mte && atoi(mte) >= 2; V.nat_on = V.tu_x_draw && V.tu_x_enc && V.tu_x_words && V.ubo_state_on && (ne ? *ne != '0' : !mt2);
                 if (V.nat_on) VKLOG("draws are written as the GPU's own packets when the game records them (tu_x_enc_draw, tu_x_words; the driver has TU_X_UBO_STATE; DM_VK_NATIVE_REC=0: at replay)"); }
               if (V.tu_x_draw) VKLOG("the driver takes a draw whole (tu_x_draw): its uniform buffers, vertex and index buffers and range in one call"); }
             V.tu_x_set_pwr_constraint = (int (*)(VkQueue, uint32_t))dm_loaded_symbol(drv, "tu_x_set_pwr_constraint");
@@ -1850,7 +1850,100 @@ typedef struct { uint32_t w, h, fmt, draws, fidx, part, flags; uint64_t cpu_ns, 
 enum { FPASSQ = 512 }; static int g_fpass;   // passes of the frame so far
 void vk_pass_frame(void) { g_fpass = 0; }   // a present: the next pass is the frame's first
 static pass_meta g_pmeta[NSLOT][PASSQ]; static int g_npass[NSLOT];
-static double g_pacc[FPASSQ]; static uint32_t g_pcnt[FPASSQ]; static pass_meta g_plast[FPASSQ]; static int g_pmax;   // by the pass's place in its frame (the completion thread adds)
+// The completion thread owns these counters. Pass indices shift as a frame's
+// work changes. Charge each timestamp pair to the shader observed at that
+// instant. For a render pass this is only its final FS, not a per-draw cost.
+enum { PASS_BUCKETS = 1024 };
+typedef struct { uint64_t key; uint32_t w, h, fmt, flags; } pass_id;
+typedef struct { pass_id id; double ms; uint64_t count, draws; } pass_cost;
+static struct {
+    pass_cost rows[PASS_BUCKETS];
+    double ms[2], overflow;
+    double gap_ms[3];
+    uint64_t gap_pairs[3], gap_overlap, gap_invalid;
+    unsigned failed;
+} g_pass_cost;
+static uint64_t g_pass_present_count;
+
+static void pass_cost_add(const pass_meta *m, double ms) {
+    int cs = m->fmt == PT_DISPATCH;
+    pass_id id = {m->key, cs ? 0 : m->w, cs ? 0 : m->h, m->fmt, cs ? 0 : m->flags};
+    g_pass_cost.ms[cs] += ms;
+    unsigned hash = (unsigned)(id.key ^ (id.key >> 32)) + id.w * 37u + id.h * 19u + id.flags * 5u + id.fmt;
+    for (unsigned i = 0; i < PASS_BUCKETS; i++) {
+        pass_cost *r = &g_pass_cost.rows[(hash + i) % PASS_BUCKETS];
+        if (!r->count) r->id = id;
+        else if (r->id.key != id.key || r->id.w != id.w || r->id.h != id.h ||
+                 r->id.fmt != id.fmt || r->id.flags != id.flags) continue;
+        r->ms += ms;
+        r->count++;
+        if (!cs) r->draws += m->draws & 0xffff;
+        return;
+    }
+    g_pass_cost.overflow += ms;  // Still included in the overall times.
+}
+
+// Adjacent timestamps within a submission. Positive gaps can include
+// barriers, copies, and other uninstrumented work. Never bridge a missing
+// interval or charge an overlapping pair a negative duration.
+static void pass_cost_gaps(const pass_meta *meta, const uint64_t *t, int count, double tick_ms) {
+    for (int i = 1; i < count; i++) {
+        const uint64_t *pair = t + 2 * (i - 1);
+        if (pair[1] <= pair[0] || pair[3] <= pair[2] || meta[i].part < meta[i-1].part) {
+            g_pass_cost.gap_invalid++;
+            continue;
+        }
+        int group = 0;
+        if (meta[i].part != meta[i-1].part)
+            group = meta[i].fmt != PT_DISPATCH && (meta[i].flags & 128) ? 2 : 1;
+        g_pass_cost.gap_pairs[group]++;
+        if (pair[2] < pair[1]) g_pass_cost.gap_overlap++;
+        else g_pass_cost.gap_ms[group] += (double)(pair[2] - pair[1]) * tick_ms;
+    }
+}
+
+static int pass_cost_desc(const void *a, const void *b) {
+    const pass_cost *x = a, *y = b;
+    return (x->ms < y->ms) - (x->ms > y->ms);
+}
+
+static void pass_cost_report(uint64_t frames) {
+    const double n = (double)frames;
+    // Sort only when retiring a window. No lookups occur until the reset.
+    qsort(g_pass_cost.rows, PASS_BUCKETS, sizeof(pass_cost), pass_cost_desc);
+    VKLOG("GPU pass window: %llu frames, %.3f ms graphics, %.3f ms compute, %.3f ms ungrouped, %u failed queries",
+          (unsigned long long)frames, g_pass_cost.ms[0] / n, g_pass_cost.ms[1] / n,
+          g_pass_cost.overflow / n, g_pass_cost.failed);
+    VKLOG("GPU pass gaps: %.3f ms within parts (%.2f pairs/frame), %.3f ms across parts (%.2f), %.3f ms into split passes (%.2f), %llu overlaps, %llu invalid",
+          g_pass_cost.gap_ms[0] / n, g_pass_cost.gap_pairs[0] / n,
+          g_pass_cost.gap_ms[1] / n, g_pass_cost.gap_pairs[1] / n,
+          g_pass_cost.gap_ms[2] / n, g_pass_cost.gap_pairs[2] / n,
+          (unsigned long long)g_pass_cost.gap_overlap, (unsigned long long)g_pass_cost.gap_invalid);
+    unsigned shown[2] = {0};
+    for (unsigned i = 0; i < PASS_BUCKETS && g_pass_cost.rows[i].count; i++) {
+        const pass_cost *r = &g_pass_cost.rows[i];
+        const pass_id *id = &r->id;
+        int cs = id->fmt == PT_DISPATCH;
+        if (shown[cs]++ >= 24) continue;
+        if (cs)
+            VKLOG("GPU dispatch cs %016llx: %.4f ms/frame, %.2f calls/frame",
+                  (unsigned long long)id->key, r->ms / n, r->count / n);
+        else
+            VKLOG("GPU pass last fs %016llx: %.4f ms/frame, %.2f passes/frame, %.2f draws/frame, %ux%u fmt %u:%u flags %#x",
+                  (unsigned long long)id->key, r->ms / n, r->count / n, r->draws / n,
+                  id->w, id->h, id->fmt & 0xffff, id->fmt >> 16, id->flags);
+    }
+    memset(&g_pass_cost, 0, sizeof g_pass_cost);
+}
+
+// Queued work can revisit an older guest frame. Snapshot the present
+// counter at submission instead of counting changes of guest frame ID.
+static void pass_cost_window(uint64_t presents) {
+    static uint64_t previous;
+    if (presents <= previous) return;
+    pass_cost_report(presents - previous);
+    previous = presents;
+}
 static int pass_times_on(void) { if (g_pq_on < 0) { const char *e = getenv("DM_VK_PASS_TIMES"); g_pq_on = e && atoi(e); } return g_pq_on && g_pq; }
 uint64_t g_vk_pass_key;   // the dispatch being ended: its compute shader key (gfx_vk_exec.c; droidplay-core b631fa11b), so a slow dispatch names its shader
 uint32_t g_vk_pass_flags;   // the pass being ended (gfx_vk_exec.c vk_end_pass): colour attachments (bits 0-3), depth (4), depth loaded (5), colour 0 loaded (6), split continuation (7)
@@ -1859,28 +1952,16 @@ void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws) {
     vkCmdWriteTimestamp(g_slot_main_cb(), end ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_pq, (uint32_t)(g_cur * PASSQ * 2 + *n * 2 + end));
     if (end) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); g_pmeta[g_cur][*n] = (pass_meta){w, h, fmt, draws, (uint32_t)(g_fpass < FPASSQ - 1 ? g_fpass : FPASSQ - 1), (uint32_t)(g_slot[g_cur].nmain_used - 1), g_vk_pass_flags, (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec, g_vk_pass_key}; (*n)++; g_fpass++; }
 }
-void vk_pass_report(void) {   // the most expensive passes since the last report, then the counters start again
+void vk_pass_report(uint64_t presents) {
     if (!pass_times_on()) return;
-    static int idx[FPASSQ]; int m = g_pmax; for (int i = 0; i < m; i++) idx[i] = i;
-    for (int i = 0; i < m; i++) for (int j = i + 1; j < m; j++) if (g_pcnt[idx[j]] && (!g_pcnt[idx[i]] || g_pacc[idx[j]] / g_pcnt[idx[j]] > g_pacc[idx[i]] / g_pcnt[idx[i]])) { int t = idx[i]; idx[i] = idx[j]; idx[j] = t; }
-    double tot = 0; for (int i = 0; i < m; i++) if (g_pcnt[i]) tot += g_pacc[i] / g_pcnt[i];
-    char b[3000]; int o = snprintf(b, sizeof b, "passes by GPU time (%d passes, %.2f ms in passes per frame):", m, tot);
-    for (int i = 0; i < m && i < 20 && o < (int)sizeof b - 80; i++) { int k = idx[i]; if (!g_pcnt[k]) continue;
-        if (g_plast[k].fmt == PT_DISPATCH) o += snprintf(b + o, sizeof b - (size_t)o, " #%d %.2f ms (dispatch %ux%ux%u cs %016llx);", k, g_pacc[k] / g_pcnt[k], g_plast[k].w, g_plast[k].h, g_plast[k].draws, (unsigned long long)g_plast[k].key);
-        else o += snprintf(b + o, sizeof b - (size_t)o, " #%d %.2f ms (%ux%u fmt %u:%u, %u dr fs %016llx);", k, g_pacc[k] / g_pcnt[k], g_plast[k].w, g_plast[k].h, g_plast[k].fmt & 0xffff, g_plast[k].fmt >> 16, g_plast[k].draws & 0xffff, (unsigned long long)g_plast[k].key); }
-    { extern uint64_t g_nvn_discards[2]; static uint64_t pd0, pd1; o += snprintf(b + o, sizeof b - (size_t)o, " discards since: colour %llu, depth %llu", (unsigned long long)(g_nvn_discards[0] - pd0), (unsigned long long)(g_nvn_discards[1] - pd1)); pd0 = g_nvn_discards[0]; pd1 = g_nvn_discards[1]; }
-    VKLOG("%s", b);
-    {   // the frame's dispatches summed by their shader (a shader dispatched at several places of the frame counts once each)
-        enum { NK = 256 }; static uint64_t ks[NK]; static double kt[NK]; static uint32_t kn[NK]; int nk = 0; double dt = 0, pt = 0;
-        for (int i = 0; i < m; i++) { if (!g_pcnt[i]) continue; double a = g_pacc[i] / g_pcnt[i];
-            if (g_plast[i].fmt != PT_DISPATCH) { pt += a; continue; } dt += a;
-            int j = 0; while (j < nk && ks[j] != g_plast[i].key) j++; if (j == nk) { if (nk == NK) continue; ks[nk] = g_plast[i].key; kt[nk] = 0; kn[nk] = 0; nk++; } kt[j] += a; kn[j]++; }
-        for (int i = 0; i < nk; i++) for (int j = i + 1; j < nk; j++) if (kt[j] > kt[i]) { uint64_t a = ks[i]; ks[i] = ks[j]; ks[j] = a; double t = kt[i]; kt[i] = kt[j]; kt[j] = t; uint32_t c = kn[i]; kn[i] = kn[j]; kn[j] = c; }
-        char d[3000]; int q = snprintf(d, sizeof d, "dispatches by shader: %.2f ms a frame in %d shaders (passes %.2f ms):", dt, nk, pt);
-        for (int i = 0; i < nk && i < 30 && q < (int)sizeof d - 48; i++) q += snprintf(d + q, sizeof d - (size_t)q, " %016llx %.2f ms x%u;", (unsigned long long)ks[i], kt[i], kn[i]);
-        VKLOG("%s", d);
-    }
-    memset(g_pacc, 0, sizeof g_pacc); memset(g_pcnt, 0, sizeof g_pcnt); g_pmax = 0;
+    // Retire the window between submissions on the completion thread. Reading
+    // and clearing its live counters from present would race query results.
+    __atomic_store_n(&g_pass_present_count, presents, __ATOMIC_RELEASE);
+    extern uint64_t g_nvn_discards[2];
+    static uint64_t pd0, pd1;
+    VKLOG("discards since: colour %llu, depth %llu", (unsigned long long)(g_nvn_discards[0] - pd0),
+          (unsigned long long)(g_nvn_discards[1] - pd1));
+    pd0 = g_nvn_discards[0]; pd1 = g_nvn_discards[1];
 }
 // one submission at a time: the game's (hle_nvn.c holds its own lock around them) and the backend's own (texel readback, present)
 static pthread_mutex_t g_sub_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1889,7 +1970,14 @@ static VkSemaphore g_timeline;   // submission f signals the value f (V.has_time
 #define NFRING 128   // more than the submissions in flight (NSLOT: mtl_sub_begin's slot_recycle waits for the slot's last one)
 static VkFence g_fring[NFRING];
 static pthread_mutex_t g_done_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_done_cv = PTHREAD_COND_INITIALIZER;
-static uint64_t g_done;
+static uint64_t g_done, g_prereset_done;
+static int mtl_wait_prereset(uint64_t fence) {
+    if (__atomic_load_n(&g_prereset_done, __ATOMIC_ACQUIRE) >= fence) return 1;
+    pthread_mutex_lock(&g_done_mu);
+    while (g_prereset_done < fence) pthread_cond_wait(&g_done_cv, &g_done_mu);
+    pthread_mutex_unlock(&g_done_mu);
+    return 1;
+}
 static int g_nslot_active, g_last_slot = -1;
 static void slot_ensure(int i) {
     if (g_slot[i].pool) return;
@@ -1945,6 +2033,39 @@ static void wait_fence(uint64_t f) {
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 1, &g_timeline, &f};
     VkResult r = vkWaitSemaphores(V.dev, &wi, UINT64_MAX);
     if (r != VK_SUCCESS) { if (r == VK_ERROR_DEVICE_LOST) vk_device_lost(r, "the GPU timeline wait"); die("[vk] GPU timeline wait did not complete: %d", r); }
+}
+// Reuse complete scratch buffers across submissions. Only slot_recycle
+// returns them, after completion, under the submission lock. Keep block
+// zero local for small allocations. Transfer handles and mapping together.
+static int scratch_spare(scratch_blk *b, int give) {
+    enum { MAX_SPARES = 32 };
+    static scratch_blk spare[MAX_SPARES];
+    static int count, limit = -1;
+    static VkDeviceSize bytes;
+    if (limit < 0) {
+        const char *e = getenv("DM_VK_SCRATCH_SPARE_MB");
+        int mb = e ? atoi(e) : 0;
+        limit = mb <= 0 ? 0 : mb > 256 ? 256 : mb;
+    }
+    if (!limit) return 0;
+    if (give) {
+        if (count == MAX_SPARES || b->size > ((VkDeviceSize)limit << 20) - bytes) return 0;
+        bytes += b->size;
+        b->used = 0;
+        b->idle = 0;
+        spare[count++] = *b;
+        *b = (scratch_blk){0};
+        return 1;
+    }
+    for (int i = count - 1; i >= 0; i--) {
+        if (spare[i].size != b->size) continue;
+        *b = spare[i];
+        bytes -= b->size;
+        spare[i] = spare[--count];
+        spare[count] = (scratch_blk){0};
+        return 1;
+    }
+    return 0;
 }
 // The slot's command buffers are reset on the completion thread once its submission is done (completion_main), not when the replay begins them again: an
 // implicit reset at vkBeginCommandBuffer took 7% of Xenoblade Chronicles 3's replay thread at a submission's start and more at every part (its battles
@@ -2003,7 +2124,9 @@ static void descriptor_pools_reset(vksub_t *s) {   // called only after the slot
 static void slot_recycle(vksub_t *s) {   // the GPU has passed this slot's last submission: free what it held, rewind its allocators
     if (g_prereset < 0) { const char *e = getenv("DM_VK_X_NOPRERESET"); g_prereset = !(e && atoi(e)); }
     // Query results are consumed on the completion thread; a GPU fence alone must not allow their pools to be reset first.
-    if (g_prereset || s->nocc) mtl_wait(s->fence, ~0ull); else wait_fence(s->fence);
+    { extern int g_prof_on; extern uint64_t g_prof3_ns[5]; struct timespec a, b; if (g_prof_on) clock_gettime(CLOCK_MONOTONIC, &a);
+      if (g_prereset || pass_times_on()) mtl_wait_prereset(s->fence); else if (s->nocc) mtl_wait(s->fence, ~0ull); else wait_fence(s->fence);
+      if (g_prof_on) { clock_gettime(CLOCK_MONOTONIC, &b); __atomic_add_fetch(&g_prof3_ns[0], (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)), __ATOMIC_RELAXED); } }   // (DM_VK_PROF_SLOW: slot waits)
     // No earlier GPU consumer can still read this slot's mesh outputs. Rewind
     // only here, never on a logical-queue or descriptor-cache epoch change.
     s->mesh_arena.used = 0; s->mesh_arena.pp_half = 0;
@@ -2021,6 +2144,11 @@ static void slot_recycle(vksub_t *s) {   // the GPU has passed this slot's last 
     // scratch per slot, and the blocks were never freed; DM_VK_SCRATCH_KEEP=1 keeps them all). The GPU is past this slot's last submission here
     { static int keep = -1; if (keep < 0) { const char *e = getenv("DM_VK_SCRATCH_KEEP"); keep = e && atoi(e); }
       for (int i = s->nblk - 1; i >= 0; i--) { scratch_blk *b = &s->blk[i]; b->idle = b->used ? 0 : b->idle + 1;
+          if (!keep && i > 0 && s->fence <= vk_fence_done() && scratch_spare(b, 1)) {
+              s->nblk--;
+              if (i != s->nblk) s->blk[i] = s->blk[s->nblk];
+              continue;
+          }
           if (!keep && i > 0 && b->idle > SCRATCH_IDLE) { vkDestroyBuffer(V.dev, b->b, NULL); vkFreeMemory(V.dev, b->m, NULL); g_scratch_freed += b->size; memmove(b, b + 1, (size_t)(s->nblk - 1 - i) * sizeof *b); s->nblk--; } } }
     for (int i = 0; i < s->nblk; i++) s->blk[i].used = 0;
     descriptor_pools_reset(s);
@@ -2232,10 +2360,17 @@ void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize
         scratch_blk *b = &s->blk[i]; VkDeviceSize o = (b->used + align - 1) & ~(align - 1);
         if (o + n <= b->size) { b->used = o + n; *buf = b->b; *off = o; return b->p + o; }
     }
+    extern int g_prof_on; extern uint64_t g_prof3_ns[5];
     if (s->nblk == s->capblk) { s->capblk = s->capblk ? 2 * s->capblk : 8; s->blk = realloc(s->blk, s->capblk * sizeof *s->blk); }
     scratch_blk *b = &s->blk[s->nblk++]; memset(b, 0, sizeof *b);
     static VkDeviceSize blk = 0; if (!blk) { const char *e = getenv("DM_VK_SCRATCH_MB"); blk = e && atoi(e) > 0 ? (VkDeviceSize)atoi(e) << 20 : SCRATCH_BLOCK; }
     b->size = n > blk ? (n + 0xffff) & ~0xffffull : blk;
+    if (scratch_spare(b, 0)) {
+        if (g_prof_on) g_prof3_ns[4] += b->size;
+        b->used = n; *buf = b->b; *off = 0;
+        return b->p;
+    }
+    uint64_t alloc0 = g_prof_on ? mem_diag_ns() : 0;
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, b->size, POOL_USAGE, VK_SHARING_MODE_EXCLUSIVE};
     VKCHK(vkCreateBuffer(V.dev, &bi, NULL, &b->b));
     VkMemoryRequirements req; vkGetBufferMemoryRequirements(V.dev, b->b, &req);
@@ -2243,6 +2378,7 @@ void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize
     VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, bda_next, req.size, vk_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
     vk_mem_tag = "scratch"; VKCHK(vkAllocateMemory(V.dev, &ai, NULL, &b->m)); vk_mem_tag = NULL; VKCHK(vkBindBufferMemory(V.dev, b->b, b->m, 0));
     void *m; VKCHK(vkMapMemory(V.dev, b->m, 0, VK_WHOLE_SIZE, 0, &m)); b->p = m;
+    if (alloc0) { g_prof3_ns[2] += mem_diag_ns() - alloc0; g_prof3_ns[3] += b->size; }
     b->used = n; *buf = b->b; *off = 0;
     { VkDeviceSize t = 0; for (int i = 0; i < s->nblk; i++) t += s->blk[i].size; static int said; if (!said && t >= (64u << 20)) { said = 1; VKLOG("scratch: a submission slot first passed 64 MB (%.0f MB; staging engages past %llu MB)", t / 1048576.0, (unsigned long long)(scratch_cap() >> 20)); } }
     { VkDeviceSize t = 0; for (int i = 0; i < s->nblk; i++) t += s->blk[i].size; static VkDeviceSize last; if (t >= last + (256u << 20)) { last = t; VKLOG("scratch: %.0f MB of blocks in this submission's slot (%d blocks; the latest %.1f MB)", t / 1048576.0, s->nblk, b->size / 1048576.0); } }
@@ -2627,6 +2763,9 @@ static void *img_alloc_main(void *arg) { (void)arg;
 }
 // DM_VK_IMG_AHEAD (start-up, default on; 0 = as before): when an image takes one of the last free slots of its size class, the helper makes the class's next block in the
 // background, so the next image of that size takes a slot instead of a kernel allocation on the replay thread (a 32 MB block took up to 16 ms there). Only while the helper is idle
+static int img_helper_making(int c, uint32_t type) {   // the helper is making a block of class c and type now
+    return __atomic_load_n(&g_ia.state, __ATOMIC_ACQUIRE) == 1 && __atomic_load_n(&g_ia.cls, __ATOMIC_RELAXED) == c && __atomic_load_n(&g_ia.type, __ATOMIC_RELAXED) == type;
+}
 static void img_ahead_request(int c, uint32_t type) {
     static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_IMG_AHEAD"); on = !(e && *e == '0'); }
     if (!on) return;
@@ -2657,6 +2796,13 @@ static void img_own_ahead(uint32_t type, VkDeviceSize size) {
     if (!g_ia.failed && !g_ia.state) { g_ia.cls = -1; g_ia.type = type; g_ia.size = size; __atomic_store_n(&g_ia.state, 1, __ATOMIC_RELEASE); pthread_cond_signal(&g_ia_cv); g_own_ahead++;
         if (!(g_own_ahead & (g_own_ahead - 1))) VKLOG("image memory: %llu memories of their own made ahead by the helper so far (DM_VK_IMG_OWN_AHEAD)", (unsigned long long)g_own_ahead); }
     pthread_mutex_unlock(&g_ia_mu);
+}
+// DM_VK_IMG_LOG=1 (a diagnostic, off by default): each kernel allocation of image memory made on the recording thread, its kind, size and time, to tell
+// memories of their own from new slot blocks in a slow replay (up to 400 lines)
+static void img_sync_log(const char *kind, int cls, VkDeviceSize size, const struct timespec *a) {
+    static int on = -1, n; if (on < 0) { const char *e = getenv("DM_VK_IMG_LOG"); on = e && atoi(e) > 0; } if (!on || n >= 400) return;
+    struct timespec b; clock_gettime(CLOCK_MONOTONIC, &b); double ms = (b.tv_sec - a->tv_sec) * 1e3 + (b.tv_nsec - a->tv_nsec) / 1e6; n++;
+    extern uint64_t g_tex_frame; VKLOG("image memory sync: present %llu %s class %d %.2f MB in %.2f ms", (unsigned long long)g_tex_frame, kind, cls, size / 1048576.0, ms);
 }
 // DM_VK_PROF_SLOW: the time a submission spent getting image memory (kernel allocations made on the recording thread), prof2[5]
 VkDeviceMemory vk_image_memory(const VkMemoryRequirements *req, uint32_t type, VkDeviceSize *off, void **sub) {
@@ -2730,19 +2876,35 @@ static VkDeviceMemory vk_image_memory_(const VkMemoryRequirements *req, uint32_t
         if (*sub) return m;
         if (m) { if (!left) img_own_ahead(type, req->size); return m; }
         if (t_img_soft) return img_soft_request(-1, type, req->size);
-        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req->size, type};
-        vk_mem_tag = "image"; VkResult r = vkAllocateMemory(V.dev, &ai, NULL, &m); vk_mem_tag = NULL; if (!r) img_own_ahead(type, req->size); return r ? VK_NULL_HANDLE : img_own_note(m, req->size, type);
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req->size, type}; struct timespec ta; clock_gettime(CLOCK_MONOTONIC, &ta);
+        vk_mem_tag = "image"; VkResult r = vkAllocateMemory(V.dev, &ai, NULL, &m); vk_mem_tag = NULL; img_sync_log(req->alignment > 4096 ? "own (aligned)" : "own", c, req->size, &ta);
+        if (!r) img_own_ahead(type, req->size); return r ? VK_NULL_HANDLE : img_own_note(m, req->size, type);
     }
     pthread_mutex_lock(&g_imgblk_mu);
     imgblk *b = g_imgblk[c]; while (b && (b->type != type || !b->nfree)) b = b->next;
     if (!b && t_img_soft) { pthread_mutex_unlock(&g_imgblk_mu); return img_soft_request(c, type, 0); }
+    if (!b && img_helper_making(c, type)) {   // the helper is making a block of this class already (made ahead): wait for it rather than make a second one here
+        pthread_mutex_unlock(&g_imgblk_mu); struct timespec ta; clock_gettime(CLOCK_MONOTONIC, &ta);
+        for (int i = 0; i < 400 && img_helper_making(c, type); i++) usleep(100);   // (40 ms at most; a 32 MB block takes about 15)
+        pthread_mutex_lock(&g_imgblk_mu); b = g_imgblk[c]; while (b && (b->type != type || !b->nfree)) b = b->next;
+        if (b) img_sync_log("waited for the helper", c, 0, &ta);
+    }
     if (!b) {
+        struct timespec ta; clock_gettime(CLOCK_MONOTONIC, &ta);
         b = img_block_new(c, type); if (!b) { pthread_mutex_unlock(&g_imgblk_mu); return VK_NULL_HANDLE; }
+        img_sync_log("block", c, (VkDeviceSize)b->nslot * img_class_size(c), &ta);
         b->next = g_imgblk[c]; g_imgblk[c] = b;
     }
     uint32_t i = 0; while (!b->bits[i >> 6]) i += 64; i += (uint32_t)__builtin_ctzll(b->bits[i >> 6]);
     b->bits[i >> 6] &= ~(1ull << (i & 63)); b->nfree--;
-    int ahead = 0; if (b->nfree < 4 && (VkDeviceSize)b->nslot * img_class_size(c) <= (8u << 20)) { uint32_t fr = 0; for (imgblk *o = g_imgblk[c]; o; o = o->next) if (o->type == type) fr += o->nfree; ahead = fr < 4; }   // (DM_VK_IMG_AHEAD)   // (blocks up to 8 MB only: a 32 MB block made ahead may stay mostly empty)
+    // (DM_VK_IMG_AHEAD) A block of up to 8 MB is made ahead when the class is down to 4 free slots. A larger one (16 to 32 MB) only once the class has filled three
+    // quarters of what it holds (DM_VK_IMG_AHEAD_BIG, start-up, default 1; 0: never, as before): one made ahead for a class that stopped there would stay mostly empty,
+    // but made on the recording thread each took 7 to 15 ms (kgsl, about 0.45 ms a MB). Ocarina of Time's first camera turn in Hyrule Field made 12 of them in its
+    // first 400 presents, 124 ms of slow replays (Odin 3, 2026-12-21; classes of 256 KB to 1.5 MB)
+    static int ahead_big = -1; if (ahead_big < 0) { const char *e = getenv("DM_VK_IMG_AHEAD_BIG"); ahead_big = e ? atoi(e) > 0 : 1; }
+    int ahead = 0; VkDeviceSize bsz = (VkDeviceSize)b->nslot * img_class_size(c);
+    uint32_t low = bsz <= (8u << 20) ? 4 : b->nslot / 4 > 4 ? b->nslot / 4 : 4;
+    if (b->nfree < low && (bsz <= (8u << 20) || ahead_big)) { uint32_t fr = 0; for (imgblk *o = g_imgblk[c]; o; o = o->next) if (o->type == type) fr += o->nfree; ahead = fr < low; }
     pthread_mutex_unlock(&g_imgblk_mu);
     if (ahead) img_ahead_request(c, type);
     imgsub *s = malloc(sizeof *s); s->b = b; s->slot = i; s->count = 1; *sub = s; *off = (VkDeviceSize)i * img_class_size(c);
@@ -3067,6 +3229,7 @@ static void pools_readback_barrier(VkCommandBuffer cb) {
 void mtl_sub_begin(void) {
     vk_init();
     pthread_mutex_lock(&g_sub_lock);
+    { void vk_prof_begin(void); vk_prof_begin(); }
     // the next slot of the ring (g_cur is -1 between submissions, so it cannot say where the ring is: every submission took slot 0 and waited in slot_recycle
     // for the one before to finish on the GPU, which kept the replay of a frame from overlapping the GPU work of the last)
     static int max_slots = -1;
@@ -3343,7 +3506,7 @@ const uint64_t *vk_rest_h; int vk_rest_n;   // the command handles of this submi
 void mtl_exec_rest(const uint64_t *h, int n) { vk_rest_h = h; vk_rest_n = n; }
 
 // completion: a queue of committed submissions, each with its CPU-visible effects
-typedef struct cpend { uint64_t fence, frame; post_op *ops; int n; int slot, rslot, occ_parts; int npass; pass_meta pmeta[PASSQ]; uint64_t t_begin, t_commit, part_ns[MAIN_CBS]; int nparts; uint64_t up_bytes; struct cpend *next; } cpend;   // up_bytes: texture uploads recorded into it (hang_check)
+typedef struct cpend { uint64_t fence, frame; post_op *ops; int n; int slot, rslot, occ_parts; int npass; uint64_t pass_presents; pass_meta pmeta[PASSQ]; uint64_t t_begin, t_commit, part_ns[MAIN_CBS]; int nparts; uint64_t up_bytes; struct cpend *next; } cpend;   // up_bytes: texture uploads recorded into it (hang_check)
 static cpend *g_ch, *g_ct; static pthread_mutex_t g_cmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_ccv = PTHREAD_COND_INITIALIZER;
 uint64_t guest_ns(void);
 uint64_t guest_ns_at_host_time(uint64_t host_ns);
@@ -3561,13 +3724,6 @@ static void *completion_main(void *a) {
             uint64_t ns = (uint64_t)((double)(submit_ts[1] - submit_ts[0]) * V.props.limits.timestampPeriod); g_gpu_ns += ns; int k = (int)(c->frame % 64);
             if (g_frame_gpu_of[k] != c->frame + 1) { g_frame_gpu[k] = 0; g_frame_gpu_of[k] = c->frame + 1; } g_frame_gpu[k] += ns;
         }
-        if (g_pq && pass_times_on() && c->slot >= 0) {   // this submission's passes
-            int np = c->npass; uint64_t t[PASSQ * 2];
-            if (c->frame != g_sf_frame) { pass_spike_flush(); g_sf_frame = c->frame; }
-            if (np && vkGetQueryPoolResults(V.dev, g_pq, (uint32_t)(c->slot * PASSQ * 2), (uint32_t)np * 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
-                chain_maybe(c, t, np);
-                for (int i = 0; i < np; i++) if (t[2 * i + 1] > t[2 * i]) { pass_spike_add((double)(t[2 * i + 1] - t[2 * i]) * V.props.limits.timestampPeriod / 1e6, &c->pmeta[i]); int f = (int)c->pmeta[i].fidx; g_pacc[f] += (double)(t[2 * i + 1] - t[2 * i]) * V.props.limits.timestampPeriod / 1e6; g_pcnt[f]++; g_plast[f] = c->pmeta[i]; if (f + 1 > g_pmax) g_pmax = f + 1; }
-        }
         uint64_t now = gpu_ticks(), tend = submit_timed ? submit_ts[1] : 0;
         // Live diagnostic budget: unset logs four startup samples; set DM_VK_TS_DIAG=0,
         // then N (at most64), to capture a later gameplay window without a restart.
@@ -3596,12 +3752,32 @@ static void *completion_main(void *a) {
         }
         completion_events_publish(c);
         pthread_mutex_lock(&g_cmu); g_ch = c->next; if (!g_ch) g_ct = NULL; pthread_mutex_unlock(&g_cmu);
-        if (g_prereset > 0 && c->rslot >= 0) { vksub_t *s = &g_slot[c->rslot];   // its command buffers reset here (slot_recycle); the slot is not taken before g_done passes this fence
-            if (s->fence == c->fence) { for (int i = 0; i < s->nmain_alloc; i++) vkResetCommandBuffer(s->mains[i], 0); for (int i = 0; i < s->nup_alloc; i++) vkResetCommandBuffer(s->ups[i], 0); } }
         perf_frame_complete(c->frame, c->fence, frame_valid, frame_begin, frame_end);
+        // Wake guest waiters (nvnSyncWait / mtl_wait) as soon as reports, shadow pools, and events are published,
+        // before resetting up to 44 command buffers or reading host pass-timing queries (slot_recycle waits on g_prereset_done).
         pthread_mutex_lock(&g_done_mu); if (c->fence > g_done) __atomic_store_n(&g_done, c->fence, __ATOMIC_RELEASE); pthread_cond_broadcast(&g_done_cv); pthread_mutex_unlock(&g_done_mu);
-        native_arena_collect();
         nvn_queue_gpu_progress();
+        if (g_pq && pass_times_on() && c->slot >= 0) {   // this submission's passes (read before g_prereset_done allows slot reuse)
+            int np = c->npass; uint64_t t[PASSQ * 2];
+            pass_cost_window(c->pass_presents);
+            if (c->frame != g_sf_frame) {
+                pass_spike_flush();
+                g_sf_frame = c->frame;
+            }
+            if (np && vkGetQueryPoolResults(V.dev, g_pq, (uint32_t)(c->slot * PASSQ * 2), (uint32_t)np * 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                chain_maybe(c, t, np);
+                pass_cost_gaps(c->pmeta, t, np, V.props.limits.timestampPeriod / 1e6);
+                for (int i = 0; i < np; i++) if (t[2 * i + 1] > t[2 * i]) {
+                    double ms = (double)(t[2 * i + 1] - t[2 * i]) * V.props.limits.timestampPeriod / 1e6;
+                    pass_spike_add(ms, &c->pmeta[i]);
+                    pass_cost_add(&c->pmeta[i], ms);
+                }
+            } else if (np) g_pass_cost.failed++;
+        }
+        if (g_prereset > 0 && c->rslot >= 0) { vksub_t *s = &g_slot[c->rslot];   // its command buffers reset here (slot_recycle waits on g_prereset_done)
+            if (s->fence == c->fence) { for (int i = 0; i < s->nmain_alloc; i++) vkResetCommandBuffer(s->mains[i], 0); for (int i = 0; i < s->nup_alloc; i++) vkResetCommandBuffer(s->ups[i], 0); } }
+        pthread_mutex_lock(&g_done_mu); if (c->fence > g_prereset_done) __atomic_store_n(&g_prereset_done, c->fence, __ATOMIC_RELEASE); pthread_cond_broadcast(&g_done_cv); pthread_mutex_unlock(&g_done_mu);
+        native_arena_collect();
         free(c->ops); free(c);
     }
     return NULL;
@@ -3676,6 +3852,7 @@ uint64_t mtl_sub_commit(void) {
     if (r) { if (r == VK_ERROR_DEVICE_LOST) vk_device_lost(r, "vkQueueSubmit"); die("[vk] vkQueueSubmit: %d (device lost?)", r); }
     s->fence = f;
     cpend *c = calloc(1, sizeof *c); c->fence = f; c->frame = __atomic_load_n(&g_cur_frame, __ATOMIC_RELAXED); c->n = s->npost; c->rslot = g_cur; c->occ_parts = occ_parts; c->slot = s->no_ts ? -1 : g_cur; s->no_ts = 0;
+    if (g_pq) c->pass_presents = __atomic_load_n(&g_pass_present_count, __ATOMIC_ACQUIRE);
     c->npass = g_npass[g_cur]; memcpy(c->pmeta, g_pmeta[g_cur], sizeof(pass_meta) * (size_t)c->npass);
     c->up_bytes = g_pkg_bytes - g_sub0.pkg_bytes; c->t_begin = s->t_begin; c->t_commit = (uint64_t)t1.tv_sec * 1000000000ull + (uint64_t)t1.tv_nsec; c->nparts = s->nmain_used; memcpy(c->part_ns, s->part_ns, sizeof c->part_ns); for (int i = s->nmain_sent; i < s->nmain_used; i++) c->part_ns[i] = c->t_commit;
     cut_stats_report(s, c->frame, c->fence);
@@ -3699,6 +3876,11 @@ uint64_t mtl_sub_commit(void) {
 }
 uint64_t mtl_last_fence(void) { return g_fence; }
 int mtl_wait(uint64_t fence, uint64_t timeout_ns) {
+    // Poll the completion thread's release store, which also covers CPU-visible
+    // reports and readbacks. An expired timed wait can still deschedule a poller.
+    // For a real wait, recheck under g_done_mu below before going to sleep.
+    if (vk_fence_done() >= fence) return 1;
+    if (!timeout_ns) return 0;
     struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);
     uint64_t ns = (uint64_t)dl.tv_nsec + (timeout_ns > 3600ull * 1000000000ull ? 3600ull * 1000000000ull : timeout_ns);
     dl.tv_sec += (time_t)(ns / 1000000000ull); dl.tv_nsec = (long)(ns % 1000000000ull);

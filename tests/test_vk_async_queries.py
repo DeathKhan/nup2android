@@ -60,7 +60,7 @@ static pthread_mutex_t g_pipe_mu=PTHREAD_MUTEX_INITIALIZER,g_apq_mu=PTHREAD_MUTE
 static pthread_cond_t g_pipe_ready=PTHREAD_COND_INITIALIZER,g_apq_cv=PTHREAD_COND_INITIALIZER;
 static pkey g_last_k,g_apq[APQ]; static VkPipeline g_last_p;
 static int g_apq_h,g_apq_t,g_apq_on,g_async_pipe=1,g_prof_on,g_occ_counting;
-static uint64_t g_prof_ns[1];
+static uint64_t g_prof_ns[1], g_prof3_ns[5];
 static struct { vkshader_t *sh[5]; int ncol,rt_has_col[8]; struct { struct { int flags; } d; } rt_col[8]; } S;
 static struct { vkimg_t *im; } P_att[9];
 static struct { int pipes_built; } g_vkst;

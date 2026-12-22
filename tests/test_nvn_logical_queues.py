@@ -180,12 +180,12 @@ static void check_lookahead(void) {
     assert(!memcmp(n->bytes+COUNT*large.n+i*small.n,small.bytes,small.n));
  }
  op_hdr end={OP_END,8};assert(!memcmp(n->bytes+n->length-8,&end,8));
- free(n->bytes);free(n);
+ nq_release_bytes(n);free(n);
  assert(!mprotect(guard,page,PROT_READ|PROT_WRITE));
  assert(!mprotect(guard+2*page,page,PROT_READ|PROT_WRITE));
 }
 static void check_copies(void) {
- pthread_once(&nq_copy_once,nq_copy_init);
+ pthread_once(&nq_spare_once,nq_spare_init);
  const char *expected=getenv("TEST_EXPECT_PREFETCH");
  if(expected)assert(nq_prefetch==atoi(expected));
  // Copy whole runs across a control-list boundary, stopping at an event and a wait.
@@ -203,7 +203,7 @@ static void check_copies(void) {
  assert(!memcmp(n->bytes+c.n,d.bytes,before));
  assert(wait->kind==NQ_EVENT && wait->event==&word && wait->value==7);
  assert(end->closed && !end->next && end->length==d.n-after+8 && !memcmp(end->bytes,d.bytes+after,d.n-after));
- for(n=j.first;n;) { nq_node *next=n->next;free(n->signals);free(n->bytes);free(n);n=next; }
+ for(n=j.first;n;) { nq_node *next=n->next;free(n->signals);nq_release_bytes(n);free(n);n=next; }
  // Every fast record must also pass the capture walk without rewriting any bytes.
  for(unsigned op=0;op<OP_COUNT_;++op) for(unsigned size=8;size<=64;size+=8) {
     op_hdr h={op,size}; if(!nq_plain(h))continue;
@@ -213,6 +213,43 @@ static void check_copies(void) {
  }
  assert(!nq_plain((op_hdr){OP_DRAW_IDX,32}) && !nq_plain((op_hdr){OP_BIND_UBO,24}));
  assert(!nq_plain((op_hdr){OPC_DRAW,32}) && !nq_plain((op_hdr){OP_FENCE_SYNC,16}));
+}
+static void *exercise_spares(void *arg) {
+ unsigned char data[8192];memset(data,(int)(uintptr_t)arg,sizeof data);
+ for(unsigned i=0;i<100;i++) {
+    nq_node n={0};for(unsigned k=0;k<16+i%26;k++) nq_bytes(&n,data,sizeof data);
+    for(size_t pos=0;pos<n.length;pos+=sizeof data) assert(!memcmp(n.bytes+pos,data,sizeof data));
+    nq_release_bytes(&n);
+ }
+ return NULL;
+}
+static void check_storage(void) {
+ nq_node n={0};nq_grow(&n,NQ_REUSE_MIN);uint8_t *first=n.bytes;nq_release_bytes(&n);
+ nq_node next={0};nq_grow(&next,NQ_REUSE_MIN);
+ if(nq_spare_on)assert(first==next.bytes);
+ assert(nq_spare_bytes==0);nq_release_bytes(&next);
+ pthread_t threads[4];
+ for(uintptr_t i=0;i<4;i++)assert(!pthread_create(&threads[i],NULL,exercise_spares,(void*)(i+1)));
+ for(int i=0;i<4;i++)assert(!pthread_join(threads[i],NULL));
+ size_t total=0;for(int i=0;i<NQ_REUSE_SLOTS;i++)total+=nq_spare[i].capacity;
+ assert(total==nq_spare_bytes && total<=NQ_REUSE_MAX && (total>0)==nq_spare_on);
+ // Force both cache limits and exhaust the cached blocks. No in-flight job may
+ // claim an allocation that's still owned by another job.
+ if(nq_spare_on) {
+    while(nq_spare_bytes) free(nq_take(NQ_REUSE_MIN).bytes);
+    nq_node full={0}, extra={0};
+    nq_grow(&full,NQ_REUSE_MAX);nq_grow(&extra,NQ_REUSE_MIN);
+    nq_release_bytes(&full);nq_release_bytes(&extra);
+    assert(nq_spare_bytes==NQ_REUSE_MAX);
+    nq_storage top=nq_take(NQ_REUSE_MAX);
+    assert(top.bytes==full.bytes && !nq_take(NQ_REUSE_MIN).bytes);
+    free(top.bytes);
+    nq_node nodes[NQ_REUSE_SLOTS+1]={0};
+    for(unsigned i=0;i<=NQ_REUSE_SLOTS;i++)nq_grow(&nodes[i],NQ_REUSE_MIN);
+    for(unsigned i=0;i<=NQ_REUSE_SLOTS;i++)nq_release_bytes(&nodes[i]);
+    assert(nq_spare_bytes==NQ_REUSE_SLOTS*NQ_REUSE_MIN);
+    while(nq_spare_bytes) free(nq_take(NQ_REUSE_MIN).bytes);
+ }
 }
 static void check_layout(void) {
  // Exercise the exact vector lengths and their neighbors with an unaligned
@@ -441,7 +478,7 @@ static int check_stream(void) {
 
 int main(void) {
  if (getenv("TEST_STREAM")) return check_stream();
- check_copies();check_layout();check_lookahead();
+ check_copies();check_layout();check_lookahead();check_storage();
  atomic_store(&frame_now,3);
  // Disabled hooks preserve physical ticket representation and release-ordered stores.
  uint32_t word=0;nvn_event_publish(&word,0,4);nvn_event_publish_gpu(&word,1,2,99);assert(word==6);
@@ -519,12 +556,12 @@ class LogicalQueues(unittest.TestCase):
                 if capture:
                     env["DM_NVN_CAPTURE"] = "1:1:unused"
                 subprocess.run([str(exe)], check=True, timeout=15, env=env)
-            for span, ahead, expected in (
-                (0, None, 0), (1, 0, 0), (0, 1, 1), (1, 4, 4),
-                (1, 16, 16), (1, 64, 64), (1, 65, 64), (1, -1, 0),
+            for reuse, span, ahead, expected in (
+                (0, 0, None, 0), (0, 1, 0, 0), (1, 0, 1, 1), (0, 1, 4, 4),
+                (1, 1, 16, 16), (0, 1, 64, 64), (0, 1, 65, 64), (0, 1, -1, 0),
             ):
                 env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0",
-                           DM_NVN_NQ_SPAN=str(span),
+                           DM_NVN_NQ_REUSE=str(reuse), DM_NVN_NQ_SPAN=str(span),
                            TEST_EXPECT_PREFETCH=str(expected))
                 if ahead is None:
                     env.pop("DM_NVN_NQ_PREFETCH", None)

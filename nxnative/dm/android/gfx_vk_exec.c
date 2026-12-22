@@ -85,6 +85,7 @@ static const char *qcwa_env(const char *k) {
     if (!(told & 1u << bit)) { told |= 1u << bit; VKLOG("%s=%s not taken: a work-around for Qualcomm's driver, and this is Turnip (DM_VK_QCWA_TURNIP=1 takes it)", k, e); }
     return NULL;
 }
+static unsigned g_split_budget, g_split_continuations;
 static int g_cb_draws;   // draws in the command buffer being recorded (vk_cmd_split after DM_VK_CB_DRAWS draws, 0 = never)
 static int g_split_gs_depth;
 static int g_psplit, g_psplit_depth, g_psplit_now, g_ord_parts, g_setsplit;   // DM_VK_PASS_SPLIT / _DEPTH (prepare_draw); g_psplit_now: the pass being begun goes on with the one just ended (begin_pass cuts before it);
@@ -200,7 +201,8 @@ static int g_vbound = 1;   // DM_VK_VBOUND (see vbuf_bound)
 // DM_VK_PROF_SLOW=1 (live): a submission whose replay took over 40 ms logs where it went: pipelines built on the replay thread, textures (vk_tex: images made and
 // packaged uploads, the latter also apart), the copied pools' sync before it, shader modules, and the rest
 // g_prof2_ns (DM_VK_PROF_SLOW's split of the descriptor-set time): stage sets, pool prefetch, texture table set, order-barrier pass end, late pool backing
-int g_prof_on; uint64_t g_prof_ns[8], g_prof2_ns[8]; static uint64_t g_prof_t0, g_prof_pkg0, g_prof_npkg0, g_prof_pipes0;
+// g_prof3_ns holds slot, pipeline and scratch time in ns, then scratch bytes allocated and reused.
+int g_prof_on; uint64_t g_prof_ns[8], g_prof2_ns[8], g_prof3_ns[5]; static uint64_t g_prof_t0, g_prof_pkg0, g_prof_npkg0, g_prof_pipes0, g_prof_dq0; uint64_t vk_dq_wait_ns(void);
 static int g_async_pipe = 1;   // DM_VK_ASYNC_PIPE (see async_pipe)
 static int g_lin_back = 1;   // DM_VK_LIN_BACK (see lin_back)
 static uint64_t g_spv_key;   // DM_VK_SPV_KEY=<shader key> (live): limit alternative graphics modules to pipelines using this stage
@@ -614,11 +616,13 @@ static void x_read(void) { { extern void vk_tsg_poll(void) __attribute__((weak))
       if (!key) func = 0;
       if (key != g_depth_func_fs || func != g_depth_func) { g_depth_func_fs = key; g_depth_func = func; VKLOG("depth function diagnostic: %016llx func %d (depth enable/write unchanged)", (unsigned long long)key, func); } }
     g_lrz_touch = (e = qcwa_env("DM_VK_LRZ_TOUCH")) ? atoi(e) : !V.turnip; if (g_lrz_touch == 1) g_lrz_touch = LRZ_ALL;   /* 0 none, 1 all, else LRZ_* bits */ g_fdz = (e = qcwa_env("DM_VK_FDZ")) ? atoi(e) != 0 : !V.turnip; g_xfb_on = !((e = getenv("DM_VK_XFB")) && !atoi(e));
+    e = getenv("DM_VK_PASS_BUDGET");
+    g_split_budget = !e ? 3u : (e[0] >= '1' && e[0] <= '3' && !e[1] ? (unsigned)(e[0] - '0') : 0u);
     g_split_gs_depth = (e = getenv("DM_VK_PASS_SPLIT_GS_DEPTH")) && !strcmp(e, "1");
     g_pace = !((e = getenv("DM_VK_PART_PACE")) && !atoi(e)); g_psplit = (e = getenv("DM_VK_PASS_SPLIT")) ? atoi(e) : 0; g_setsplit = (e = getenv("DM_VK_SETSPLIT")) && atoi(e); g_x_inflkeep = (e = getenv("DM_VK_UBD_KEEP")) && atoi(e); { extern int g_bar_dedup; g_bar_dedup = !((e = getenv("DM_VK_BAR_DEDUP")) && !atoi(e)); } { extern int g_memo_log; g_memo_log = !((e = getenv("DM_VK_MEMO_LOG")) && !atoi(e)); } { extern int g_gpl_dyn_memo; g_gpl_dyn_memo = !((e = getenv("DM_VK_GPL_DYN_MEMO")) && !atoi(e)); } g_ubd_heap = !((e = getenv("DM_VK_UBD_HEAP")) && !atoi(e)); g_pool_slots = !((e = getenv("DM_VK_POOL_SLOTS")) && !atoi(e)); g_psplit_depth = (e = getenv("DM_VK_PASS_SPLIT_DEPTH")) && atoi(e);
     g_x_rdkeep = (e = getenv("DM_VK_X_RDKEEP")) && atoi(e); g_vbound = !((e = getenv("DM_VK_VBOUND")) && !atoi(e)); g_x_logfs = (e = getenv("DM_VK_LOG_FS")) ? strtoull(e, NULL, 16) : 0; g_x_flatfs = 0; if ((e = getenv("DM_VK_X_FLAT_FS")) && *e) { char *nx; g_x_flatfs = strtoull(e, &nx, 16); g_x_flatfs_mode = *nx == ':' ? (int)strtol(nx + 1, NULL, 0) : 7; }
     g_x_cutfs = (e = getenv("DM_VK_X_CUT_AFTER_FS")) ? strtoull(e, NULL, 16) : 0;
-    g_x_nflat = 0; if ((e = getenv("DM_VK_X_FLAT_VS"))) for (char *q = (char *)e; *q && g_x_nflat < 8; ) { char *nx; uint64_t v = strtoull(q, &nx, 16); if (nx == q) break; int m = 7; if (*nx == ':') m = (int)strtol(nx + 1, &nx, 10); g_x_flat_mode[g_x_nflat] = m; g_x_flat[g_x_nflat++] = v; q = *nx ? nx + 1 : nx; } g_samp_snap = !((e = getenv("DM_NVN_SAMP_SNAP")) && !atoi(e)); g_lin_back = !((e = getenv("DM_VK_LIN_BACK")) && !atoi(e)); g_async_pipe = !((e = getenv("DM_VK_ASYNC_PIPE")) && !atoi(e)); g_prof_on = (e = getenv("DM_VK_PROF_SLOW")) && atoi(e); { extern volatile int g_vk_samp_log; if ((e = getenv("DM_VK_SAMP_LOG")) && atoi(e) > 0) { g_vk_samp_log = atoi(e); setenv("DM_VK_SAMP_LOG", "0", 1); } } g_x_nosetmemo = (e = getenv("DM_VK_X_NOSETMEMO")) && atoi(e); g_x_setverify = (e = getenv("DM_VK_X_SETVERIFY")) && atoi(e);
+    g_x_nflat = 0; if ((e = getenv("DM_VK_X_FLAT_VS"))) for (char *q = (char *)e; *q && g_x_nflat < 8; ) { char *nx; uint64_t v = strtoull(q, &nx, 16); if (nx == q) break; int m = 7; if (*nx == ':') m = (int)strtol(nx + 1, &nx, 10); g_x_flat_mode[g_x_nflat] = m; g_x_flat[g_x_nflat++] = v; q = *nx ? nx + 1 : nx; } g_samp_snap = !((e = getenv("DM_NVN_SAMP_SNAP")) && !atoi(e)); g_lin_back = !((e = getenv("DM_VK_LIN_BACK")) && !atoi(e)); g_async_pipe = !((e = getenv("DM_VK_ASYNC_PIPE")) && !atoi(e)); { extern volatile int g_vk_samp_log; if ((e = getenv("DM_VK_SAMP_LOG")) && atoi(e) > 0) { g_vk_samp_log = atoi(e); setenv("DM_VK_SAMP_LOG", "0", 1); } } g_x_nosetmemo = (e = getenv("DM_VK_X_NOSETMEMO")) && atoi(e); g_x_setverify = (e = getenv("DM_VK_X_SETVERIFY")) && atoi(e);
     g_x_nskipvs = 0; for (const char *q = getenv("DM_VK_X_SKIPVS"); q && *q && g_x_nskipvs < 8;) { char *n; uint64_t v = strtoull(q, &n, 16); if (n == q) break; if (v) g_x_skipvs[g_x_nskipvs++] = v; q = *n ? n + 1 : n; } }
 // ---------------- conditional rendering (profile render_cond) ----------------
 // As nvn_mtl.m (OP_RENDER_COND): SetRenderEnableConditional draws while the 64-bit counters of the reports at addr and addr + 16 are equal / differ, until SetRenderEnable(true).
@@ -677,6 +681,25 @@ static void render_cond(const p_render_cond *rc) {
             (unsigned long long)*(const volatile uint64_t *)(uintptr_t)rc->addr, (unsigned long long)*(const volatile uint64_t *)(uintptr_t)(rc->addr + 16), (unsigned long long)vk_reports_fence_done(), (unsigned long long)rc_occ_fence(rc->addr), (unsigned long long)rc_occ_fence(rc->addr + 16), k0, (unsigned long long)f0, k1, (unsigned long long)f1); }
 }
 
+// Start at slot selection. Resetting these counters in vk_exec_reset
+// loses both slot waits and any pool synchronization at submission start.
+static uint64_t nested_tex, prof_setup, prof_exec0;
+void vk_prof_begin(void) {
+    const char *enabled = getenv("DM_VK_PROF_SLOW");
+    g_prof_on = enabled && atoi(enabled);
+    if (!g_prof_on) { g_prof_t0 = 0; return; }
+    extern uint64_t g_pkg_ns, g_pkg_n;
+    memset(g_prof_ns, 0, sizeof g_prof_ns);
+    memset(g_prof2_ns, 0, sizeof g_prof2_ns);
+    memset(g_prof3_ns, 0, sizeof g_prof3_ns);
+    nested_tex = prof_setup = 0;
+    g_prof_dq0 = vk_dq_wait_ns();
+    g_prof_t0 = tick();
+    g_prof_pkg0 = g_pkg_ns;
+    g_prof_npkg0 = g_pkg_n;
+    g_prof_pipes0 = g_vkst.pipes_built;
+    prof_exec0 = g_vkst.ns_exec;
+}
 void vk_exec_reset(void) {   // a new submission: NVN state does not carry over between command buffers, the replay starts from the defaults
     mesh_submission_begin();
     mesh_drops_poll();   // mtl_sub_begin already retired and rewound this physical slot
@@ -696,7 +719,7 @@ void vk_exec_reset(void) {   // a new submission: NVN state does not carry over 
     { void vk_tex_release_drain(void); vk_tex_release_drain(); }   // Finalized textures' CPU-written marks that no queued job needs any more (gfx_vk_tex.c)
     S.pass_open = 0; S.bound_pipe = VK_NULL_HANDLE; g_cb_draws = 0; g_ord_parts = 0; g_psplit_now = 0; g_set_epoch++; x_read_sub();
     g_sub_hist[g_sub_hn++ % 8] = g_vkst.draws - g_sub_d0; g_sub_d0 = g_vkst.draws;   // (part_pace: the submission just ended)
-    if (g_prof_on) { extern uint64_t g_pkg_ns, g_pkg_n; memset(g_prof_ns, 0, sizeof g_prof_ns); memset(g_prof2_ns, 0, sizeof g_prof2_ns); g_prof_t0 = tick(); g_prof_pkg0 = g_pkg_ns; g_prof_npkg0 = g_pkg_n; g_prof_pipes0 = g_vkst.pipes_built; }
+    if (g_prof_on && g_prof_t0) prof_setup = tick() - g_prof_t0;
     { extern volatile int g_vk_samp_log; if (g_vk_samp_log > 0) VKLOG("submission begins (present %llu, thread %d)", (unsigned long long)g_tex_frame, (int)gettid()); }
 }
 
@@ -735,7 +758,7 @@ typedef struct { uint32_t ncol, cfmt[8], cload[8], dfmt, dload, sload, dstore, s
 typedef struct { VkRenderPass rp; uint32_t w, h, layers, n; struct { uint32_t usage, flags, w, h, layers, fmt, fmt2, fmt3, fmt4; } a[9]; } fbkey;   // fmt2..fmt4: a format-listed image's other formats (an imageless framebuffer names the image's whole list)
 static nvn_hmap g_rps = {.klen = sizeof(rpkey)}, g_fbs = {.klen = sizeof(fbkey)}; static pthread_mutex_t g_rp_mu = PTHREAD_MUTEX_INITIALIZER;
 // Without dynamic rendering (a Vulkan 1.1 / 1.2 device, V.has_dynrender) passes must be render pass objects, whatever DM_VK_RP says (vk_init refuses a device with neither)
-static int rp_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_RP"); on = V.has_imageless && (!V.has_dynrender || !(e ? !atoi(e) : V.has_gpl)); VKLOG("passes: %s", on ? "render pass objects with imageless framebuffers" : "dynamic rendering"); } return on; }
+static int rp_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_RP"); on = V.has_imageless && (!V.has_dynrender || (e && atoi(e))); VKLOG("passes: %s", on ? "render pass objects with imageless framebuffers" : "dynamic rendering"); } return on; }
 // A pass with no attachments at all (begin_pass, DM_VK_NOATT) is begun with dynamic rendering even where passes are render pass objects (an imageless framebuffer
 // with no attachments was the first suspect for the hang below; it hung either way). Its pipelines are made the same way
 static int noatt_dyn(uint32_t ncol, uint32_t dfmt) { return !ncol && !dfmt && V.has_dynrender; }
@@ -1385,11 +1408,39 @@ void vk_crumbs_report(void) {   // DM_VK_CRUMBS=1: where the GPU marks say it go
 void vk_prof_end(void) {
     if (!g_prof_on || !g_prof_t0) return;
     extern uint64_t g_pkg_ns, g_pkg_n; uint64_t tot = tick() - g_prof_t0; g_prof_t0 = 0;
+    // Include all submissions, even when a change brings them below the
+    // slow-replay threshold. Bucket by present, not by submission count.
+    static uint64_t window = UINT64_MAX, scratch_ns, allocated, reused, uploads;
+    uint64_t w = g_tex_frame / 300;
+    if (window == UINT64_MAX) window = w;
+    if (w != window) {
+        VKLOG("slow replay scratch window %llu: allocated %.1f MiB in %.2f ms, reused %.1f MiB, uploads %.2f ms",
+              (unsigned long long)(window * 300), allocated / 1048576., scratch_ns / 1e6, reused / 1048576., uploads / 1e6);
+        window = w;
+        scratch_ns = allocated = reused = uploads = 0;
+    }
+    scratch_ns += g_prof3_ns[2];
+    allocated += g_prof3_ns[3];
+    reused += g_prof3_ns[4];
+    uploads += g_pkg_ns - g_prof_pkg0;
     if (tot < 40000000ull) return;
     double ms = 1e-6; uint64_t known = g_prof_ns[0] + g_prof_ns[1] + g_prof_ns[2] + g_prof_ns[3] + g_prof_ns[4] + g_prof_ns[5] + g_prof_ns[6] + g_prof_ns[7];
+    known -= nested_tex;
+    uint64_t commands = g_vkst.ns_exec - prof_exec0;
+    VKLOG("slow replay (present %llu) phases: setup %.2f ms, commands %.2f ms, outside both %.2f ms",
+          (unsigned long long)g_tex_frame, prof_setup * ms, commands * ms,
+          (tot > prof_setup + commands ? tot - prof_setup - commands : 0) * ms);
     VKLOG("slow replay (present %llu): %.1f ms; pipelines built here %llu in %.1f ms, textures %.1f ms (%llu packaged uploads, %.1f ms of it), pools sync %.1f ms, shader modules %.1f ms, pipeline binds %.1f ms, descriptor sets %.1f ms, cuts %.1f ms, compute pipelines %.1f ms, other %.1f ms; descriptor sets split: stage sets %.1f, pool prefetch %.1f, texture table set %.1f, pass end %.1f; pools backed late %.1f ms; image memory %.1f ms, evictions and budget %.1f ms, table entries looked at %llu",
           (unsigned long long)g_tex_frame, tot * ms, (unsigned long long)(g_vkst.pipes_built - g_prof_pipes0), g_prof_ns[0] * ms, g_prof_ns[1] * ms, (unsigned long long)(g_pkg_n - g_prof_npkg0),
           (g_pkg_ns - g_prof_pkg0) * ms, g_prof_ns[2] * ms, g_prof_ns[3] * ms, g_prof_ns[4] * ms, g_prof_ns[5] * ms, g_prof_ns[6] * ms, g_prof_ns[7] * ms, (tot > known ? tot - known : 0) * ms, g_prof2_ns[0] * ms, g_prof2_ns[1] * ms, g_prof2_ns[2] * ms, g_prof2_ns[3] * ms, g_prof2_ns[4] * ms, g_prof2_ns[5] * ms, g_prof2_ns[6] * ms, (unsigned long long)g_prof2_ns[7]);
+    // Texture lookups may be inside descriptor construction. Scratch
+    // allocation is also nested, so report it separately from the estimate.
+    uint64_t dq = vk_dq_wait_ns() - g_prof_dq0;
+    uint64_t covered = known + g_prof3_ns[0] + g_prof3_ns[1] + dq;
+    VKLOG("slow replay (present %llu) waits: slots %.2f ms, recorder drains %.2f ms, graphics pipelines %.2f ms, estimated remainder %.2f ms",
+          (unsigned long long)g_tex_frame, g_prof3_ns[0] * ms, dq * ms, g_prof3_ns[1] * ms, (tot > covered ? tot - covered : 0) * ms);
+    VKLOG("slow replay (present %llu) scratch: allocated %.1f MiB in %.2f ms, reused %.1f MiB",
+          (unsigned long long)g_tex_frame, g_prof3_ns[3] / 1048576., g_prof3_ns[2] * ms, g_prof3_ns[4] / 1048576.);
 }
 // Linear render targets (NVN LINEAR_RENDER_TARGET) are their storage on the Switch: the CPU can read what the GPU drew straight from the pool. Here a Vulkan image holds
 // the drawing and the pool memory kept what it held before. Super Mario Odyssey's fluid surface (al::FluidSimulateWave: the Cap Kingdom ground fog's wave solver ends in a
@@ -1449,6 +1500,22 @@ static inline uint64_t pass_split_target(void) {
         target *= 2;
     return target;
 }
+// DM_VK_PASS_BUDGET: pace the first and later slices differently. A part
+// may already contain earlier passes. Credit at most half a slice (bit 0),
+// then amortize store/reload and submission costs after two cuts (bit 1).
+// The two draw paths must agree on which draw belongs to the next slice.
+// cb_draws includes the prospective draw, g_pass_draws does not.
+static inline int pass_split_due(uint64_t cb_draws) {
+    if (g_psplit <= 0 || g_x_cbdraws <= 0) return 0;
+    uint64_t target = pass_split_target();
+    if ((g_split_budget & 2) && g_split_continuations >= 2 && target == (uint64_t)g_psplit) target *= 2;
+    if (g_pass_draws < target) {
+        if (!(g_split_budget & 1) || g_split_continuations ||
+            g_pass_draws < target - target / 2 || cb_draws <= target) return 0;
+    }
+    return cb_draws >= target && cb_draws >= part_pace(target);
+}
+
 static int pass_cut(int interior, uint64_t *cuts) {
     if (!interior && g_ord_parts >= 15) { vk_cmd_split_refused(0); return 0; }
     if (vk_cmd_parts_left() <= 0) { vk_cmd_split_refused(1); return 0; }
@@ -1713,6 +1780,8 @@ static int begin_pass(void) {
     if (g_x_depth) { da.loadOp = sa.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; da.storeOp = sa.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; }
     if (g_x_color) for (int i = 0; i < ncol; i++) ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     P_da = da; P_sa = sa; P_cleared = 0; P_split = psplit;
+    if (!psplit) g_split_continuations = 0;
+    else if (g_split_continuations < 2) ++g_split_continuations;
     P_ri = (VkRenderingInfo){VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, {{0, 0}, {w, h}}, layers, 0, (uint32_t)ncol, P_ca,
                              (S.daspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? &P_da : NULL, (S.daspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? &P_sa : NULL};
     S.pass_open = 2; S.pass_w = w; S.pass_h = h; S.samples = samples; S.ncol = ncol; S.bound_pipe = VK_NULL_HANDLE;
@@ -2337,7 +2406,9 @@ static VkPipeline graphics_pipeline(const pkey *k, VkPipelineLayout layout) {
     // This key may have been queued by a draw that could be left out, or as a sibling (pipe_sibling). Wait for that build rather than dropping a draw that cannot be.
     if (p == PIPE_PENDING && pipe_must_draw(k)) {
         __atomic_add_fetch(&g_replay_waits, 1, __ATOMIC_RELAXED);
+        uint64_t wait0 = g_prof_on ? tick() : 0;
         while (p == PIPE_PENDING && pipe_must_draw(k)) { pthread_cond_wait(&g_pipe_ready, &g_pipe_mu); p = nvn_hm_get(&g_pipes, k); }
+        if (g_prof_on) g_prof3_ns[1] += tick() - wait0;
         __atomic_sub_fetch(&g_replay_waits, 1, __ATOMIC_RELAXED); }
     if (p && p != PIPE_PENDING) pred_taken(k, p);
     pthread_mutex_unlock(&g_pipe_mu);
@@ -2553,7 +2624,7 @@ static void prewarm_start(void) {
     // rewrite the file with the records read (dropping a torn last record and the skipped), then append to it
     g_prec = fopen(path, "wb"); if (g_prec) { fwrite(hdr, sizeof hdr, 1, g_prec); if (g_pw_n) fwrite(g_pw, sizeof(pkey), g_pw_n, g_prec); fflush(g_prec); }
     if (!g_pw_n || getenv("DM_VK_NOPREWARM")) { VKLOG("prewarm: %zu pipelines recorded%s", g_pw_n, g_pw_n ? ", off (DM_VK_NOPREWARM)" : ""); return; }
-    long nc = sysconf(_SC_NPROCESSORS_ONLN); int nt = nc >= 8 ? 3 : nc >= 4 ? 2 : 1;
+    long nc = sysconf(_SC_NPROCESSORS_ONLN); int nt = !vk_gpl_on() ? 1 : (nc >= 8 ? 3 : nc >= 4 ? 2 : 1);
     // At most the list's first DM_VK_PREWARM_MAX entries are made (default 3000, 0 = all; droidplay-core prewarm_thread's PREWARM_MAX): the list only grows, and
     // making all of a long one kept the cores busy into play. The rest stay in the file, and the driver's pipeline cache still holds what they built before
     // With pipeline libraries (Turnip) and a deduplicated list the default is all of it: a pipeline whose parts the cache holds costs lookups and a link (~1 ms)
@@ -3291,6 +3362,23 @@ static VkSampler samp_cached(int sid) {
     if (c[k].gen == g && c[k].job == job && c[k].sid == sid) return c[k].s;
     VkSampler s = vk_samp_by_id(sid); c[k].gen = g; c[k].job = job; c[k].sid = sid; c[k].s = s; return s;
 }
+// A recorded sampler can reference an older registry version. Resolve that
+// exact version once per submission, including its integer-view twin. Keep
+// failures retryable and invalidate on registration (legacy history can roll).
+static VkSampler samp_snapshot_cached(int sid, uint64_t seq, int nearest) {
+    enum { SNAP_N = 1024 };
+    static struct { uint64_t epoch, gen, seq; int sid, nearest; VkSampler s; } cache[SNAP_N];
+    unsigned k = ((unsigned)sid * 2u + (unsigned)nearest) % SNAP_N;
+    __typeof__(&cache[0]) c = &cache[k];
+    uint64_t gen = __atomic_load_n(&g_samp_gen, __ATOMIC_ACQUIRE);
+    if (c->epoch == g_set_epoch && c->gen == gen && c->seq == seq &&
+        c->sid == sid && c->nearest == nearest)
+        return c->s;
+    VkSampler vk_samp_at(int sid, uint64_t seq, int nearest);
+    VkSampler s = vk_samp_at(sid, seq, nearest);
+    if (s) *c = (__typeof__(*c)){g_set_epoch, gen, seq, sid, nearest, s};
+    return s;
+}
 // Separate dynamic sampler arrays are explicit slot bindings too: their recorded
 // sequence takes precedence over the job's implicit/bindless sampler cutoff.
 static VkSampler samp_dynamic_slot(int st, int slot, int dynslots) {
@@ -3300,8 +3388,7 @@ static VkSampler samp_dynamic_slot(int st, int slot, int dynslots) {
     if (!sid) { sid = (int)(S.tex[st][slot] >> 20); seq = S.tex_sseq[st][slot]; }
     if (!sid) return VK_NULL_HANDLE;
     if (nvn_logical_queues_on() && g_samp_snap) {
-        VkSampler vk_samp_at(int sid, uint64_t seq, int nearest);
-        return seq ? vk_samp_at(sid, seq, 0) : VK_NULL_HANDLE;
+        return seq ? samp_snapshot_cached(sid, seq, 0) : VK_NULL_HANDLE;
     }
     return vk_samp_by_id(sid);
 }
@@ -3315,9 +3402,9 @@ static VkSampler samp_for(int st, const dmsv_bind *b, uint64_t texh, int nearest
     case RS_UBO: sid = (int)(mem_handle(ubo_word(st, b->samp_arg & 0xff, b->samp_arg >> 8) & ~0xfffffull) >> 20); break;
     default: break;
     }
-    VkSampler vk_samp_by_id_nearest(int sid), vk_samp_at(int sid, uint64_t seq, int nearest); uint64_t mtl_samp_seq(void);
+    VkSampler vk_samp_by_id_nearest(int sid); uint64_t mtl_samp_seq(void);
     if (!g_samp_snap || seq >= mtl_samp_seq()) seq = 0;   // no registration since the bind: the newest (the cached lookups)
-    VkSampler s = !sid ? VK_NULL_HANDLE : seq ? vk_samp_at(sid, seq, nearest) : nearest ? vk_samp_by_id_nearest(sid) : samp_cached(sid);
+    VkSampler s = !sid ? VK_NULL_HANDLE : seq ? samp_snapshot_cached(sid, seq, nearest) : nearest ? vk_samp_by_id_nearest(sid) : samp_cached(sid);
     static int nsl; if (g_tracing || g_cs_buffer_collect || (g_fs_buffer_collect && st == 1) || (g_x_logfs && S.sh[1] && S.sh[1]->key == g_x_logfs && nsl++ < 60)) { char d[256]; void vk_samp_describe_at(int sid, uint64_t seq, char *out, size_t n); vk_samp_describe_at(sid, seq, d, sizeof d); VKLOG("  %sbinding %d: %s (texture handle %#llx, present %llu, pass %d, thread %d)", (g_tracing || g_cs_buffer_collect) ? "" : g_fs_buffer_collect && st == 1 ? "graphics " : "logfs ", b->binding, d, (unsigned long long)texh, (unsigned long long)g_tex_frame, g_sub_pass - 1, (int)gettid()); }
     return s ? s : vk_dummy_sampler();
 }
@@ -3672,7 +3759,7 @@ static void stage_storage_prepare(int st, vkshader_t *s) {
 enum { SETC = 8192, DRVC = 1024 };
 static struct { uint64_t h, epoch; VkDescriptorSetLayout l; VkDescriptorSet set; } g_setc[SETC];
 // Equality bytes are kept in ordinary CPU memory: mapped scratch may be uncached (upstream nx2android f8d0afaba). n: the live prefix drv_segment writes
-// (at most c2's 0x968; bytes past it are zero); a compact entry (ours: graphics c0 by its key fields, g_drvk) keeps none. GPU-written segments stay outside this cache
+// (at most c2's 0x968; bytes past it are zero); compact c0 entries store their key fields instead. GPU-written segments stay outside this cache
 static struct { uint64_t h, epoch; VkBuffer b; VkDeviceSize o; size_t n; int compact; uint8_t data[0x968]; } g_drvc[DRVC];
 uint64_t g_set_hits, g_set_new, g_ns_set_build, g_ns_set_hash, g_ns_set_new;   // descriptor sets: reused, new; time collecting their descriptors, hashing them, allocating and writing new ones
 // DM_VK_SET_PROFILE=1: collect 64 complete presentation windows, then print the 32 costliest stage/shader pairs and turn off.
@@ -3736,6 +3823,8 @@ static void set_profile_poll(void) {
         return;
     }
     if (!requested) return;
+    const char *start = getenv("DM_VK_SET_PROFILE_START");
+    if (start && g_tex_frame < strtoull(start, NULL, 10)) return;
     if (g_tex_frame > UINT64_MAX - SET_PROFILE_FRAMES - 1) { setenv("DM_VK_SET_PROFILE", "0", 1); return; }
     memset(g_set_profile, 0, sizeof g_set_profile); memset(&g_set_profile_overflow, 0, sizeof g_set_profile_overflow);
     g_set_profile_first = g_tex_frame + 1; g_set_profile_end = g_set_profile_first + SET_PROFILE_FRAMES;
@@ -3749,39 +3838,78 @@ static inline uint64_t fnv(uint64_t h, const void *p, size_t n) {
     for (; i < n; i++) { h ^= b[i]; h *= 0x100000001b3ull; }
     return h;
 }
-// Graphics c0 contains only one stage's 16 address/uint32-size entries, fixed point-size data and base instance.
-// Identify those exact bytes before constructing the 4 KB segment. Compute c0 and all other banks keep their full-byte key.
+// Graphics c0 includes the task and mesh stages. Compute c0 adds a UBO table and dispatch
+// dimensions instead of the fixed point size and base instance. Identify those bytes before
+// constructing the 4 KB segment. Indirect dispatches still bypass this cache entirely.
 _Static_assert(DMSH_C0_SSBO_MS + 16 * DMSH_C0_SSBO_SLOTS <= 0x968, "g_drvc data holds bank 0's live prefix");
 typedef struct { uint64_t address[16]; uint32_t size[16], base_instance, table; } drv_gkey;
-static drv_gkey g_drvk[DRVC];   // the compact entries' key fields, compared on a hit as the full path compares the bytes (upstream nx2android 88f75952c)
+typedef struct { uint64_t address[32]; uint32_t size[32], dispatch[3], ounce; } drv_ckey;
+_Static_assert(sizeof(drv_ckey) == 400 && sizeof(drv_gkey) == 200, "compact c0 keys have no padding");
+static uint64_t drv_compute_key(drv_ckey *key) {
+    for (int r = 0; r < 16; r++) {
+        key->address[r] = S.ssbo[5][r].addr;
+        key->size[r] = (uint32_t)S.ssbo[5][r].size;
+        key->address[r + 16] = S.ubo[5][r].addr;
+        key->size[r + 16] = (uint32_t)S.ubo[5][r].size;
+    }
+    memcpy(key->dispatch, g_dispatch, sizeof key->dispatch);
+    key->ounce = !!dm_sdk_ounce();
+    return fnv(0x636f6d7075746530ull, key, sizeof *key);
+}
+static uint64_t g_ssbo_gen[6];   // direct-storage binding generations
 static uint64_t drv_graphics_key(int st, drv_gkey *kp) {
-    drv_gkey key; memset(&key, 0, sizeof key);
-    key.table = st == 0 ? DMSH_C0_SSBO_VS : st == 1 ? DMSH_C0_SSBO_PS : DMSH_C0_SSBO_GS;
-    key.base_instance = g_draw_binst;
-    for (int r = 0; r < 16; r++) { key.address[r] = S.ssbo[st][r].addr; key.size[r] = (uint32_t)S.ssbo[st][r].size; }
-    *kp = key; return fnv(0x6772617068696330ull, &key, sizeof key); // separate domain from the full-byte bank hashes
+    memset(kp, 0, sizeof *kp);
+    static const uint32_t tables[] = {DMSH_C0_SSBO_VS, DMSH_C0_SSBO_PS, DMSH_C0_SSBO_GS, DMSH_C0_SSBO_TS, DMSH_C0_SSBO_MS};
+    kp->table = tables[st];
+    kp->base_instance = g_draw_binst;
+    for (int r = 0; r < 16; r++) { kp->address[r] = S.ssbo[st][r].addr; kp->size[r] = (uint32_t)S.ssbo[st][r].size; }
+    return fnv(0x6772617068696330ull, kp, sizeof *kp); // separate domain from the full-byte bank hashes
 }
 static void drv_shared(int st, int bank, VkBuffer *buf, VkDeviceSize *off, int dyn) {   // one copy per distinct content in the submission
-    uint8_t d[0x1000]; int compact = g_drv_compact && bank == 0 && st >= 0 && st < 3;
-    uint64_t h; drv_gkey gk; size_t n = 0;
-    if (compact) h = drv_graphics_key(st, &gk);
+    static struct { uint64_t ep, gen; uint32_t binst; VkBuffer b; VkDeviceSize o; } dsf[5];
+    int compact = g_drv_compact && bank == 0 && (unsigned)st < 6;
+    if (compact && st < 5 && !g_x_nodrvc && !dyn && g_ssbo_gen[st] &&
+        dsf[st].ep == g_set_epoch && dsf[st].gen == g_ssbo_gen[st] && dsf[st].binst == g_draw_binst) {
+        *buf = dsf[st].b; *off = dsf[st].o; return;
+    }
+    uint8_t d[0x1000];
+    uint64_t h; drv_gkey gk; drv_ckey ck; size_t n;
+    const void *key = d;
+    if (compact && st == 5) { h = drv_compute_key(&ck); key = &ck; n = sizeof ck; }
+    else if (compact) { h = drv_graphics_key(st, &gk); key = &gk; n = sizeof gk; }
     else { drv_segment(st, bank, d, dyn); n = bank == 24 ? 0x100 : bank ? 0x968 : DMSH_C0_SSBO_MS + 16 * DMSH_C0_SSBO_SLOTS;
         h = fnv(0xcbf29ce484222325ull, d, n) ^ (uint64_t)bank << 56; }   // (bank 0 through the mesh stage table, the last thing drv_segment writes: at 0x648 the task and mesh kernels, whose tables are at 0x670 / 0x770, all hashed alike and shared the first one built)
     unsigned k = (unsigned)(h % DRVC);
+    // A collision used to evict a live segment and allocate another 4 KB copy
+    // when a material returned. Probe up to three alternatives in this submission.
+    // A full probe sequence replaces the home slot. The full key check below
+    // still decides whether matching hashes can share the same scratch bytes.
+    if (!g_x_nodrvc && g_drvc[k].epoch == g_set_epoch && g_drvc[k].h != h) {
+        unsigned stride = (unsigned)(h >> 32) | 1u;
+        for (unsigned probe = 1; probe < 4; probe++) {
+            unsigned j = (k + probe * stride) % DRVC;
+            if (g_drvc[j].epoch != g_set_epoch || g_drvc[j].h == h) { k = j; break; }
+        }
+    }
     // a hash match is checked against the content: the key fields (compact) or the live bytes' CPU copy, over the longer of the two prefixes (a longer tail is not the shorter one's zeros)
     if (g_drvc[k].epoch == g_set_epoch && g_drvc[k].h == h && !g_x_nodrvc && g_drvc[k].compact == compact &&
-        (compact ? !memcmp(&g_drvk[k], &gk, sizeof gk) : !memcmp(g_drvc[k].data, d, n > g_drvc[k].n ? n : g_drvc[k].n))) { *buf = g_drvc[k].b; *off = g_drvc[k].o; return; }
+        (!compact || g_drvc[k].n == n) && !memcmp(g_drvc[k].data, key, n > g_drvc[k].n ? n : g_drvc[k].n)) { *buf = g_drvc[k].b; *off = g_drvc[k].o; if (compact && st < 5 && !dyn) { dsf[st].ep = g_set_epoch; dsf[st].gen = g_ssbo_gen[st]; dsf[st].binst = g_draw_binst; dsf[st].b = *buf; dsf[st].o = *off; } return; }
     uint8_t *p = vk_scratch(0x1000, V.props.limits.minUniformBufferOffsetAlignment, buf, off);
     // A graphics stage's block (compact): its own table of 16 storage buffers, the point size at 0x610 and the base instance at 0x644 are all a shader reads of
     // it (drv_graphics_key hashes exactly those), so they are written where the block goes and the rest of its 4 KB is left as the scratch memory was. Built on
     // the stack and copied, every draw with another storage buffer or base instance moved 8 KB (a memset and a copy): Donkey Kong Bananza's ~1,600 shadow
     // draws a frame each bind another storage buffer, and memcpy was 8 % of its replay thread.
-    if (compact) { int base = st == 0 ? DMSH_C0_SSBO_VS : st == 1 ? DMSH_C0_SSBO_PS : DMSH_C0_SSBO_GS; const float mp = 2047.0f;
+    // Preserve all zero padding in task, mesh and compute. On a miss write the canonical
+    // bytes straight to scratch. A hit never builds the block or touches GPU memory.
+    if (compact && st >= 3) drv_segment(st, bank, p, dyn);
+    else if (compact) { int base = (int)gk.table; const float mp = 2047.0f;
         for (int r = 0; r < 16; r++) { memcpy(p + base + 16 * r, &gk.address[r], 8); memcpy(p + base + 16 * r + 8, &gk.size[r], 4); memset(p + base + 16 * r + 12, 0, 4); }
         memcpy(p + 0x610, &mp, 4); memcpy(p + 0x644, &g_draw_binst, 4); }
     else memcpy(p, d, sizeof d);
     g_drvc[k].h = h; g_drvc[k].epoch = g_set_epoch; g_drvc[k].b = *buf; g_drvc[k].o = *off; g_drvc[k].n = n; g_drvc[k].compact = compact;
-    if (compact) g_drvk[k] = gk; else { memcpy(g_drvc[k].data, d, n); memset(g_drvc[k].data + n, 0, sizeof g_drvc[k].data - n); }
+    memcpy(g_drvc[k].data, key, n);
+    if (!compact) memset(g_drvc[k].data + n, 0, sizeof g_drvc[k].data - n);
+    if (compact && st < 5 && !g_x_nodrvc && !dyn) { dsf[st].ep = g_set_epoch; dsf[st].gen = g_ssbo_gen[st]; dsf[st].binst = g_draw_binst; dsf[st].b = *buf; dsf[st].o = *off; }
 }
 // A binding that runs past its chunk's end into the pool's next chunk (pools over ZC_CHUNK come in chunks, each its own buffer, and the replay looks a binding up by its first byte):
 // the GPU would read past the buffer, and with robustBufferAccess off it saw zeros. Found with smaller chunks in a fork: Pokemon Pokopia's per-frame constants, a 64 MB ring, crossed
@@ -3831,14 +3959,27 @@ static void cbuf_desc(int st, const vkshader_t *s, const dmsv_bind *b, VkDescrip
 }
 // Shared by collection and memo refresh, including range clipping and compute dirty tracking.
 static void sbuf_desc(int st, const dmsv_bind *b, VkDescriptorBufferInfo *bi) {
+    uint32_t vk_pool_gen(void);
     VkBuffer buf; VkDeviceSize off;
     uint64_t a = 0, n = 0;
-    if (b->kind == RK_SBUF && b->reg >= 0 && b->reg < 16) { a = S.ssbo[st][b->reg].addr; n = S.ssbo[st][b->reg].size; }
+    int fast_ok = 0; uint32_t pgen = 0;
+    static struct { uint64_t a, n; uint32_t pgen; VkDescriptorBufferInfo bi; } sb_fast[5][16];
+    if (b->kind == RK_SBUF && (unsigned)b->reg < 16) {
+        a = S.ssbo[st][b->reg].addr; n = S.ssbo[st][b->reg].size;
+        if ((unsigned)st < 5 && a && !g_fs_buffer_collect && !g_cs_buffer_collect) {
+            pgen = vk_pool_gen() + 1;
+            if (sb_fast[st][b->reg].pgen == pgen && sb_fast[st][b->reg].a == a && sb_fast[st][b->reg].n == n) {
+                *bi = sb_fast[st][b->reg].bi; return;
+            }
+            fast_ok = 1;
+        }
+    }
     else if (b->kind == RK_UBO_PTR && b->reg >= 0 && b->reg < 16) { a = S.ubo[st][b->reg].addr; n = S.ubo[st][b->reg].size; }
     else if (b->kind == RK_SBUF_UBO) { a = (uint64_t)ubo_word(st, b->reg, b->off) | (uint64_t)ubo_word(st, b->reg, b->off + 4) << 32; }
     if (g_fs_buffer_collect || g_cs_buffer_collect) g_trace_sbuf_guest = a;
     vk_pool_tag = "storage"; vkpool_t *p = a ? vk_pool_of(a, 1) : NULL;
     if (p) { buf = p->buf; off = a - p->lo;
+        uint64_t orig_n = n;
         if (n && off + n > p->hi - p->lo && p->hi < p->end && a + n <= p->end) {   // into the pool's next chunk: a range this shader only reads, up to 16 MB, is bound from a copy of CPU memory (as cbuf_desc; one a submission), as the translator's 256-byte boundary below it
             if (!(b->flags & 4) && n <= (16u << 20)) {
                 static struct { uint64_t a, n, ep, gen; VkBuffer b; VkDeviceSize o; } sc[16]; unsigned k = (unsigned)(a >> 8) % 16; uint64_t a0 = a - a % SB_ALIGN, n0 = n + a % SB_ALIGN;
@@ -3852,6 +3993,7 @@ static void sbuf_desc(int st, const dmsv_bind *b, VkDescriptorBufferInfo *bi) {
         // bound from the 256-byte boundary below it, the boundary the translator offsets every access from (shader_vk.py SB_ALIGN; a multiple of any device's minimum alignment)
         const VkDeviceSize al = SB_ALIGN; if (V.props.limits.minStorageBufferOffsetAlignment > al) VKRED_ONCE(41, "storage buffer alignment %llu above %llu", (unsigned long long)V.props.limits.minStorageBufferOffsetAlignment, (unsigned long long)al);
         *bi = (VkDescriptorBufferInfo){buf, p->boff + off - off % al, n + off % al};   // (off is from the pool's start, its buffer starts boff before it)
+        if (fast_ok) { sb_fast[st][b->reg].a = a; sb_fast[st][b->reg].n = orig_n; sb_fast[st][b->reg].pgen = pgen; sb_fast[st][b->reg].bi = *bi; }
         if (st == 5 && b->kind != RK_UBO_PTR) { void vk_gpu_wrote(uint64_t a, uint64_t n); vk_gpu_wrote(a, n); }   // a dispatch's storage buffers: taken as written
     } else *bi = (VkDescriptorBufferInfo){vk_zero_buffer(), 0, 65536};
 }
@@ -3876,7 +4018,7 @@ static uint32_t storage_dynamic_offset(VkDescriptorBufferInfo *bi, VkDeviceSize 
 // the offsets of their constant buffers, which go to the bind (dynamic uniform buffers). Then nothing is collected or hashed: the constant buffers alone are
 // looked at again, and their buffer and range must be the same (the offset too for one that is not dynamic). It holds within one submission (the sets and
 // the driver segments' copies are its own) while the stage's shader and bindings (g_bind_gen, g_ubo_gen; only real changes count), the texture IDs (g_tex_gen),
-// sampler IDs (g_samp_gen), memory pools (vk_pool_gen) and the base instance (the driver segment's c0 + 0x644) are unchanged. Images keep the last_use the
+// sampler IDs (g_samp_gen) and memory pools (vk_pool_gen) are unchanged. A changed base instance refreshes the driver segment (c0 + 0x644). Images keep the last_use the
 // first build gave them: the fence it names is the same for the whole submission. Not for compute (its driver segment holds the dispatch size and its storage
 // buffers are marked written), nor for a shader that reads handles or addresses from uniform buffer memory (that memory changes under the same bindings).
 // DM_VK_X_NOSETMEMO=1 (live): always collected. DM_VK_X_SETVERIFY=1 (live): one hit in 64 is collected anyway and compared, [RED] on a difference
@@ -3887,13 +4029,17 @@ enum { MEMO_CB = 48 }; // bounded CBUF/direct-SSBO/c0/claim dependencies
 // put back when a hit is not the entry of the draw before; one that reads the push bank holds only while the push constants are unchanged (g_memo_push).
 // DM_VK_X_MEMO1=1 (start-up): one entry a stage, as before
 enum { MEMO_N = 1024 };
-typedef struct { vkshader_t *s; uint64_t epoch, bind, ssbo, ubo, ubd, tex, samp, h, um, im, sig, push; uint32_t pool, binst, dofs[96]; int ncb, nimg, uses_push; uint8_t ci[MEMO_CB], cpos[MEMO_CB]; VkDescriptorBufferInfo cd[MEMO_CB]; VkDescriptorSet set; stimg_t img[32]; } set_memo_t;
+typedef struct { vkshader_t *s; uint64_t epoch, bind, ssbo, ubo, ubd, tex, samp, h, um, im, sig, push; uint32_t pool, binst, dofs[96]; int ncb, nimg, uses_push; uint8_t no_cbuf, no_sbuf, no_c0; uint8_t ci[MEMO_CB], cpos[MEMO_CB]; VkDescriptorBufferInfo cd[MEMO_CB]; VkDescriptorSet set; stimg_t img[32]; } set_memo_t;
 static set_memo_t g_smt[3][MEMO_N], *g_smcur[3], *g_smsaved[3], *g_smown[3]; static uint64_t g_memo_push = 1;   // g_smcur: the entry of the last hit; g_smsaved: of the last collection (NULL: not kept); g_smown: whose images g_stimg holds
 static uint64_t g_memo_why[10]; static uint64_t g_state_gen;   // commands replayed that change what a draw is drawn with, other than uniform buffers (exec_ops)
 static inline uint64_t bind_sig_of(int op, int slot, uint64_t h, uint64_t sq) { if (!h && !sq) return 0; uint64_t x = h ^ (sq * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)(op * 1024 + slot + 1) * 0xC2B2AE3D27D4EB4Full); x ^= x >> 32; x *= 0xD6E8FEB86659FD93ull; x ^= x >> 32; x *= 0xD6E8FEB86659FD93ull; x ^= x >> 32; return x; }
-static inline set_memo_t *set_memo_slot(int st, const vkshader_t *s) { static int one = -1; if (one < 0) { const char *e = getenv("DM_VK_X_MEMO1"); one = e && atoi(e); }
-    uint64_t x = (uint64_t)(uintptr_t)s * 0x9E3779B97F4A7C15ull ^ S.bind_sig[st] ^ (uint64_t)g_draw_binst * 0xC2B2AE3D27D4EB4Full; x ^= x >> 29; return &g_smt[st][one ? 0 : (x * 0xD6E8FEB86659FD93ull >> 40) % MEMO_N]; }
-static uint64_t g_bind_gen[6], g_ssbo_gen[6], g_ubo_gen[6];   // separate handle, direct-storage and uniform binding generations
+static inline set_memo_t *set_memo_slot(int st, const vkshader_t *s) {
+    static int one = -1;
+    if (one < 0) { const char *e = getenv("DM_VK_X_MEMO1"); one = e && atoi(e); }
+    uint64_t x = (uint64_t)(uintptr_t)s * 0x9E3779B97F4A7C15ull ^ S.bind_sig[st];
+    x ^= x >> 29;
+    return &g_smt[st][one ? 0 : (x * 0xD6E8FEB86659FD93ull >> 40) % MEMO_N];
+}
 uint64_t g_set_memo, g_set_memo_bad;   // memo hits, and differences the verify mode found
 extern uint64_t g_ubd_gen; uint32_t vk_pool_gen(void);
 // A cached shader may be rebound after switching away. Invalidate its dependency, not only the shader currently bound.
@@ -3956,8 +4102,51 @@ static int xubo_sets(int raster_discard, xubo_set *out) {   // each stage's by-a
         pk->set = (uint32_t)s->set; pk->n = (uint32_t)xl[st].n; }
     return ns;
 }
+static struct { const vkshader_t *s; uint64_t ubo, ubd, epoch, cmd; uint32_t pool; xubo_set pk; } g_xubo_cache[3];
+static int g_xubo_elide = -1;
+static inline void xubo_sent_invalidate(void) { g_xubo_cache[0].cmd = g_xubo_cache[1].cmd = g_xubo_cache[2].cmd = 0; }
+static uint64_t g_bind_gen[6], g_ubo_gen[6];   // separate handle and uniform binding generations
+static int xubo_sets_impl(int raster_discard, xubo_set *out, int elide, int commit) {
+    static struct { const vkshader_t *s; int n; uint8_t i[16]; } xl[3];
+    static struct { const vkshader_t *s; uint64_t addr, size, ubd, epoch, iova; uint32_t pool, range; } xc[3][16];
+    extern uint64_t g_ubd_gen; uint32_t vk_pool_gen(void); uint32_t pg = vk_pool_gen(); int ns = 0;
+    if (g_xubo_elide < 0) { const char *e = getenv("DM_VK_XUBO_ELIDE"); g_xubo_elide = !(e && !atoi(e)); }
+    int do_elide = elide && g_xubo_elide && !g_tracing && !g_var_now;
+    for (int st = 0; st < 3; st++) { const vkshader_t *s = S.sh[st]; if (!s || (st == 1 && raster_discard)) continue;
+        __typeof__(&g_xubo_cache[0]) sc = &g_xubo_cache[st];
+        if (!g_tracing && !g_var_now && sc->s == s && sc->ubo == g_ubo_gen[st] && sc->ubd == g_ubd_gen && sc->epoch == g_set_epoch && sc->pool == pg) {
+            if (!sc->pk.n) continue;
+            if (do_elide && sc->cmd == g_cmd_gen) continue;
+            xubo_set *pk = &out[ns++]; memcpy(pk, &sc->pk, offsetof(xubo_set, e) + sc->pk.n * sizeof(xubo_e));
+            if (commit) sc->cmd = g_cmd_gen;
+            continue;
+        }
+        if (xl[st].s != s) { xl[st].s = s; xl[st].n = 0; for (int i = 0; i < s->nbind && xl[st].n < 16; i++) if (xubo_dyn(s, i) && s->b[i].reg >= 0 && s->b[i].reg < 16) xl[st].i[xl[st].n++] = (uint8_t)i; }
+        if (!xl[st].n) { sc->s = s; sc->ubo = g_ubo_gen[st]; sc->ubd = g_ubd_gen; sc->epoch = g_set_epoch; sc->pool = pg; sc->pk.n = 0; sc->cmd = commit ? g_cmd_gen : 0; continue; }
+        xubo_set *pk = &out[ns++]; xubo_e *e = pk->e;
+        for (int k = 0; k < xl[st].n; k++) { const dmsv_bind *b = &s->b[xl[st].i[k]]; const p_bind_buf *u = &S.ubo[st][b->reg]; __typeof__(&xc[0][0]) c = &xc[st][b->reg];
+            if (c->s != s || c->addr != u->addr || c->size != (uint64_t)u->size || c->ubd != g_ubd_gen || c->epoch != g_set_epoch || c->pool != pg || g_tracing || g_var_now) {
+                VkDescriptorBufferInfo bi; cbuf_desc(st, s, b, &bi);
+                c->s = s; c->addr = u->addr; c->size = (uint64_t)u->size; c->ubd = g_ubd_gen; c->epoch = g_set_epoch; c->pool = pg; c->iova = xubo_buf_addr(bi.buffer) + bi.offset; c->range = (uint32_t)bi.range; }
+            e[k].iova = c->iova; e[k].binding = b->binding; e[k].range = c->range; }
+        pk->set = (uint32_t)s->set; pk->n = (uint32_t)xl[st].n;
+        if (!g_tracing && !g_var_now) {
+            uint32_t pg2 = vk_pool_gen();
+            sc->s = s; sc->ubo = g_ubo_gen[st]; sc->ubd = g_ubd_gen; sc->epoch = g_set_epoch; sc->pool = pg2;
+            memcpy(&sc->pk, pk, offsetof(xubo_set, e) + pk->n * sizeof(xubo_e));
+            sc->cmd = commit ? g_cmd_gen : 0;
+        }
+    }
+    return ns;
+}
+static inline void xubo_sent_commit(int raster_discard) {
+    for (int st = 0; st < 3; st++) {
+        const vkshader_t *s = S.sh[st]; if (!s || (st == 1 && raster_discard)) continue;
+        if (g_xubo_cache[st].s == s && g_xubo_cache[st].ubo == g_ubo_gen[st]) g_xubo_cache[st].cmd = g_cmd_gen;
+    }
+}
 static void xubo_send(VkCommandBuffer cb, int raster_discard) {
-    xubo_set st[3]; int n = xubo_sets(raster_discard, st); void vk_dq_call(VkCommandBuffer, void (*)(VkCommandBuffer, const void *), const void *, uint32_t);
+    xubo_set st[3]; int n = xubo_sets_impl(raster_discard, st, 1, 1); void vk_dq_call(VkCommandBuffer, void (*)(VkCommandBuffer, const void *), const void *, uint32_t);
     for (int i = 0; i < n; i++) vk_dq_call(cb, xubo_call, &st[i], 8 + 16 * st[i].n);
 }
 static int set_memo_get(int st, vkshader_t *s, uint32_t *dofs) {
@@ -3967,17 +4156,22 @@ static int set_memo_get(int st, vkshader_t *s, uint32_t *dofs) {
     { static uint64_t n; extern int g_memo_log; if (!(++n & 0x3ffff) && g_memo_log) VKLOG("set memo look-ups (cumulative): %llu hits; misses: slot %llu, submission %llu, handles %llu, push %llu, texture IDs %llu, sampler IDs %llu, pools %llu, base instance %llu, buffers %llu",
           (unsigned long long)g_memo_why[9], (unsigned long long)g_memo_why[0], (unsigned long long)g_memo_why[1], (unsigned long long)g_memo_why[2], (unsigned long long)g_memo_why[3], (unsigned long long)g_memo_why[4],
           (unsigned long long)g_memo_why[5], (unsigned long long)g_memo_why[6], (unsigned long long)g_memo_why[7], (unsigned long long)g_memo_why[8]); }
-    { int why = m->s != s ? 0 : m->epoch != g_set_epoch ? 1 : m->sig != S.bind_sig[st] ? 2 : (m->uses_push && m->push != g_memo_push) ? 3 : m->tex != g_tex_gen ? 4 : m->samp != __atomic_load_n(&g_samp_gen, __ATOMIC_ACQUIRE) ? 5 : m->pool != vk_pool_gen() ? 6 : m->binst != g_draw_binst ? 7 : -1;
+    { int why = m->s != s ? 0 : m->epoch != g_set_epoch ? 1 : m->sig != S.bind_sig[st] ? 2 : (m->uses_push && m->push != g_memo_push) ? 3 : m->tex != g_tex_gen ? 4 : m->samp != __atomic_load_n(&g_samp_gen, __ATOMIC_ACQUIRE) ? 5 : m->pool != vk_pool_gen() ? 6 : !g_buffer_memo && m->binst != g_draw_binst ? 7 : -1;
       if (why >= 0) { g_memo_why[why]++; return 0; } }
-    int cb_changed = m->ubo != g_ubo_gen[st] || m->ubd != g_ubd_gen, sb_changed = m->ssbo != g_ssbo_gen[st];
-    if (sb_changed && !g_buffer_memo) return 0; // original conservative invalidation for controlled A/B
-    if (cb_changed || sb_changed || s->setmemo == 3) {
+    int raw_sb = m->ssbo != g_ssbo_gen[st];
+    if (raw_sb && !g_buffer_memo) return 0; // original conservative invalidation for controlled A/B
+    int cb_changed = !m->no_cbuf && (m->ubo != g_ubo_gen[st] || m->ubd != g_ubd_gen);
+    int sb_changed = !m->no_sbuf && raw_sb;
+    // Only c0 depends on base instance. Reuse the material across instances even
+    // when the driver segment moves, subject to the same descriptor checks as SSBO changes.
+    int c0_changed = !m->no_c0 && (raw_sb || m->binst != g_draw_binst);
+    if (cb_changed || sb_changed || c0_changed || s->setmemo == 3) {
         for (int c = 0; c < m->ncb; c++) {
             const dmsv_bind *b = &s->b[m->ci[c]]; VkDescriptorBufferInfo d;
             if (b->kind == RK_CBUF && xubo_dyn(s, m->ci[c])) continue;   // (the driver has its address: xubo_send)
             if (b->kind == RK_CBUF && cb_changed) cbuf_desc(st, s, b, &d);
             else if (b->kind == RK_SBUF && sb_changed) { sbuf_desc(st, b, &d); if (m->ci[c] < 64 && ((s->ro_ubo_mask >> m->ci[c]) & 1)) ro_ubo_clamp_range(&d); }
-            else if (b->kind == RK_DRV && b->reg == 0 && sb_changed) {
+            else if (b->kind == RK_DRV && b->reg == 0 && c0_changed) {
                 VkBuffer buf; VkDeviceSize off; drv_shared(st, 0, &buf, &off, 0); d = (VkDescriptorBufferInfo){buf, off, 0x1000};
             } else if (b->kind == RK_GS_CLAIM) d = g_draw_claim.buffer ? g_draw_claim : (VkDescriptorBufferInfo){vk_zero_buffer(), 0, 4};
             else continue;
@@ -3992,7 +4186,7 @@ static int set_memo_get(int st, vkshader_t *s, uint32_t *dofs) {
                 return 0; }
             if (m->cpos[c] != 0xff) m->dofs[m->cpos[c]] = offset;
         }
-        m->ubo = g_ubo_gen[st]; m->ubd = g_ubd_gen; m->ssbo = g_ssbo_gen[st];
+        m->ubo = g_ubo_gen[st]; m->ubd = g_ubd_gen; m->ssbo = g_ssbo_gen[st]; m->binst = g_draw_binst;
     }
     memcpy(dofs, m->dofs, sizeof *dofs * (size_t)s->ndyn); g_num_um = m->um; g_num_im = m->im; g_smcur[st] = m; g_memo_why[9]++;
     return 1;
@@ -4042,7 +4236,10 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs, VkDescri
                     drv_segment(st, 0, d, dynslots); indirect_c0->range = 0x1000;
                 }
                 bi[nw] = *indirect_c0;   // retain the real offset before dynamic descriptors move it into dofs
-            } else { VkBuffer sb; VkDeviceSize so; drv_shared(st, b->reg, &sb, &so, dynslots); bi[nw] = (VkDescriptorBufferInfo){sb, so, 0x1000}; }
+            } else {
+                VkBuffer sb; VkDeviceSize so; drv_shared(st, b->reg, &sb, &so, dynslots);
+                bi[nw] = (VkDescriptorBufferInfo){sb, so, 0x1000};
+            }
             break; }
         // Raw stores use the pool table and, on Metal, log the pool they wrote. Android does not consume that log and keeps conservative readback tracking above.
         // GlobalToStorage skips AtomicOr when the pool's bit is set; an immutable all-set bitmap avoids that unused atomic and per-set allocation/clear.
@@ -4149,7 +4346,7 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs, VkDescri
             int j = nd++; while (j > 0 && dp[j - 1].b > b->binding) { dp[j] = dp[j - 1]; j--; }
             dp[j].b = b->binding; dp[j].o = offset; dp[j].i = i;
         }
-        if (memo_buffer(b) && ncb < MEMO_CB) { mci[ncb] = (uint8_t)i; mcd[ncb++] = bi[nw]; }
+        if (memo_buffer(b) && !(b->kind == RK_CBUF && xubo_dyn(s, i)) && ncb < MEMO_CB) { mci[ncb] = (uint8_t)i; mcd[ncb++] = bi[nw]; }
         nw++;
     }
     for (int j = 0; j < nd; j++) dofs[j] = dp[j].o;
@@ -4164,7 +4361,11 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs, VkDescri
     uint64_t tb1 = tick(); g_ns_set_build += tb1 - tb0; if (sp) { sp->collected++; sp->collect_ns += tb1 - tb0; }
     uint64_t h = fnv(0xcbf29ce484222325ull, &s->dsl, sizeof s->dsl);
     for (uint32_t i = 0; i < nw; i++) {
-        const VkWriteDescriptorSet *x = &w[i]; h = fnv(h, &x->dstBinding, 4); h = fnv(h, &x->descriptorType, 4); h = fnv(h, &x->descriptorCount, 4);
+        const VkWriteDescriptorSet *x = &w[i];
+        // Two whole-word mixes instead of twelve serial byte steps. Keep every
+        // bit of all three fields, independent of VkWriteDescriptorSet padding.
+        uint64_t header[] = {x->dstBinding | ((uint64_t)x->descriptorType << 32), x->descriptorCount};
+        h = fnv(h, header, sizeof header);
         if (x->pBufferInfo) h = fnv(h, x->pBufferInfo, sizeof *x->pBufferInfo);
         else if (x->pImageInfo) for (uint32_t j = 0; j < x->descriptorCount; j++) {
             const VkDescriptorImageInfo *im = &x->pImageInfo[j];
@@ -4194,7 +4395,14 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs, VkDescri
         g_smsaved[st] = m; if (g_smown[st] == m) g_smown[st] = NULL;
         m->s = s; m->epoch = g_set_epoch; m->bind = g_bind_gen[st]; m->ssbo = g_ssbo_gen[st]; m->ubo = g_ubo_gen[st]; m->ubd = g_ubd_gen; m->tex = gtex; m->samp = gsamp; m->pool = gpool; m->binst = g_draw_binst;
         m->h = h; m->um = g_num_um; m->im = g_num_im; m->set = set; memcpy(m->dofs, dofs, sizeof *dofs * (size_t)s->ndyn); m->ncb = ncb; memcpy(m->ci, mci, (size_t)ncb); memcpy(m->cd, mcd, sizeof *mcd * (size_t)ncb);
-        for (int c = 0; c < ncb; c++) { m->cpos[c] = 0xff; for (int j = 0; j < nd; j++) if (dp[j].i == mci[c]) m->cpos[c] = (uint8_t)j; } }
+        m->no_cbuf = m->no_sbuf = m->no_c0 = 1;
+        for (int c = 0; c < ncb; c++) {
+            const dmsv_bind *mb = &s->b[mci[c]];
+            if (mb->kind == RK_CBUF) m->no_cbuf = 0;
+            else if (mb->kind == RK_SBUF) m->no_sbuf = 0;
+            else if (mb->kind == RK_DRV && mb->reg == 0) m->no_c0 = 0;
+            m->cpos[c] = 0xff; for (int j = 0; j < nd; j++) if (dp[j].i == mci[c]) m->cpos[c] = (uint8_t)j;
+        } }
     return set;
 }
 
@@ -4497,14 +4705,14 @@ static void tbl_trace(unsigned c, int st, const vkshader_t *s, int reused) {
 // ---------------- the pool tables' ring (DM_VK_POOL_RING=0: off) ----------------
 // The Mac patches its pool tables (nvn_mtl.m pool_gpu): a change takes only the IDs registered since the table was built. Here a table is one descriptor set of 4 x 65,536 images
 // and 4,096 samplers, and tbl_set wrote it whole on every texture registration: Ocarina of Time's Kokiri Forest registers about 130 changed textures a frame, so 2-3 whole tables
-// (50-60 ms) a frame, and a fresh 68 MB descriptor pool for each. Instead RING_N sets live for the whole run, each with every pool kind and the samplers: a set the GPU is done
+// (50-60 ms) a frame, and a fresh 68 MB descriptor pool for each. Instead the ring sets live for the whole run, each with every pool kind and the samplers: a set the GPU is done
 // with (its last submission's fence completed, and not bound in the one being recorded) is brought up to date by rewriting only the IDs the registration log names after its
 // position (gfx_vk_tex.c vk_reglog_take, the entries visible to the replaying job), and written whole only when an image went or an ID got contents (the view drop, orphan and
 // first-use generations), the pool bases changed, the log wrapped or the replay went back to an earlier job. An image whose views went
 // (eviction; gfx_vk_tex.c's drop log) has only the IDs that held it written again: Ocarina of Time places each frame's render targets at new offsets of one pool, so images
 // go nearly every frame, and every one had the set after it written whole (21 ms on the Odin 3, 4 x 65,536 entries). IDs that read the dummy for lack of
 // contents or of first-use budget are retried by later patches, RING_RETRY at a time. Each take marks the images the set holds as used by the submission (eviction waits for it)
-enum { RING_N = 24, RING_N0 = 6, RING_TIDS = 2048, RING_RETRY = 256, RING_DROPS = 4096 };   // (RING_DROPS 1024 before 2026-11-27: a set six submissions behind met more drops than that in a camera turn, 22 whole writes in 75 s)
+enum { RING_N0 = 6, RING_TIDS = 2048, RING_RETRY = 256, RING_DROPS = 4096 };   // (RING_DROPS 1024 before 2026-11-27: a set six submissions behind met more drops than that in a camera turn, 22 whole writes in 75 s)
 typedef struct { VkDescriptorSet set; uint64_t fence, logpos, fullgen, sampgen, sampseq, jobpos, dropseq, firstgen, markpos; uint32_t poolgen; int tex_base, samp_base, valid; vkimg_t **img; int *itid; size_t nimg, capimg; int *pend; size_t npend, cappend, pcur;
                  uint8_t *pb, *cb; uint32_t *ch; int *cp; size_t ncp, capcp, ccur; uint64_t fupos; unsigned wkinds; int32_t *kpos; int hw; } ring_slot;   // (wkinds: the pool kinds its last whole write wrote whole)   // (DM_VK_RING_COLD: pb/cb an ID waits in pend / cp, ch its storage hash, fupos the first-use log read to)
 // DM_VK_RING_COLD (start-up, default on; 0 = as before). Ocarina of Time's shaders read about a dozen texture IDs through the pool tables (the read marks), yet the ring's waiting
@@ -4516,16 +4724,41 @@ typedef struct { VkDescriptorSet set; uint64_t fence, logpos, fullgen, sampgen, 
 // (g_ring_cold and its counters: declared before vk_table_report)
 // DM_VK_POOL_ONESET (start-up; default on with nx2android's Turnip): one table for the whole run, patched in place, as NVN's pools are memory the GPU reads when it runs.
 // Turnip's descriptor writes go straight into GPU-visible memory and a draw reads them when it executes, so a table entry changes for the work not yet run, as a Switch's
-// pool entry would; a view that goes is freed only when the GPU is done (vk_defer_free_view). The ring of RING_N sets exists because a set may not be written while a
+// pool entry would; a view that goes is freed only when the GPU is done (vk_defer_free_view). The ring exists because a set may not be written while a
 // submission holds it, and each new submission (15-28 a frame) took another set and caught up with every registration since it was last written: 455 IDs a patch, 7.5 ms
 // of the replay a frame (Ocarina of Time outside Link's house, Odin 3, 2026-11-14)
 static int g_ring_one = -1;
-// DM_VK_RING_MAX (start-up, default 20 since 2026-11-30, 9 before; 6 = as at first; at most RING_N, 24): sets are added, one at a time, while every set is held by the submission being recorded (Ocarina of Time's world
-// entry: about 170 fresh tables of 4 x 65,536 entries, 13 ms each, with all six sets bound in one submission, 2026-11-28); RING_N0 to begin with
-// At 9, the village walk still ran out 7-14 times a run (17 versions in one submission while the game streams textures in), each a fresh table of 25-275 ms on the
-// replay (2026-11-30); a set added is copied from the freshest (DM_VK_RING_COPY) and patched, a few ms
-static int g_ring_n = RING_N0, g_ring_max = -1; static uint64_t g_ring_grown;
-static ring_slot g_ring[RING_N]; static int g_ring_on = -1, g_ring_cur = -1; static uint64_t g_ring_stale;   // (stale: DM_VK_POOL_MARK's reuses of the submission's own set, tbl_ring)
+// Six sets initially. DM_VK_RING_MAX unset or zero grows on demand. A
+// positive limit is useful on memory-constrained devices and for comparisons.
+// Only the replay thread owns slot metadata. Moves preserve the set handles
+// recorded by earlier draws and the per-slot arrays referenced by each slot.
+static ring_slot g_ring_initial[RING_N0], *g_ring = g_ring_initial;
+static int g_ring_cap = RING_N0, g_ring_n = RING_N0, g_ring_max = -1;
+static uint64_t g_ring_grown;
+static int ring_reserve_one(void) {
+    if (g_ring_max < 0) {
+        const char *e = getenv("DM_VK_RING_MAX");
+        char *end = NULL;
+        long n = e && *e ? strtol(e, &end, 10) : 0;
+        if ((end && *end) || n < 0 || n > INT32_MAX) n = RING_N0;
+        g_ring_max = n && n < RING_N0 ? RING_N0 : (int)n;
+        VKLOG("pool table ring: grow on demand (DM_VK_RING_MAX=%d, zero is automatic)", g_ring_max);
+    }
+    if (g_ring_max && g_ring_n >= g_ring_max) return 0;
+    if (g_ring_n < g_ring_cap) return 1;
+    if (g_ring_cap == INT32_MAX) return 0;
+    int cap = g_ring_cap > INT32_MAX / 2 ? INT32_MAX : 2 * g_ring_cap;
+    if (g_ring_max && cap > g_ring_max) cap = g_ring_max;
+    if ((size_t)cap > SIZE_MAX / sizeof *g_ring) return 0;
+    ring_slot *slots = malloc((size_t)cap * sizeof *slots);
+    if (!slots) return 0;
+    memcpy(slots, g_ring, (size_t)g_ring_n * sizeof *slots);
+    if (g_ring != g_ring_initial) free(g_ring);
+    g_ring = slots;
+    g_ring_cap = cap;
+    return 1;
+}
+static int g_ring_on = -1, g_ring_cur = -1; static uint64_t g_ring_stale;   // (stale: DM_VK_POOL_MARK's reuses of the submission's own set, tbl_ring)
 uint64_t vk_reglog_visible_end(uint64_t before); uint64_t vk_reglog_head(void); int vk_reglog_pending(uint64_t p, uint64_t before); uint64_t vk_reglog_take(uint64_t from, uint64_t before, int *tids, int max, int *n);
 int vk_alloc_sets_owned(VkDescriptorSetLayout l, int n, VkDescriptorSet *out); unsigned vk_pool_kinds(void); uint64_t nvn_replaying_job(void);
 extern uint64_t g_tex_gen_why[4], g_samp_gen;
@@ -4750,6 +4983,57 @@ static enum table_reuse_reason tbl_ring_reuse_reason(const ring_slot *r, const t
     if (vk_reglog_pending(r->logpos, id->job)) return TFR_REGISTRY;
     return TFR_OK;
 }
+// A real bind bumps the global first-use generation even if none of the
+// pending descriptors can change. Check only the current immutable version
+// in this job. Keep the normal patch if any cold storage was touched,
+// a mark changed, the log wrapped or a pending ID could now be bound.
+static int tbl_ring_still_waiting(ring_slot *r, tbl_ring_identity id) {
+    if (g_ring_one || g_ring_cold <= 0 || !r->npend || r->npend > RING_RETRY ||
+        !r->kpos || r->jobpos != id.job) return 0;
+    static int enabled = -1;
+    if (enabled < 0) { const char *e = getenv("DM_VK_RING_PENDING"); enabled = e && atoi(e); }
+    if (!enabled) return 0;
+    uint64_t first = id.firstgen;
+    id.firstgen = r->firstgen;
+    if (tbl_ring_reuse_reason(r, &id) != TFR_OK) return 0;
+    const int np = vk_pool_n();
+    uint64_t seq = vk_fulog_seq();
+    if (r->ncp && seq != r->fupos) {
+        // Bound the work for a burst. Hash collisions only force a normal patch.
+        enum { MAX_NEW = 128, BUCKETS = 256 };
+        uint32_t hashes[MAX_NEW], seen[BUCKETS] = {0};
+        int n = vk_fulog_take(r->fupos, seq, hashes, MAX_NEW);
+        if (n < 0) return 0;
+        for (int i = 0; i < n; i++) {
+            uint32_t h = hashes[i], b = h % BUCKETS;
+            if (!h) return 0;
+            while (seen[b] && seen[b] != h) b = (b + 1) % BUCKETS;
+            seen[b] = h;
+        }
+        for (size_t i = 0; i < r->ncp; i++) {
+            int k = r->cp[i] - g_pool_tex_base;
+            if (k < 1 || k >= np || !r->ch || !r->ch[k]) return 0;
+            uint32_t h = r->ch[k], b = h % BUCKETS;
+            while (seen[b]) {
+                if (seen[b] == h) return 0;
+                b = (b + 1) % BUCKETS;
+            }
+        }
+    }
+    for (size_t i = 0; i < r->npend; i++) {
+        int tid = r->pend[i], k = tid - g_pool_tex_base;
+        if (k < 1 || k >= np || r->kpos[k] >= 0 || tid != (int)(mem_handle((uint64_t)k) & 0xfffff)) return 0;
+        const view_t *v = NULL; const tex_t *t = NULL;
+        if (!vk_tex_by_id(tid, &v, &t) || !t) return 0;
+        vk_tex_pool_read(pool_mark_warm(k) && pool_mark_real());
+        int ready = vk_tex_pool_ok(t);
+        vk_tex_pool_read(0);
+        if (ready) return 0;
+    }
+    r->fupos = seq;
+    r->firstgen = first;
+    return 1;
+}
 // One immutable overflow version. The normal submission allocator owns its GPU
 // storage; replacing this metadata never rewrites or releases a recorded set.
 // Exact job/epoch identity prevents carrying a normal allocation into another
@@ -4822,6 +5106,8 @@ static void table_fast_report(int force) {
     VKLOG("mesh launch helpers at present %llu (cumulative): small %llu general %llu", (unsigned long long)g_tex_frame,
         (unsigned long long)g_mesh_launch_small_n, (unsigned long long)g_mesh_launch_general_n);
 }
+static VkDescriptorSet tbl_ring_fill(int st, unsigned poolmask, int pick, ring_slot *r,
+                                     const tbl_ring_identity *id, uint64_t t0);
 static VkDescriptorSet tbl_ring(int st, unsigned poolmask) {
     // Global sampler generations describe the newest registration, while queued jobs
     // resolve IDs at their own enqueue snapshot. Never reuse historical contents
@@ -4837,10 +5123,11 @@ static VkDescriptorSet tbl_ring(int st, unsigned poolmask) {
     if (g_ring_one < 0) { const char *e = getenv("DM_VK_POOL_ONESET"); g_ring_one = e && *e ? atoi(e) != 0 : V.turnip; VKLOG("pool tables: %s (DM_VK_POOL_ONESET)", g_ring_one ? "one table written in place" : "a ring of sets, one a submission"); }
     if (g_ring_cold < 0) { const char *e = getenv("DM_VK_RING_COLD"); g_ring_cold = !(e && *e == '0'); VKLOG("pool table ring: %s (DM_VK_RING_COLD)", g_ring_cold ? "an ID waits once, and one no shader reads waits for its storage's first use" : "waiting IDs as before"); }
     tbl_ring_identity identity; tbl_ring_identity_fill(&identity, sampseq);
-    uint64_t t0 = tick(), f = identity.fence, job = nvn_replaying_job(), jp = identity.job, fg = identity.fullgen, sg = identity.sampgen; uint32_t pg = identity.poolgen;
+    uint64_t t0 = tick(), f = identity.fence, job = nvn_replaying_job();
     if (g_fill_soft < 0) { const char *e = getenv("DM_VK_FILL_SOFT"); g_fill_soft = !(e && *e == '0'); }
     if (g_ring_cur >= 0) { ring_slot *r = &g_ring[g_ring_cur];
-        if (tbl_ring_reuse_reason(r, &identity) == TFR_OK) {
+        enum table_reuse_reason reason = tbl_ring_reuse_reason(r, &identity);
+        if (reason == TFR_OK || (reason == TFR_FIRST && tbl_ring_still_waiting(r, identity))) {
             g_ring_hits++; g_ring_ns += tick() - t0; return r->set; } }
     // a set the GPU is done with and the recording command buffer does not hold: the most recently written one (fewest IDs to take again)
     uint64_t done = vk_fence_done(); int pick = g_ring_one ? 0 : -1;   // (one table: always the same set, written in place)
@@ -4856,8 +5143,9 @@ static VkDescriptorSet tbl_ring(int st, unsigned poolmask) {
             if (ok) { g_ring_wait_ok++; done = vk_fence_done();
                 for (int i = 0; i < g_ring_n; i++) { ring_slot *r = &g_ring[i]; if (r->fence > done || r->fence == f) continue;
                     if (pick < 0 || (r->valid && (!g_ring[pick].valid || r->logpos > g_ring[pick].logpos))) pick = i; } } } }
-    if (g_ring_max < 0) { const char *e = getenv("DM_VK_RING_MAX"); g_ring_max = e ? atoi(e) : 20; if (g_ring_max < RING_N0) g_ring_max = RING_N0; if (g_ring_max > RING_N) g_ring_max = RING_N; }
-    if (pick < 0 && !g_ring_one && g_ring_n < g_ring_max) { VkDescriptorSet ns;   // DM_VK_RING_MAX: one more set (written from the freshest by DM_VK_RING_COPY)
+    // No slot pointers survive this resize. Only reserve CPU metadata in
+    // batches. Allocate exactly one GPU set and publish it only on success.
+    if (pick < 0 && !g_ring_one && ring_reserve_one()) { VkDescriptorSet ns;
         if (vk_alloc_sets_owned(vk_tbl_dsl(), 1, &ns)) { VkWriteDescriptorSet mw; if (pool_mark_write(ns, &mw)) vk_dq_update_unbound(V.dev, 1, &mw, 0, NULL);
             g_ring[g_ring_n] = (ring_slot){.set = ns}; pick = g_ring_n++; g_ring_grown++; VKLOG("pool table ring: a set added at fence %llu, %d now (DM_VK_RING_MAX=%d)", (unsigned long long)f, g_ring_n, g_ring_max); } }
     if (pick < 0) { g_ring_none++;
@@ -4867,7 +5155,15 @@ static VkDescriptorSet tbl_ring(int st, unsigned poolmask) {
         static int nl; if (nl++ < 8) VKLOG("pool table ring: no set free at fence %llu (done %llu; job %llu; %llu so far); allocating a fresh table", (unsigned long long)f, (unsigned long long)done, (unsigned long long)job, (unsigned long long)g_ring_none);
         g_ring_ns += tick() - t0;
         return VK_NULL_HANDLE; }
-    ring_slot *r = &g_ring[pick]; const int NP = vk_pool_n(), NS = vk_pool_samp_n(); const unsigned kinds = vk_pool_kinds();
+    return tbl_ring_fill(st, poolmask, pick, &g_ring[pick], &identity, t0);
+}
+// A negative pick names a fresh submission-owned set. Only use the copy path
+// for it. If no donor is current, the caller fills the same allocation normally.
+static VkDescriptorSet tbl_ring_fill(int st, unsigned poolmask, int pick, ring_slot *r,
+                                     const tbl_ring_identity *id, uint64_t t0) {
+    const uint64_t f = id->fence, jp = id->job, fg = id->fullgen, sg = id->sampgen, sampseq = id->sampseq;
+    const uint32_t pg = id->poolgen;
+    const int NP = vk_pool_n(), NS = vk_pool_samp_n(); const unsigned kinds = vk_pool_kinds();
     static VkDescriptorImageInfo *dd; static VkWriteDescriptorSet *ww; static int *tids;
     if (!dd) { dd = calloc((size_t)POOL_TEX_SLOTS * NP + NS + (size_t)(RING_TIDS + RING_RETRY) * POOL_TEX_SLOTS, sizeof *dd); ww = calloc((size_t)(RING_TIDS + RING_RETRY + RING_DROPS) * POOL_TEX_SLOTS + 8, sizeof *ww); tids = calloc(RING_TIDS + RING_DROPS, sizeof *tids); }
     { static uint64_t lastck; if (g_tex_frame != lastck) { lastck = g_tex_frame; const char *e = getenv("DM_VK_RING_CHUNK"); g_ring_chunk = !(e && *e == '0'); } }   // (live, read once a present)
@@ -4879,6 +5175,11 @@ static VkDescriptorSet tbl_ring(int st, unsigned poolmask) {
         int qi = -1; for (int i = 0; i < g_ring_n; i++) { const ring_slot *q = &g_ring[i]; if (i == pick || !q->valid || q->fullgen != fg || q->tex_base != g_pool_tex_base || q->samp_base != g_pool_samp_base
                 || q->jobpos > jp || q->nimg > 8u * (size_t)NP || q->wkinds != kinds || !q->wkinds) continue;
             if (qi < 0 || q->logpos > g_ring[qi].logpos) qi = i; }
+        if (pick < 0) {
+            if (qi < 0) return VK_NULL_HANDLE;
+            VkWriteDescriptorSet mw;
+            if (pool_mark_write(r->set, &mw)) vk_dq_update_unbound(V.dev, 1, &mw, 0, NULL);
+        }
         if (qi >= 0) { uint64_t tc = tick(); ring_copy_from(r, &g_ring[qi], kinds, NP, NS); g_ring_copies++; g_ring_copy_ns += tick() - tc; full = 0; why = 0; } }
     int late_copied = 0;
 ring_take:;
@@ -4975,7 +5276,7 @@ ring_take:;
         }
         free(snap);
         if (full == 2) {   // the log was lost under the chunks (not seen): this set is written whole at its next use
-            r->valid = 0; vk_tex_pool_fill(0); if (g_fill_soft_now) vk_image_memory_soft(0); g_fill_soft_now = 0; g_ring_cur = pick; g_ring_ns += tick() - t0; return tbl_ring(st, poolmask); }
+            r->valid = 0; vk_tex_pool_fill(0); if (g_fill_soft_now) vk_image_memory_soft(0); g_fill_soft_now = 0; g_ring_cur = pick; g_ring_ns += tick() - t0; return pick < 0 ? VK_NULL_HANDLE : tbl_ring(st, poolmask); }
         g_ring_patch++; g_ring_chunks++; g_ring_chunk_ns += tick() - tw0; (void)nchunk;
     } else {   // the IDs logged since, and some of those left the dummy
         VkDescriptorImageInfo *d = dd; int nret = 0;
@@ -5008,6 +5309,27 @@ ring_take:;
     // (the list is for the drop log alone: full rewrites drop it, and a view drop or orphan forces one before a freed image could be reached. Nothing reads an image's last_use here)
     g_ring_cur = pick; g_ring_ns += tick() - t0;
     return r->set;
+}
+// Keep only the CPU scratch arrays across calls. Never allocate a descriptor
+// here, retain its handle, or skip the ordinary submission and persistent caches.
+static int tbl_patch_fresh(int st, unsigned poolmask, VkDescriptorSet set, const tbl_overflow_identity *before) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_VK_RING_PATCH"); on = e && atoi(e) == 1; }
+    if (!on || !set || g_ring_one || g_ring_copy <= 0 || (poolmask & ~(vk_pool_kinds() | (1u << POOL_TEX_SLOTS)))) return 0;
+    static ring_slot scratch;
+    scratch.set = set;
+    scratch.valid = 0;   // fresh allocation needs the donor's entire dummy tail
+    uint64_t start = tick();
+    int ok = tbl_ring_fill(st, poolmask, -1, &scratch, &before->ring, start) != VK_NULL_HANDLE;
+    static unsigned reports;
+    if (reports < 32) {
+        reports++;
+        VKLOG("pool table ring overflow at present %llu: %s in %.3f ms (DM_VK_RING_PATCH)",
+            (unsigned long long)g_tex_frame, ok ? "patched" : "fallback", (tick() - start) / 1e6);
+    }
+    scratch.set = VK_NULL_HANDLE;
+    scratch.valid = 0;
+    return ok;
 }
 static VkDescriptorSet tbl_set(int st, vkshader_t *s, unsigned poolmask) {   // poolmask: kinds used by ALL active raster stages, bit 0..3 images and bit 4 samplers
     if (g_native_compiling) return g_native_table; /* supplied live at native chunk execution */
@@ -5069,7 +5391,11 @@ static VkDescriptorSet tbl_set(int st, vkshader_t *s, unsigned poolmask) {   // 
     }
     uint64_t build_start = tick();
     if (!ii) ii = calloc((size_t)TBL_SLOTS * (size_t)(N ? N : 1) + (size_t)POOL_TEX_SLOTS * (size_t)(NP ? NP : 1) + (size_t)(NS ? NS : 1), sizeof *ii);
-    if (!set) set = vk_alloc_set(vk_tbl_dsl());
+    if (!set) {
+        set = vk_alloc_set(vk_tbl_dsl());
+        if (overflow && !persistent && tbl_patch_fresh(st, poolmask, set, &overflow_before))
+            goto table_ready;
+    }
     VkWriteDescriptorSet w[SET0_BINDINGS + 1]; uint32_t nwr = 0;
     if (poolmask && NP && NS) {   // Only statically used bindings need descriptors; never update a set after recording it.
         VkDescriptorImageInfo *d = ii + (size_t)TBL_SLOTS * (size_t)(N ? N : 1); uint32_t filled[POOL_TEX_SLOTS + 1] = {0}, skipped = 0, deferred = 0;
@@ -5147,6 +5473,7 @@ static VkDescriptorSet tbl_set(int st, vkshader_t *s, unsigned poolmask) {   // 
     }
     nwr += (uint32_t)pool_mark_write(set, &w[nwr]);   // (DM_VK_POOL_MARK: the marks binding of every set 0 built)
     if (nwr) vkUpdateDescriptorSets(V.dev, nwr, w, 0, NULL);
+table_ready:
     // A lazy upload or view/drop change during this fill invalidates the proof.
     // Keep the newly recorded descriptors, but publish no reusable overflow.
     if (overflow) tbl_overflow_save(set, poolmask, &overflow_before, overflow_logpos);
@@ -5556,7 +5883,7 @@ static int prepare_draw(int prim, int indexed) {
     // depth buffer begun in an earlier command buffer meets Adreno's stale LRZ (begin_pass). DM_VK_PASS_SPLIT_DEPTH=1 (live, A/B) splits those too, with begin_pass's
     // write-back of a depth texel (lrz_touch) before the second part. The pipeline, dynamic state, sets and buffers are bound again (vk_end_pass, g_cmd_gen); deferred
     // uniform updates stay deferred (the draws read their shadows), as at any cut. Only while vk_cmd_split can still begin a part: otherwise the pass would be cut for nothing
-    if (g_psplit > 0 && g_x_cbdraws > 0 && S.pass_open == 1 && g_pass_draws >= pass_split_target() && (uint64_t)g_cb_draws >= part_pace(pass_split_target()) && !S.rast_discard && (!S.daspect || g_psplit_depth)) {
+    if (S.pass_open == 1 && pass_split_due((uint64_t)g_cb_draws) && !S.rast_discard && (!S.daspect || g_psplit_depth)) {
         if (vk_cmd_parts_left() > 0) { { static int n; if (n++ < 3) VKLOG("pass split: pass %d (%ux%u) after %llu draws, depth %d", g_sub_pass - 1, S.pass_w, S.pass_h, (unsigned long long)g_pass_draws, S.dfmt); }
             vk_end_pass(); g_psplit_now = 1; } else vk_cmd_split_refused(1); }
     else if (g_psplit > 0 && S.pass_open == 1 && g_pass_draws == (uint64_t)g_psplit && S.daspect && !g_psplit_depth) { static int n; if (n++ < 3) VKLOG("pass split: pass %d (%ux%u) has depth (format %d): not split", g_sub_pass - 1, S.pass_w, S.pass_h, S.dfmt); }
@@ -5578,7 +5905,7 @@ static int prepare_draw(int prim, int indexed) {
         g_fstorage_attempted = 1;
         if (fd_storage_plan_make(&storage_plan)) {
             if (g_fast_storage == 1 && g_fd_mode == 1) {
-                fd_storage_apply(cb, &storage_plan); k = g_fd.k; fd_fast = 1; g_var_now = 0;
+                fd_storage_apply(cb, &storage_plan); if (storage_plan.lo >= 0) xubo_sent_invalidate(); k = g_fd.k; fd_fast = 1; g_var_now = 0;
                 g_vkst.draws++; if (++g_pass_draws > g_vkst.max_pass_draws) g_vkst.max_pass_draws = g_pass_draws;
                 xubo_send(cb, 0); goto fd_vb;
             }
@@ -5608,7 +5935,7 @@ static int prepare_draw(int prim, int indexed) {
     g_var_now = var;
     VkDescriptorSet sets[VK_NSETS] = {0}, tbl = VK_NULL_HANDLE;
     uint32_t dofs[VK_NSETS][96], ndofs = 0, dall[3 * 96];
-    uint64_t t1d = tick();
+    uint64_t t1d = tick(), tx0 = g_prof_on ? g_prof_ns[1] : 0;
     vkshader_t *ts = NULL; int tst = 0; unsigned poolmask = 0;
     int saved_no_memo = g_x_nosetmemo;
     if (storage_check) { g_x_nosetmemo = 1; g_fstorage_collecting = 1; memset(g_fstorage_verify_hash, 0, sizeof g_fstorage_verify_hash); }
@@ -5637,7 +5964,7 @@ static int prepare_draw(int prim, int indexed) {
         } else g_order_kept++;
     }
     g_pass_wmem |= shader_wmem(S.sh[0]) | shader_wmem(k.raster_discard ? NULL : S.sh[1]) | shader_wmem(S.sh[2]);
-    uint64_t tdesc = tick() - t1d; g_vkst.ns_desc += tdesc; if (g_prof_on) g_prof_ns[5] += tdesc;
+    uint64_t tdesc = tick() - t1d; g_vkst.ns_desc += tdesc; if (g_prof_on) { g_prof_ns[5] += tdesc; nested_tex += g_prof_ns[1] - tx0; }
     if (g_tracing) {
         VKLOG("  pipeline: topology %u restart %u discard %u cull %u front %u mode %u clamp %u bias %u; depth test %u write %u func %u stencil %u; attributes %u bindings %u; colour %u (format %u) samples %u a2c %u; blend enable %#x logic %u/%u; fragment depth variant %u (depth written by a shader at present %llu, now %llu)",
               k.topo, k.restart, k.raster_discard, k.cull, k.front, k.mode, k.depth_clamp, k.bias_en, k.dt, k.dw, k.df, k.st, k.nattr, k.nbind, k.ncol, k.cfmt[0], k.samples, k.a2c, k.blend_en, k.logic_en, k.logic_op,
@@ -5716,6 +6043,7 @@ static int prepare_draw(int prim, int indexed) {
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, (uint32_t)(nsets - 1), sets + 1, ndofs, dall);
             g_bc.lay = layout; g_bc.nsets = (uint32_t)nsets; g_bc.ndofs = ndofs; memcpy(g_bc.sets, sets, sizeof *sets * (size_t)nsets); memcpy(g_bc.dofs, dall, sizeof *dall * ndofs); } }
     if (tbl && !(dbg_draw() & 4) && (g_bc.tbl != tbl || g_bc.gen != g_cmd_gen)) { vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &tbl, 0, NULL); g_bc.tbl = tbl; g_tbl_binds++; pool_mark_bound(); }   // the texture table: set 0, kept across pipelines (every graphics layout's set 0 is vk_tbl_dsl)
+    xubo_sent_invalidate();
     if (V.tu_x_ubos && !(dbg_draw() & 4)) xubo_send(cb, k.raster_discard);   // after the sets: the driver writes into the bound sets' dynamic descriptors
     if (storage_check) fd_storage_verify(&storage_plan, p, &k, nsets, sets, tbl, ndofs, dall);
     if (g_fd_mode) { uint32_t vk_pool_gen(void);
@@ -6444,7 +6772,6 @@ void mtl_nat_vbuf(const void *cmd, int index, uint64_t addr, uint64_t size) {
     if ((unsigned)index >= 16) return;
     r->vb[index].a = addr; r->vb[index].n = size; r->vb_dirty |= 1u << index;
 }
-void mtl_nat_prog(const void *cmd, const void *prog, int stages) { (void)cmd; (void)prog; (void)stages; }   // (record time needs no program: see above)
 static uint32_t nat_draw_(nat_rec *r, const uint32_t ud[3], uint32_t vd, int indexed, int prim, int itype, uint32_t count, uint32_t instances, uint32_t first, int32_t base_vertex, uint32_t base_instance, uint64_t ibuf, uint32_t *w, uint32_t cap, int *why);
 // the bound values words written from ud / vd stand for (r's values, as the encoder read them)
 static uint32_t nat_checks(const nat_rec *r, const uint32_t ud[3], uint32_t vd, nat_chk *ck) {
@@ -6714,8 +7041,14 @@ static void indirect_queue(VkCommandBuffer cb, const indirect_source *src) {
     if (!(++draws & 0x3ffff)) VKLOG("indirect lane %llu draws", (unsigned long long)draws);
 }
 static int lane_quiet(void) {
-    return !dbg_draw() && !g_bis_on && g_bis_trace < 0 && !g_oi_vs && !g_oi_gs && !g_noatt_open && !g_pd_draw_mode && !g_pd_state && !g_pd_journal && pass_dump_fs_mode() != 1 && !g_ubolog_key &&
-           !g_mrt_active && !g_tf_on && !g_light_diag_pending && g_x_tracepass < 0 && !g_x_nogs && !g_x_nskipvs && !atomic_load_explicit(&g_x_nskipfs, memory_order_relaxed) && !g_order_pending && !g_order_check && !g_tracing;
+    static uint64_t q_ep; static int q_env;
+    if (q_ep != g_set_epoch) {
+        q_ep = g_set_epoch;
+        q_env = !dbg_draw() && !g_bis_on && g_bis_trace < 0 && !g_oi_vs && !g_oi_gs && !g_pd_draw_mode && !g_pd_state && !g_pd_journal &&
+                pass_dump_fs_mode() != 1 && !g_ubolog_key && !g_light_diag_pending && g_x_tracepass < 0 && !g_x_nogs && !g_x_nskipvs &&
+                !atomic_load_explicit(&g_x_nskipfs, memory_order_relaxed);
+    }
+    return q_env && !g_noatt_open && !g_mrt_active && !g_tf_on && !g_order_pending && !g_order_check && !g_tracing;
 }
 static int lane_draw(int prim, int indexed, uint32_t count, uint32_t instances, uint32_t first, int32_t base_vertex, uint32_t binst, uint64_t ibuf, int itype, uint64_t indirect) {
     void vk_dq_call(VkCommandBuffer, void (*)(VkCommandBuffer, const void *), const void *, uint32_t); uint32_t vk_pool_gen(void);
@@ -6733,7 +7066,7 @@ static int lane_draw(int prim, int indexed, uint32_t count, uint32_t instances, 
     uint32_t inst = instances ? instances : 1;
     if (count > (1u << 20) || inst > (1u << 16) || (indexed && itype != 1 && itype != 2)) return 0;   // (the unusual ones the full way logs or converts)
     // the draw at which the pass would be split or the command buffer cut (prepare_draw, DM_VK_PASS_SPLIT): the full way's
-    if (g_psplit > 0 && g_x_cbdraws > 0 && g_pass_draws >= pass_split_target() && (uint64_t)g_cb_draws + 1 >= part_pace(pass_split_target()) && (!S.daspect || g_psplit_depth) && vk_cmd_parts_left() > 0) return 0;   // (no part left to begin: the full way would not split either, and every later draw of the frame would be refused here)
+    if (pass_split_due((uint64_t)g_cb_draws + 1) && (!S.daspect || g_psplit_depth) && vk_cmd_parts_left() > 0) return 0;   // (no part left to begin: the full way would not split either, and every later draw of the frame would be refused here)
     uint32_t binst0 = g_draw_binst; g_draw_binst = binst;
     int same = fd_same(prim, indexed, 0); fd_storage_plan storage_plan;
     if (!same || (same == 2 && g_fast_storage != 1)) { g_draw_binst = binst0; return 0; }
@@ -6758,15 +7091,24 @@ static int lane_draw(int prim, int indexed, uint32_t count, uint32_t instances, 
         g_nat_refused++;   // (the program reads the driver's vertex parameters, or state waits: the driver's own draw below)
     }
     xdraw_t x; x.size = (uint32_t)sizeof x; x.n_vb = 0; x.indexed = (uint32_t)indexed; x.ib = VK_NULL_HANDLE; x.ib_off = 0; x.index_type = 0;
-    if (indexed) { uint32_t isz = itype == 1 ? 2 : 4; vk_pool_tag = "index";
-        vkpool_t *ip = vk_pool_peek(ibuf, 1); if (!ip || (ibuf + (uint64_t)count * isz > ip->hi && ip->hi < ip->end)) { g_draw_binst = binst0; return 0; }   // (outside the pools, or into the pool's next chunk: the full way reports or copies)
-        // A backed peek already resolved this address. Keep lazy backing after the chunk check.
-        if (ip->backed) { x.ib = ip->buf; x.ib_off = ibuf - ip->lo + ip->boff; }
-        else if (!vk_buf_at(ibuf, 1, &x.ib, &x.ib_off)) { g_draw_binst = binst0; return 0; }
+    uint32_t vg = vk_pool_gen() + 1;
+    if (indexed) { uint32_t isz = itype == 1 ? 2 : 4;
+        static struct { uint64_t lo, hi; uint32_t g; VkBuffer buf; VkDeviceSize boff; } lib;
+        uint64_t iend = ibuf + (uint64_t)count * isz;
+        if (lib.g == vg && ibuf >= lib.lo && iend <= lib.hi && iend >= ibuf) {
+            x.ib = lib.buf; x.ib_off = ibuf - lib.lo + lib.boff;
+        } else {
+            vk_pool_tag = "index";
+            vkpool_t *ip = vk_pool_peek(ibuf, 1); if (!ip || (iend > ip->hi && ip->hi < ip->end)) { g_draw_binst = binst0; return 0; }   // (outside the pools, or into the pool's next chunk: the full way reports or copies)
+            // A backed peek already resolved this address. Keep lazy backing after the chunk check.
+            if (ip->backed) { x.ib = ip->buf; x.ib_off = ibuf - ip->lo + ip->boff;
+                lib.lo = ip->lo; lib.hi = ip->hi; lib.buf = ip->buf; lib.boff = ip->boff; lib.g = vg; }
+            else if (!vk_buf_at(ibuf, 1, &x.ib, &x.ib_off)) { g_draw_binst = binst0; return 0; }
+        }
         if (x.ib_off % isz) { g_draw_binst = binst0; return 0; }
         x.index_type = (uint32_t)(itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32); }
     // the vertex buffers of the pipeline's bindings (binding 16, the zero buffer, stays as the full way bound it): only the ones that moved
-    static struct { uint64_t a, n; uint32_t g, ok; VkBuffer buf; VkDeviceSize off; } lv[16]; uint32_t vg = vk_pool_gen() + 1;
+    static struct { uint64_t a, n; uint32_t g, ok; VkBuffer buf; VkDeviceSize off; } lv[16];
     for (uint32_t i = 0; i < g_fd.k.nbind; i++) { uint32_t bn = g_fd.k.bind[i].binding; if (bn >= 16) continue;
         VkBuffer buf; VkDeviceSize off;
         if (lv[bn].ok && lv[bn].g == vg && lv[bn].a == S.vbuf[bn].address && lv[bn].n == (uint64_t)S.vbuf[bn].size) { buf = lv[bn].buf; off = lv[bn].off; }
@@ -6786,23 +7128,25 @@ static int lane_draw(int prim, int indexed, uint32_t count, uint32_t instances, 
     // Resolve UBOs before admitting a table draw: lazy backing may change the
     // pool identity, and any such change must run canonical table preparation.
     int table_draw = g_fd.tbl != VK_NULL_HANDLE;
+    int rebind_sets = same == 2 && storage_plan.lo >= 0;
     if (table_draw) {
-        g_var_now = 0; x.n_sets = (uint32_t)xubo_sets(0, x.u);
+        g_var_now = 0; x.n_sets = (uint32_t)xubo_sets_impl(0, x.u, !rebind_sets, 0);
         enum table_reuse_reason reason = fd_table_reuse_reason();
         if (reason != TFR_OK) { g_table_recheck++; g_table_refused[reason]++; g_draw_binst = binst0; return 0; }
     }
     // from here the draw is made
     VkCommandBuffer cb = vk_cmd();
-    if (same == 2) fd_storage_apply(cb, &storage_plan);
-    if (!table_draw) { g_var_now = 0; x.n_sets = (uint32_t)xubo_sets(0, x.u); }
+    if (same == 2) { fd_storage_apply(cb, &storage_plan); if (rebind_sets) xubo_sent_invalidate(); }
+    if (!table_draw) { g_var_now = 0; x.n_sets = (uint32_t)xubo_sets_impl(0, x.u, !rebind_sets, 1); }
+    else xubo_sent_commit(0);
     for (uint32_t i = 0; i < x.n_vb; i++) { g_bc.vb[x.vb[i].binding] = x.vb[i].buf; g_bc.vo[x.vb[i].binding] = x.vb[i].off; }
-    int reuse_index = indirect && g_bc.ib == x.ib && g_bc.io == x.ib_off && g_bc.it == (VkIndexType)x.index_type;
+    int reuse_index = indexed && g_bc.gen == g_cmd_gen && g_bc.ib == x.ib && g_bc.io == x.ib_off && g_bc.it == (VkIndexType)x.index_type;
     if (indexed) { g_bc.ib = x.ib; g_bc.io = x.ib_off; g_bc.it = (VkIndexType)x.index_type; }
     x.count = count; x.instances = inst; x.first = first; x.vertex_offset = base_vertex; x.first_instance = binst;
     g_cb_draws++; g_draw_i++; g_vkst.draws++; if (++g_pass_draws > g_vkst.max_pass_draws) g_vkst.max_pass_draws = g_pass_draws;
     if (!occ_done) vk_occ_draw();
+    if (reuse_index) x.ib = VK_NULL_HANDLE;
     if (indirect) {
-        if (reuse_index) x.ib = VK_NULL_HANDLE;
         indirect_queue(cb, &src);
     } else if (!g_xdraw_pack || !xdraw_queue(cb, &x))
         vk_dq_call(cb, xdraw_call, &x, (uint32_t)sizeof x);
@@ -6989,7 +7333,12 @@ static int compute_warm_keys(uint64_t *keys, int max, int *late_from) {
       const char *ma = getenv("DM_VK_COMPUTE_MET_AHEAD");
       if (n > cap && (g_cw_warmup || (ma && atoi(ma)))) {   // the ones met in play that the bundle has, not skipped
           static uint64_t met[4096]; pthread_mutex_lock(&g_cmet_mu); int nm = cmet_load(met, 4096); pthread_mutex_unlock(&g_cmet_mu);
-          int mlim = g_cw_warmup ? max : cap; int m = 0; for (int i = 0; i < nm && m < mlim; i++) { int in = 0; for (int j = 0; j < n && !in; j++) in = all[j] == met[i]; if (in && !skip_listed(met[i]) && !upscaler_kernel(met[i])) keys[m++] = met[i]; }
+          // all[] is only a prefix for a large bundle. Check each recorded key
+          // against the complete index, including its stage (the log also has mesh/task keys).
+          int vk_shader_stage(uint64_t key);
+          int mlim = g_cw_warmup ? max : cap, m = 0;
+          for (int i = 0; i < nm && m < mlim; i++)
+              if (vk_shader_stage(met[i]) == 5 && !skip_listed(met[i]) && !upscaler_kernel(met[i])) keys[m++] = met[i];
           VKLOG("compute pipelines made ahead: %d met in play (of %d listed; the bundle has %d%s compute shaders, over DM_VK_COMPUTE_WARM_MAX %d)", m, nm, n, n == 4096 ? " or more" : "", cap);
           *late_from = m; return m; }
       if (n > cap) { VKLOG("compute pipelines made ahead: none, the bundle has %d%s compute shaders (more than %d, DM_VK_COMPUTE_WARM_MAX)", n, n == 4096 ? " or more" : "", cap); *late_from = 0; return -1; } }
@@ -8729,8 +9078,8 @@ static void exec_ops(const uint8_t *p, const uint8_t *end) {
         case OP_BIND_VATTR: { const p_bind_vattr *v = (const p_bind_vattr *)a; memset(S.vattr, 0, sizeof S.vattr); for (int i = 0; i < v->n && i < 16; i++) S.vattr[v->first + i] = v->st[i]; break; }
         case OP_BIND_VSTREAM: { const p_bind_vstream *v = (const p_bind_vstream *)a; for (int i = 0; i < v->n && v->first + i < 16; i++) S.vstream[v->first + i] = v->st[i]; break; }
         case OP_BIND_VBUF: case OP_BIND_VBUF1: { p_bind_vbuf t1; const p_bind_vbuf *v = vbuf_rec(h.op, a, &t1); g_nat_binds += v->n > 0 ? (uint32_t)v->n : 0; for (int i = 0; i < v->n && v->first + i < 16; i++) { S.vbuf[v->first + i] = v->r[i]; if (V.nat_on) vk_nat_bind(&g_nat_actual, 1, 0, (unsigned)(v->first + i), v->r[i].address, (uint64_t)v->r[i].size); } break; }   // VBUF1: upstream's 24-byte one-buffer record
-        case OP_BIND_UBO: case OP_BIND_UBO_SMALL: { g_state_gen--; g_nat_binds++;   /* (not a state change for the draw runs: counted back) */ p_bind_buf t1; const p_bind_buf *b = bind_buf_rec(h.op, a, &t1); if (V.nat_on) vk_nat_bind(&g_nat_actual, 0, (unsigned)b->stage, (unsigned)b->index, b->addr, (uint64_t)b->size); if (b->stage >= 0 && b->stage < 6 && b->index >= 0 && b->index < 16 && memcmp(&S.ubo[b->stage][b->index], b, sizeof *b)) { S.ubo[b->stage][b->index] = *b; g_ubo_gen[b->stage]++; } break; }
-        case OP_BIND_SSBO: { const p_bind_buf *b = (const p_bind_buf *)a; if (b->stage >= 0 && b->stage < 6 && b->index >= 0 && b->index < 16 && memcmp(&S.ssbo[b->stage][b->index], b, sizeof *b)) { S.ssbo[b->stage][b->index] = *b; g_ssbo_gen[b->stage]++; } break; }
+        case OP_BIND_UBO: case OP_BIND_UBO_SMALL: { g_state_gen--; g_nat_binds++;   /* (not a state change for the draw runs: counted back) */ p_bind_buf t1; const p_bind_buf *b = bind_buf_rec(h.op, a, &t1); if (V.nat_on) vk_nat_bind(&g_nat_actual, 0, (unsigned)b->stage, (unsigned)b->index, b->addr, (uint64_t)b->size); if ((unsigned)b->stage < 6 && (unsigned)b->index < 16) { p_bind_buf *u = &S.ubo[b->stage][b->index]; if (u->addr != b->addr || u->size != b->size) { *u = *b; g_ubo_gen[b->stage]++; } } break; }
+        case OP_BIND_SSBO: { const p_bind_buf *b = (const p_bind_buf *)a; if ((unsigned)b->stage < 6 && (unsigned)b->index < 16) { p_bind_buf *u = &S.ssbo[b->stage][b->index]; if (u->addr != b->addr || u->size != b->size) { *u = *b; g_ssbo_gen[b->stage]++; } } break; }
         case OP_BIND_TEX: case OP_BIND_SAMP: case OP_BIND_IMG: case OP_BIND_TEX1: bind_handles_rec(h.op, a); break;
         case OP_STENCIL: { const p_stencil *s = (const p_stencil *)a;
             for (int f = 0; f < 2; f++) if (s->face & (1 << f)) { if (s->which == 0) S.smask[f] = s->value_mask; else if (s->which == 1) S.swmask[f] = s->mask; else S.sref[f] = s->ref; }
@@ -8881,10 +9230,10 @@ static void exec_ops(const uint8_t *p, const uint8_t *end) {
 // DM_VK_TS_GROUP=<W>x<H>:<fmt0>:<fmt1>:<n>[:<present>] (start-up, diagnostic): GPU timestamps (bottom of pipe: each marks when the work before it is done)
 // in every pass of one present (the first at or after <present>, default 4500) whose size and first two colour formats match: at the pass's start, before every
 // n-th of its draws and at its end. Logged once the GPU has run them: each pass's draws and time, and for passes of 100 draws or more each group's time with its
-// first draw's vertex and fragment shader keys.
+// first draw's vertex and fragment shader keys. Mixed groups changed either key at least once.
 enum { TSG_MAX = 4096 };
 static struct { int on, active, done, logged, reset, started; char spec[48]; int n; unsigned long long from, frame; VkQueryPool pool; int nts; uint32_t ndraw, npass;
-                uint8_t kind[TSG_MAX]; uint16_t pass[TSG_MAX]; uint64_t vs[TSG_MAX], fs[TSG_MAX]; uint32_t draw[TSG_MAX]; } g_tsg;
+                uint8_t kind[TSG_MAX], mixed[TSG_MAX]; uint16_t pass[TSG_MAX]; uint64_t vs[TSG_MAX], fs[TSG_MAX]; uint32_t draw[TSG_MAX]; } g_tsg;
 static void tsg_init(void) {
     if (g_tsg.on) return; g_tsg.on = -1; const char *e = getenv("DM_VK_TS_GROUP"); if (!e || !*e) return;
     unsigned w, h; int f0, f1, n; unsigned long long from = 4500; int k = sscanf(e, "%ux%u:%d:%d:%d:%llu", &w, &h, &f0, &f1, &n, &from); if (k < 5 || n < 1) return;
@@ -8907,7 +9256,14 @@ void vk_tsg_begin(void) {   // begin_pass, the pass open
 }
 void vk_tsg_draw(void) {   // vk_occ_draw: before each draw command
     if (!g_tsg.active) return;
-    if (g_tsg.ndraw % (uint32_t)g_tsg.n == 0) tsg_ts(1);
+    if (g_tsg.ndraw % (uint32_t)g_tsg.n == 0) {
+        tsg_ts(1);
+    } else if (g_tsg.nts > 0 && g_tsg.nts < TSG_MAX) {
+        int j = g_tsg.nts - 1;
+        if ((S.sh[0] ? S.sh[0]->key : 0) != g_tsg.vs[j] ||
+            (S.sh[1] ? S.sh[1]->key : 0) != g_tsg.fs[j])
+            g_tsg.mixed[j] = 1;
+    }
     g_tsg.ndraw++;
 }
 void vk_tsg_end(void) { if (!g_tsg.active) return; tsg_ts(2); g_tsg.active = 0; g_tsg.npass++; }   // vk_end_pass, before the pass ends
@@ -8927,8 +9283,8 @@ void vk_tsg_poll(void) {   // x_read: no pass open
         int e = i + 1; while (e < g_tsg.nts && g_tsg.kind[e] != 2) e++; if (e >= g_tsg.nts) break;
         uint32_t nd = g_tsg.draw[e]; double prev = i > 0 ? TSG_US(i - 1, i) : -1;
         VKLOG("ts pass %u: %u draws, %.1f us (since the previous timestamp %.1f us)", g_tsg.pass[i], nd, TSG_US(i, e), prev);
-        if (nd >= 100) for (int j = i + 1; j < e; j++) VKLOG("ts draw %u.%u: %.1f us (VS %016llx FS %016llx)", g_tsg.pass[i], g_tsg.draw[j], TSG_US(j, j + 1),
-                                                         (unsigned long long)g_tsg.vs[j], (unsigned long long)g_tsg.fs[j]);
+        if (nd >= 100) for (int j = i + 1; j < e; j++) VKLOG("ts draw %u.%u: %.1f us (VS %016llx FS %016llx) %s", g_tsg.pass[i], g_tsg.draw[j], TSG_US(j, j + 1),
+                                                         (unsigned long long)g_tsg.vs[j], (unsigned long long)g_tsg.fs[j], g_tsg.mixed[j] ? "mixed" : "same");
     }
     #undef TSG_US
 }
