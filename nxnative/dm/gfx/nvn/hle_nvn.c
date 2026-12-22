@@ -1342,8 +1342,8 @@ static void ctl_push(cmd_t *o, uint64_t e) {
 }
 static void ctl_flush(cmd_t *o) { if (o->ctl_q[1]) { ctl_put(o, o->ctl_q[0]); o->ctl_q[0] = o->ctl_q[1]; o->ctl_q[1] = 0; } }
 static void ctl_chunk_close(cmd_t *o) {
-    if (o->chunk && o->cur > o->chunk) ctl_push(o, ctl_e(CTL_CHUNK, o->chunk, (uint64_t)(o->cur - o->chunk)));
-    o->chunk = NULL;
+    if (o->chunk && o->cur > o->chunk) ctl_push(o, ctl_e(o->chunk_snap ? CTL_CHUNK_SNAP : CTL_CHUNK, o->chunk, (uint64_t)(o->cur - o->chunk)));
+    o->chunk = NULL; o->chunk_snap = 0;
 }
 NVN(nvnCommandBufferAddControlMemory, void, NVNcommandBuffer *c, void *m, size_t n) { ctl_set(CB(c), m, n); }
 // Get space for one record; if not enough, call back into the game per the NVN convention to add command memory. The record joins the recording's open piece of the control list
@@ -1365,8 +1365,8 @@ static uint8_t *cmd_alloc(cmd_t *o, uint32_t size) {
     uint8_t *p = o->cur; o->cur += size; o->used += size; put_hdr(p, 0, size);
     if (o->recording == 2) { o->begin = p; o->recording = 1; }
     if (o->recording) {
-        if (o->chunk && (uint64_t)(o->cur - o->chunk) > CTL_CHUNK_MAX) { if (p > o->chunk) ctl_push(o, ctl_e(CTL_CHUNK, o->chunk, (uint64_t)(p - o->chunk))); o->chunk = NULL; }
-        if (size > CTL_CHUNK_MAX) ctl_push(o, ctl_e(CTL_CHUNK, p, CTL_ONE));   // a record longer than a piece can say gets an entry of its own
+        if (o->chunk && (uint64_t)(o->cur - o->chunk) > CTL_CHUNK_MAX) { if (p > o->chunk) ctl_push(o, ctl_e(o->chunk_snap ? CTL_CHUNK_SNAP : CTL_CHUNK, o->chunk, (uint64_t)(p - o->chunk))); o->chunk = NULL; o->chunk_snap = 0; }
+        if (size > CTL_CHUNK_MAX) { ctl_push(o, ctl_e(CTL_CHUNK_SNAP, p, CTL_ONE)); o->chunk_snap = 0; }   // a record longer than a piece can say gets an entry of its own
         else if (!o->chunk) o->chunk = p;
         ctl_flush(o);
     }
@@ -1458,7 +1458,7 @@ static int ctl_next(ctl_iter *it, uint64_t *out) {
     for (int links = 0; !it->done && links < 1024; links++) {
         uint64_t v; memcpy(&v, it->e, 8);
         if (ctl_kind(v) == CTL_LINK) { it->e = ctl_addr(v); continue; }
-        if (ctl_kind(v) != CTL_CHUNK) { LOG("[RED] NVN command list: control entry %#llx at %p is no piece", (unsigned long long)v, (const void *)it->e); it->done = 1; return 0; }
+        if (!ctl_is_chunk(ctl_kind(v))) { LOG("[RED] NVN command list: control entry %#llx at %p is no piece", (unsigned long long)v, (const void *)it->e); it->done = 1; return 0; }
         it->e += 8; it->done = !!(v & CTL_LAST); *out = v & ~CTL_LAST; return 1;
     }
     if (!it->done) { LOG("[RED] NVN command list: more than 1024 links in a row at %p", (const void *)it->e); it->done = 1; }
@@ -1476,8 +1476,10 @@ NVN(nvnCommandBufferCallCommands, void, NVNcommandBuffer *c, int n, const NVNcom
     cmd_t *o = CB(c);
     if (!o->recording) { LOG("[RED] CallCommands outside a recording"); return; }
 #ifdef __ANDROID__
-    nat_flush(c);
-    if (!nvn_cmd_artifacts_enabled()) mtl_nat_begin(c);   // (the called commands draw and bind in between: this recording's next draw has no packets of its own)
+    if (V_nat_rec()) {
+        nat_flush(c);
+        if (!nvn_cmd_artifacts_enabled()) mtl_nat_begin(c);   // (the called commands draw and bind in between: this recording's next draw has no packets of its own)
+    }
 #endif
     for (int i = 0; i < n; i++) {
         if (!ctl_handle_ok(h[i])) continue;
@@ -1569,11 +1571,24 @@ NVN(nvnCommandBufferUpdateUniformBuffer, void, NVNcommandBuffer *c, NVNbufferAdd
 }
 
 // ---------- Render commands: parameters are recorded into command memory in the payload format of nvn_obj.h; for replay see nvn_mtl.m ----------
+static inline void *rec_raw(NVNcommandBuffer *c, uint32_t op, size_t payload) {
+    uint32_t sz = (uint32_t)((8 + payload + 7) & ~(size_t)7);
+    cmd_t *o = CB(c);
+    if (__builtin_expect(o->recording == 1 && o->cur && (size_t)(o->end - o->cur) >= sz &&
+                         o->chunk && (size_t)(o->cur - o->chunk) + sz <= CTL_CHUNK_MAX &&
+                         !o->ctl_q[1] && !o->native_builder && !g_cs.on, 1)) {
+        uint8_t *p = o->cur; o->cur += sz; o->used += sz;
+        op_hdr h = {op, sz}; memcpy(p, &h, 8);
+        return p + 8;
+    }
+    uint8_t *p = cmd_alloc(o, sz); put_hdr(p, op, sz);
+    return p + 8;
+}
 static void *rec(NVNcommandBuffer *c, uint32_t op, size_t payload) {
     uint32_t sz = (uint32_t)((8 + payload + 7) & ~(size_t)7);
-    uint8_t *p = cmd_alloc(CB(c), sz); put_hdr(p, op, sz);
-    memset(p + 8, 0, sz - 8);
-    return p + 8;
+    uint8_t *p = (uint8_t *)rec_raw(c, op, payload);
+    memset(p, 0, sz - 8);
+    return p;
 }
 #define REC(c, OP, T) ((T *)rec((c), (OP), sizeof(T)))
 // Binding records with arrays are allocated by the actual count: prefix fields + n elements (the replay side reads only the first n). Previously they were recorded at fixed length for the maximum count (bind vertex buffers 272 bytes, bind textures / samplers 280 bytes,
@@ -1713,7 +1728,7 @@ static void copy_view(view_t *dst, uint8_t *has, const NVNtextureView *v) { *has
 // Records with textures snapshot the texture objects (0x80 bytes each, after the record struct) and replay reads the snapshots: an NVN command no longer depends on the API object once recorded, and the game may finalize, free or reuse it before submitting.
 // Unity (Engage) does so when it changes scenes; only the object pointer used to be recorded, and replay read other data (a texture 1869367126 high, a Metal assertion abort).
 #define SNAP_OFF(T) ((sizeof(T) + 7) & ~(size_t)7)
-#define REC_SNAP(c, OP, T, K) ((T *)rec((c), (OP), SNAP_OFF(T) + (size_t)(K) * sizeof(tex_t)))
+#define REC_SNAP(c, OP, T, K) (CB(c)->chunk_snap = 1, (T *)rec((c), (OP), SNAP_OFF(T) + (size_t)(K) * sizeof(tex_t)))
 static const tex_t *tex_snap(void *rec_, size_t off, int k, const NVNtexture *t, uint64_t ra) {
     if (!t) return NULL;
     tex_t *s = (tex_t *)((uint8_t *)rec_ + off) + k;
@@ -1835,9 +1850,9 @@ NVN(nvnCommandBufferBindUniformBuffer, void, NVNcommandBuffer *c, NVNshaderStage
 #endif
     NVNbufferRange r = {a, n}; if (rec_ubo(c, st, i, 1, &r)) return;
     if ((unsigned)st < 6 && (unsigned)i < 16 && n <= UINT32_MAX) {
-        *REC(c, OP_BIND_UBO_SMALL, p_bind_ubo_small) = (p_bind_ubo_small){(uint16_t)st, (uint16_t)i, (uint32_t)n, a}; return;
+        *(p_bind_ubo_small *)rec_raw(c, OP_BIND_UBO_SMALL, sizeof(p_bind_ubo_small)) = (p_bind_ubo_small){(uint16_t)st, (uint16_t)i, (uint32_t)n, a}; return;
     }
-    *REC(c, OP_BIND_UBO, p_bind_buf) = (p_bind_buf){st, i, a, n};
+    *(p_bind_buf *)rec_raw(c, OP_BIND_UBO, sizeof(p_bind_buf)) = (p_bind_buf){st, i, a, n};
 }
 // Several uniform or storage buffer bindings in one compact record (OPC_BUFS), when each fits its canonical record's compact form
 static int rec_bufs(NVNcommandBuffer *c, uint32_t op, int st, int first, int n, const NVNbufferRange *rg, int slots) {
@@ -1981,7 +1996,7 @@ NVN(nvnCommandBufferSetTexturePool, void, NVNcommandBuffer *c, const NVNtextureP
 NVN(nvnCommandBufferSetSamplerPool, void, NVNcommandBuffer *c, const NVNsamplerPool *p) { REC(c, OP_SET_SAMP_POOL, p_set_pool)->pool = (const dpool_t *)p; CB(c)->samp_base = dpool_base(g_spb, g_nspb, p); }
 
 // A buffer <-> texture copy: the record, its texture snapshot, and the command buffer's copy strides after them when one is set (p_copy_strides in nvn_obj.h)
-static p_copy_b2t *rec_copy(NVNcommandBuffer *c, uint32_t op) {
+static p_copy_b2t *rec_copy(NVNcommandBuffer *c, uint32_t op) { CB(c)->chunk_snap = 1;
     const cmd_t *o = CB(c); int st = o->copy_row || o->copy_image;
     p_copy_b2t *r = (p_copy_b2t *)rec(c, op, COPY_STRIDES_OFF + (st ? sizeof(p_copy_strides) : 0));
     if (st) { p_copy_strides cs = { o->copy_row, o->copy_image }; memcpy((uint8_t *)r + COPY_STRIDES_OFF, &cs, sizeof cs); }
@@ -2181,6 +2196,58 @@ static pthread_mutex_t g_job_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond
 static int nvn_async(void) { static int env_on = -1; if (env_on < 0) { const char *e = getenv("DM_NVN_ASYNC"); env_on = e && atoi(e); } return env_on && !nvn_logical_queues_on(); }   // (the logical queues replay on their own worker)
 static void submit_now(NVNqueue *q, int n, const NVNcommandHandle *h, uint64_t frame, int artifacts);
 __attribute__((weak)) void dm_perf_replay_work(uint64_t frame, uint64_t begin, uint64_t end) { (void)frame; (void)begin; (void)end; }
+typedef struct { size_t cap; size_t pad; } sub_buf_hdr;
+enum { SUB_POOL_MAX = 16, SUB_POOL_CAP_MAX = 8u << 20 };
+static pthread_mutex_t g_sub_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static sub_buf_hdr *g_sub_pool[SUB_POOL_MAX];
+static int g_sub_pool_n;
+static _Atomic size_t g_sub_last_cap;
+
+static uint8_t *sub_buf_alloc(size_t min_cap, size_t *out_cap) {
+    sub_buf_hdr *h = NULL;
+    pthread_mutex_lock(&g_sub_pool_mu);
+    if (g_sub_pool_n > 0) {
+        int best = g_sub_pool_n - 1;
+        for (int i = g_sub_pool_n - 1; i >= 0; i--) {
+            if (g_sub_pool[i]->cap >= min_cap) { best = i; break; }
+        }
+        h = g_sub_pool[best];
+        g_sub_pool[best] = g_sub_pool[--g_sub_pool_n];
+    }
+    pthread_mutex_unlock(&g_sub_pool_mu);
+    if (!h) {
+        size_t cap = min_cap < 262144 ? 262144 : min_cap;
+        h = (sub_buf_hdr *)malloc(sizeof *h + cap);
+        if (!h) die("submission copy: out of memory (%zu bytes)", cap);
+        h->cap = cap; h->pad = 0;
+    } else if (h->cap < min_cap) {
+        size_t cap = min_cap;
+        sub_buf_hdr *nh = (sub_buf_hdr *)realloc(h, sizeof *nh + cap);
+        if (!nh) die("submission copy: out of memory (%zu bytes)", cap);
+        h = nh; h->cap = cap;
+    }
+    *out_cap = h->cap;
+    return (uint8_t *)(h + 1);
+}
+static uint8_t *sub_buf_grow(uint8_t *p, size_t need, size_t *cap) {
+    size_t nc = *cap ? *cap : 262144;
+    while (nc < need) nc *= 2;
+    sub_buf_hdr *h = ((sub_buf_hdr *)p) - 1;
+    sub_buf_hdr *nh = (sub_buf_hdr *)realloc(h, sizeof *nh + nc);
+    if (!nh) die("submission copy: out of memory (%zu bytes)", nc);
+    nh->cap = nc; *cap = nc;
+    return (uint8_t *)(nh + 1);
+}
+static void sub_buf_free(void *p) {
+    if (!p) return;
+    sub_buf_hdr *h = ((sub_buf_hdr *)p) - 1;
+    if (h->cap <= SUB_POOL_CAP_MAX) {
+        pthread_mutex_lock(&g_sub_pool_mu);
+        if (g_sub_pool_n < SUB_POOL_MAX) { g_sub_pool[g_sub_pool_n++] = h; pthread_mutex_unlock(&g_sub_pool_mu); return; }
+        pthread_mutex_unlock(&g_sub_pool_mu);
+    }
+    free(h);
+}
 static void *replay_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "nvn replay"); dm_perf_replay_thread();
     for (;;) {
@@ -2188,7 +2255,7 @@ static void *replay_main(void *arg) {
         nvn_job j = g_jobs[0]; uint64_t id = g_job_done + 1; pthread_mutex_unlock(&g_job_mu);
         __atomic_store_n(&g_replaying, id, __ATOMIC_RELAXED);
         if (j.kind == JOB_SUBMIT || j.kind == JOB_ARTIFACT) { uint64_t ts = now_ns(); submit_now(j.q, j.n, (const NVNcommandHandle *)j.h, j.frame, j.kind == JOB_ARTIFACT);
-            static nvn_job prev; if (prev.h) { for (int i = 0; i < prev.n; i++) free((void *)(uintptr_t)prev.h[i]); free(prev.h); }   // the copies (sub_copy) go one submission later
+            static nvn_job prev; if (prev.h) { for (int i = 0; i < prev.n; i++) sub_buf_free((void *)(uintptr_t)prev.h[i]); free(prev.h); }   // the copies (sub_copy) go one submission later
             if (j.kind == JOB_ARTIFACT) { for (int i = 0; i < j.n; i++) nvn_cmd_unref((const nvn_cmd_artifact *)(uintptr_t)j.h[i]); free(j.h); prev = (nvn_job){0}; }
             else prev = j; g_tl_enq = j.t_enq; g_tl_start = ts; g_tl_end = now_ns(); }
         else { gfx_enter();
@@ -2323,12 +2390,77 @@ static void sub_inplace(uint64_t h) {
     }
 }
 #endif
+static inline int op_has_tex_snap(uint32_t op) {
+    return op == OP_SET_RT || op == OP_COPY_B2T || op == OP_COPY_T2B ||
+           op == OP_CLEAR_TEX || op == OP_COPY_T2T || op == OP_DLSS;
+}
 static uint64_t g_flat_bytes;
 static uint64_t sub_copy(uint64_t h) {
-    size_t n = sub_flat(h, NULL, 0) + 8 + 65536;   // (room for record-time packets that appear between the two walks: sub_flat leaves out what does not fit)
-    uint8_t *c = malloc(n); if (!c) die("submission copy: out of memory (%zu bytes)", n);
-    size_t at = sub_flat(h, c, n - 8); op_hdr e = {OP_END, 8}; memcpy(c + at, &e, 8);
-    g_flat_bytes += n; return (uint64_t)(uintptr_t)c;
+#ifdef __ANDROID__
+    int nat = V_nat_rec();
+#else
+    int nat = 0;
+#endif
+    if (nat || g_rec_compact) {
+        size_t n = sub_flat(h, NULL, 0) + 8 + 65536, cap = 0;
+        uint8_t *c = sub_buf_alloc(n, &cap);
+        size_t at = sub_flat(h, c, cap - 8); op_hdr e = {OP_END, 8}; memcpy(c + at, &e, 8);
+        g_flat_bytes += at + 8; return (uint64_t)(uintptr_t)c;
+    }
+    size_t hint = atomic_load_explicit(&g_sub_last_cap, memory_order_relaxed);
+    size_t cap = 0, at = 0;
+    uint8_t *c = sub_buf_alloc(hint ? hint : 262144, &cap);
+    if (ctl_handle_ok(h)) {
+        ctl_iter it = { (const uint8_t *)(uintptr_t)h, 0 }; uint64_t v;
+        while (ctl_next(&it, &v)) {
+            const uint8_t *p = ctl_addr(v);
+            size_t clen = ctl_chunk_bytes(v);
+            if (ctl_kind(v) == CTL_CHUNK) {
+                if (clen) {
+                    if (at + clen + 8 > cap) c = sub_buf_grow(c, at + clen + 8, &cap);
+                    memcpy(c + at, p, clen); at += clen;
+                }
+                continue;
+            }
+            const uint8_t *pe = p + clen, *run = p;
+            int bad = 0;
+            while (p < pe) {
+                op_hdr hd; memcpy(&hd, p, sizeof hd);
+                if (hd.size < 8 || (hd.size & 7) || hd.size > (size_t)(pe - p)) {
+                    LOG("[RED] submission copy: a record of size %u (op %u) at %p: copied up to it", hd.size, hd.op, (const void *)p);
+                    bad = 1; break;
+                }
+                if (op_has_tex_snap(hd.op)) {
+                    size_t rlen = (size_t)(p - run);
+                    if (rlen) {
+                        if (at + rlen + 8 > cap) c = sub_buf_grow(c, at + rlen + 8, &cap);
+                        memcpy(c + at, run, rlen); at += rlen;
+                    }
+                    if (at + hd.size + 8 > cap) c = sub_buf_grow(c, at + hd.size + 8, &cap);
+                    uint8_t *d = c + at; memcpy(d, p, hd.size);
+                    for (uint32_t k = 8; k + 8 <= hd.size; k += 8) {
+                        uint64_t w; memcpy(&w, d + k, 8);
+                        if (w >= (uintptr_t)p && w < (uintptr_t)p + hd.size) { w += (uintptr_t)d - (uintptr_t)p; memcpy(d + k, &w, 8); }
+                    }
+                    at += hd.size; p += hd.size; run = p;
+                } else {
+                    p += hd.size;
+                }
+            }
+            size_t rlen = (size_t)(p - run);
+            if (rlen) {
+                if (at + rlen + 8 > cap) c = sub_buf_grow(c, at + rlen + 8, &cap);
+                memcpy(c + at, run, rlen); at += rlen;
+            }
+            if (bad) break;
+        }
+    }
+    if (at + 8 > cap) c = sub_buf_grow(c, at + 8, &cap);
+    op_hdr e = {OP_END, 8}; memcpy(c + at, &e, 8);
+    size_t want = (at + 8 + 65535) & ~(size_t)65535;
+    if (want > hint && want <= SUB_POOL_CAP_MAX) atomic_store_explicit(&g_sub_last_cap, want, memory_order_relaxed);
+    g_flat_bytes += at + 8;
+    return (uint64_t)(uintptr_t)c;
 }
 // Builds explicitly excluding the logical scheduler retain these physical-fence hooks:
 // a sync is fenced with a physical (or replay-job) fence, and an event signal from the CPU is a release-ordered store

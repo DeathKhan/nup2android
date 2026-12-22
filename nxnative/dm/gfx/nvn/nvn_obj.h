@@ -82,7 +82,7 @@ FITS(win_t, NVNwindow);
 // Command buffer: commands are written into the command memory given by the game (AddCommandMemory), and the list that strings a recording's pieces together into its control memory
 // (AddControlMemory), as in NVN; the handle is the address of that list (ctl_e below). When either runs out, the game is called back for more memory
 typedef struct {
-    uint32_t magic, recording;
+    uint32_t magic; uint16_t recording; uint8_t chunk_snap, _pad_rec;
     uint8_t *cur;                        // Write pointer of the current command memory segment
     uint64_t nvn_flag10;
                                          // +0x10 is left to the game: its inlined NVN header code writes byte 1 here after AddCommandMemory and before BeginRecording / CallCommands (an internal flag of real NVN; main+0x4da5c, main+0xb8dec etc.).
@@ -130,7 +130,8 @@ typedef struct { uint32_t op, size; } op_hdr;
 //   bits 63-62 kind: CTL_CHUNK records at addr, len bytes; CTL_LINK the list goes on at addr (its control memory ran out). Kinds 0 and 2 are never written.
 //   bit 61 CTL_LAST: the list ends after this entry (not on a LINK). bits 60-44 len / 8 (CTL_CHUNK: at most CTL_CHUNK_MAX bytes; CTL_ONE = one record, as long as its header says).
 //   bits 43-0 addr / 8 (every address is 8-aligned, below 2^47)
-enum { CTL_CHUNK = 1, CTL_LINK = 3 };
+enum { CTL_CHUNK = 1, CTL_CHUNK_SNAP = 2, CTL_LINK = 3 };
+static inline int ctl_is_chunk(unsigned k) { return k == CTL_CHUNK || k == CTL_CHUNK_SNAP; }
 #define CTL_LAST (UINT64_C(1) << 61)
 #define CTL_ONE (((UINT64_C(1) << 17) - 1) * 8)
 #define CTL_CHUNK_MAX (CTL_ONE - 8)

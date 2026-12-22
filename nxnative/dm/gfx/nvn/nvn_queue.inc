@@ -619,7 +619,7 @@ static void nq_span(nq_job *j, const uint8_t *p, size_t size) {
 static inline const uint8_t *nq_hint_piece(const uint8_t *entry) {
     uint64_t v;
     memcpy(&v, entry, sizeof v);
-    if (ctl_kind(v) != CTL_CHUNK) return NULL;
+    if (!ctl_is_chunk(ctl_kind(v))) return NULL;
     const uint8_t *p = ctl_addr(v);
     size_t len = ctl_len(v);
     if (p && len) {
@@ -767,7 +767,7 @@ static void nq_flatten_pieces(nq_job *j, const uint8_t *list, nq_stream_state *s
     for(const uint8_t *e=list;;) {
         uint64_t v; memcpy(&v,e,8); unsigned k=ctl_kind(v);
         if(k==CTL_LINK) { e=ctl_addr(v); future=nq_prime(e, nq_prefetch); continue; }
-        if(k!=CTL_CHUNK) die("NVN command list %p: corrupt control entry %#llx at %p",(const void *)list,(unsigned long long)v,(const void *)e);
+        if(!ctl_is_chunk(k)) die("NVN command list %p: corrupt control entry %#llx at %p",(const void *)list,(unsigned long long)v,(const void *)e);
         if (future) future = nq_hint_piece(future);
         e += 8;
         const uint8_t *p=ctl_addr(v),*pe=p+ctl_chunk_bytes(v);
