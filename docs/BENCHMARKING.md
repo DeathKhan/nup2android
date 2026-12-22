@@ -83,4 +83,6 @@ Keep `--env DM_NVN_NQ_SPAN=1 --env DM_NVN_NQ_STATS=1` fixed for this comparison.
 
 On Android, `DM_NVN_NQ_STREAM=1` allows logical queue replay to start on a complete piece of a large recording while the submitting thread copies the rest. This requires `DM_NVN_ENQ_FAST=2`, one handle, an empty queue and a contiguous command block of at least 256 KiB, optionally following waits. Capture disables it. The default is off.
 
+With the same prerequisites, `DM_NVN_NQ_STREAM=2` starts after 128 KiB and allows a second handoff after another 256 KiB. Both points fall between complete control entries. A wait or fence ends eligibility for the second handoff. The producer can finish the remaining commands while the worker processes the middle section.
+
 The replay worker keeps the same submission open until the producer finishes. Event signals and fences still cover their original commands. Compare displayed intervals, CPU time, GPU time and screenshots with the same warmed cache. Shorter elapsed time can come from overlap even when CPU usage increases.

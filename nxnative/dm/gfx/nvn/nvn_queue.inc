@@ -42,8 +42,9 @@ typedef struct nq_signal { volatile uint32_t *event; unsigned mode; uint32_t val
 typedef struct nq_node {
     struct nq_node *next;
     // A closed prefix can run while its producer finishes the same submission.
-    // Only the worker reads continuation, after observing ready under nq_mu.
-    struct nq_node *continuation;
+    // The producer publishes middle and continuation under nq_mu. The worker
+    // may execute middle early, but must observe ready before committing.
+    struct nq_node *middle, *continuation;
     unsigned streaming, ready;
     uint8_t *bytes; size_t length, capacity;
     unsigned kind, mode, closed, waiting; volatile uint32_t *event; uint32_t value;
@@ -61,7 +62,8 @@ static void nq_copy_init(void) {
     nq_prefetch = ahead > 64 ? 64 : ahead > 0 ? (int)ahead : 0;
 #ifdef __ANDROID__
     e = getenv("DM_NVN_NQ_STREAM");
-    nq_stream = e && !strcmp(e, "1") && !getenv("DM_NVN_CAPTURE");
+    if (e && !getenv("DM_NVN_CAPTURE"))
+        nq_stream = !strcmp(e, "2") ? 2 : !strcmp(e, "1");
     e = getenv("DM_NVN_NQ_LAYOUT");
     nq_layout = e && !strcmp(e, "2") ? 2 : e && !strcmp(e, "1");
 #endif
@@ -338,17 +340,23 @@ static void *nq_worker(void *unused) {
                 mtl_sub_begin(); ft_del_drain(); nvn_ft_poll(); mtl_sub_index(&handle,1);
                 mtl_exec_rest(NULL,0); mtl_exec(n->bytes);
                 if (n->streaming) {
-                    // Only the fast producer can enter this path. It never needs
-                    // g_sub_mu to publish the remainder. Keep this submission open.
-                    pthread_mutex_lock(&nq_mu);
-                    while (!n->ready) pthread_cond_wait(&nq_cv, &nq_mu);
-                    pthread_mutex_unlock(&nq_mu);
-                    nq_node *rest = n->continuation;
-                    if (rest) {
-                        mtl_exec(rest->bytes);
-                        free(rest->bytes);
-                        free(rest->signals);
-                        free(rest);
+                    // The fast producer needs no g_sub_mu to finish the list.
+                    // Even if both buffers are ready, consume them in order and
+                    // retain the same submission through the last one.
+                    for (;;) {
+                        pthread_mutex_lock(&nq_mu);
+                        while (!n->middle && !n->ready) pthread_cond_wait(&nq_cv, &nq_mu);
+                        int final = !n->middle;
+                        nq_node *piece = final ? n->continuation : n->middle;
+                        n->middle = NULL;
+                        pthread_mutex_unlock(&nq_mu);
+                        if (piece) {
+                            mtl_exec(piece->bytes);
+                            free(piece->bytes);
+                            free(piece->signals);
+                            free(piece);
+                        }
+                        if (final) break;
                     }
                 }
                 while(x_coal>1 && ncoal<(unsigned)x_coal && npfence<64 && ndjobs<64) {
@@ -584,7 +592,7 @@ typedef struct {
     nq_node *prefix;
     nq_job *job, suffix;
     size_t prefix_bytes;
-    int eligible;
+    int eligible, send_middle;
 } nq_stream_state;
 
 static nq_job *nq_stream_start(nq_stream_state *s, nq_job *j) {
@@ -598,6 +606,7 @@ static nq_job *nq_stream_start(nq_stream_state *s, nq_job *j) {
     nq_queue *q = nq_get(s->queue);
     if (q->first) { pthread_mutex_unlock(&nq_mu); return j; }
     s->job = j;
+    s->send_middle = nq_stream == 2;
     s->prefix = prefix;
     s->prefix_bytes = prefix->length;
     nq_end(j);
@@ -613,6 +622,27 @@ static nq_job *nq_stream_start(nq_stream_state *s, nq_job *j) {
     return &s->suffix;
 }
 
+// Hand off at most one more complete piece of the same command block.
+// A wait, a fence or any other node belongs to the ordinary suffix.
+static void nq_stream_middle(nq_stream_state *s) {
+    nq_job *job = &s->suffix;
+    nq_node *piece = job->first;
+    if (!piece || piece != job->last || piece->kind != NQ_COMMANDS || piece->closed) {
+        s->send_middle = 0;
+        return;
+    }
+    if (piece->length < (256u << 10)) return;
+    s->send_middle = 0;
+    s->prefix_bytes += piece->length;
+    nq_end(job);
+    job->first = job->last = NULL;
+    pthread_mutex_lock(&nq_mu);
+    for (unsigned i = 0; i < piece->signal_count; ++i) nq_signal_add(s->prefix, piece->signals[i]);
+    s->prefix->middle = piece;
+    pthread_cond_broadcast(&nq_cv);
+    pthread_mutex_unlock(&nq_mu);
+}
+
 static void nq_stream_finish(nq_stream_state *s) {
     nq_job *job = s->job, *suffix = &s->suffix;
     nq_node *prefix = s->prefix;
@@ -620,7 +650,7 @@ static void nq_stream_finish(nq_stream_state *s) {
     nq_resolve_syncs(suffix);
     nq_node *rest = suffix->first;
     if (rest && rest->kind == NQ_COMMANDS) {
-        // Two immutable buffers, one logical command block and one fence.
+        // All buffers form one logical command block with a single fence.
         prefix->continuation = rest;
         suffix->first = rest->next;
         rest->next = NULL;
@@ -734,8 +764,10 @@ static void nq_flatten_pieces(nq_job *j, const uint8_t *list, nq_stream_state *s
         if (spans && start != pe) nq_span(j, start, (size_t)(pe - start));
         if(v&CTL_LAST) break;
         if (stream && stream->eligible && j->last && j->last->kind == NQ_COMMANDS &&
-            j->last->length >= (256u << 10))
+            j->last->length >= ((nq_stream == 2 ? 128u : 256u) << 10))
             j = nq_stream_start(stream, j);
+        else if (stream && stream->send_middle)
+            nq_stream_middle(stream);
     }
     if (nq_layout && nq_stats && j->frame % 300 == 0 && (elided || sizes[0] || sizes[1] || pauses))
         LOG("[nvn] queue layout frame %llu: omitted %u repeated writes, %u bytes, pauses %u", (unsigned long long)j->frame, elided, saved, pauses);

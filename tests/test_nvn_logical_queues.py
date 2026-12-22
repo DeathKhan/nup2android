@@ -337,15 +337,17 @@ static int check_stream(void) {
     commands one={0},two={0},three={0};
     mark(&one,11); mark(&two,22);mark(&three,33);
     event(&two,OP_SIGNAL_EVENT,&word,7);
-    // One padded marker ends exactly on the streaming threshold. The next
-    // piece signals an event. The three pieces share one submission fence.
-    uint8_t *large=cmd_arena()+CMD_RECORDS;
-    memcpy(large,one.bytes,one.n);
-    ((op_hdr *)large)->size=(256u << 10);
-    for(int j=0;j<32;j++) {
-        int hold=(j/2)%2;
-        if(hold)nvn_queue_test_hold(1);
-        uint64_t entries[]={ctl_e(CTL_CHUNK,large,(256u << 10)),ctl_e(CTL_CHUNK,two.bytes,two.n),ctl_e(CTL_CHUNK,three.bytes,three.n)|CTL_LAST};
+    // Three 128 KiB pieces cross the thresholds in both modes. The
+    // remaining commands must stay in the same submission as the markers.
+    uint8_t *large = cmd_arena() + CMD_RECORDS;
+    memcpy(large, one.bytes, one.n);
+    ((op_hdr *)large)->size = 128u << 10;
+    uint64_t piece = ctl_e(CTL_CHUNK, large, 128u << 10);
+    for (int j = 0; j < 16; j++) {
+        int hold = (j / 2) % 2;
+        if (hold) nvn_queue_test_hold(1);
+        uint64_t entries[] = {piece, piece, piece, ctl_e(CTL_CHUNK, two.bytes, two.n),
+                              ctl_e(CTL_CHUNK, three.bytes, three.n) | CTL_LAST};
         uint64_t handle=(uintptr_t)entries;
         int before=nids;
         sync_t done={0};
@@ -353,7 +355,9 @@ static int check_stream(void) {
         nvn_queue_fence(&a,&done);
         if(hold) { assert(!nvn_sync_wait(&done,0));nvn_queue_test_hold(0); }
         finish(&done);retired();
-        assert(nmarkers==3*(j+1)&&markers[nmarkers-3]==11&&markers[nmarkers-2]==22&&markers[nmarkers-1]==33);
+        assert(nmarkers == 5*(j+1));
+        for (int i = 3; i <= 5; i++) assert(markers[nmarkers-i] == 11);
+        assert(markers[nmarkers-2] == 22 && markers[nmarkers-1] == 33);
         assert(nids-before==1+stream);
         assert(atomic_load(&last_fence)==j+1 && word==7);word=0;
         assert(replay_ids[nids-1]==replay_ids[before]);
@@ -377,13 +381,34 @@ static int check_stream(void) {
         uint64_t start = now_ns();
         for (;;) {
             pthread_mutex_lock(&mock_mu);
-            int seen = nmarkers == 97;
+            int seen = nmarkers == 81;
             pthread_mutex_unlock(&mock_mu);
             if (seen) break;
             assert(now_ns() - start < 2000000000ull);
             usleep(100);
         }
-        assert(!nvn_sync_wait(&done, 0) && atomic_load(&last_fence) == 32);
+        assert(!nvn_sync_wait(&done, 0) && atomic_load(&last_fence) == 16);
+        int next = 81;
+        if (stream == 2) {
+            commands signal = {0};
+            event(&signal, OP_SIGNAL_EVENT, &word, 9);
+            uint64_t mid[] = {piece, ctl_e(CTL_CHUNK, signal.bytes, signal.n), piece | CTL_LAST};
+            nq_flatten(tail, (const uint8_t *)mid);
+            nq_stream_middle(&state);
+            assert(state.prefix->signal_count == 1);
+            assert(state.prefix->signals[0].event == &word && state.prefix->signals[0].value == 9);
+            next += 2;
+            for (;;) {
+                pthread_mutex_lock(&mock_mu);
+                int seen = nmarkers == next;
+                pthread_mutex_unlock(&mock_mu);
+                if (seen) break;
+                assert(now_ns() - start < 2000000000ull);
+                usleep(100);
+            }
+            assert(!nvn_sync_wait(&done, 0) && atomic_load(&last_fence) == 16);
+            assert(word == 0);
+        }
         // Keep the real event cut in the suffix. The last marker must wait.
         volatile uint32_t gate = 0;
         commands rest = {0};
@@ -394,18 +419,19 @@ static int check_stream(void) {
         nq_flatten(tail, (const uint8_t *)&handle);
         nq_end(tail);
         nq_stream_finish(&state);
-        while (atomic_load(&completed) < 33) {
+        while (atomic_load(&completed) < 17) {
             assert(now_ns() - start < 2000000000ull);
             usleep(100);
         }
         assert(!nvn_sync_wait(&done, 0));
         pthread_mutex_lock(&mock_mu);
-        assert(nmarkers == 98 && markers[97] == 44);
+        assert(nmarkers == next + 1 && markers[next] == 44);
         pthread_mutex_unlock(&mock_mu);
         nvn_event_publish(&gate, 0, 1);
         finish(&done);
         retired();
-        assert(nmarkers == 99 && markers[98] == 55 && atomic_load(&last_fence) == 34);
+        assert(nmarkers == next + 2 && markers[next + 1] == 55 && atomic_load(&last_fence) == 18);
+        if (stream == 2) assert(word == 9);
         assert(!nq_building);
     }
     nvn_queue_forget(&a);
@@ -484,6 +510,8 @@ class LogicalQueues(unittest.TestCase):
                 "-I"+str(ROOT/"nxnative/dm/android/compat/include"),
                 str(c), str(ROOT/"nxnative/dm/gfx/nvn/nvn_capture.c"), "-o", str(exe)], check=True)
             for stream, fast, capture, expected in ((0, 2, False, 0), (1, 2, False, 1),
+                                                     (2, 2, False, 2), (2, 1, False, 0),
+                                                     (2, 2, True, 0), (3, 2, False, 0),
                                                      (1, 1, False, 0), (1, 2, True, 0)):
                 env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0", DM_NVN_ENQ_FAST=str(fast),
                            DM_NVN_NQ_STREAM=str(stream), TEST_STREAM=str(expected))
