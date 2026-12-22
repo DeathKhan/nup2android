@@ -47,8 +47,11 @@ def production():
     # Single-line production functions need their line, not the next function. vk_pool_of is the fork's wrapper over vk_pool_of_
     # (a per-thread cache of the last pools, and lazy backing: the fixture's pools are made backed)
     single = ('vkpool_t *vk_pool_of(', 'vkpool_t *vk_pool_peek(', 'uint32_t vk_pool_gen(', 'static vksub_t *cur(', 'static VkDeviceSize scratch_cap(void) {')
-    functions = ''.join(next(x for x in core.splitlines() if x.startswith(sig)) + '\n' if sig in single else function(core, sig) for sig in [
-        'static vkpool_t *pool_find_locked(', 'static vkpool_t *vk_pool_of_(', 'vkpool_t *vk_pool_of(', 'vkpool_t *vk_pool_peek(', 'uint32_t vk_pool_gen(', 'int vk_buf_at(',
+    pool_cache = core[core.index('typedef struct { uint64_t lo, hi; vkpool_t *p; } pool_hit;'):
+                      core.index('vkpool_t *vk_pool_of(uint64_t')]
+    functions = function(core, 'static vkpool_t *pool_find_locked(') + pool_cache
+    functions += ''.join(next(x for x in core.splitlines() if x.startswith(sig)) + '\n' if sig in single else function(core, sig) for sig in [
+        'vkpool_t *vk_pool_of(', 'vkpool_t *vk_pool_peek(', 'uint32_t vk_pool_gen(', 'int vk_buf_at(',
         'static vksub_t *cur(', 'static VkDeviceSize scratch_cap(void) {', 'void *vk_scratch(', 'void vk_img_barrier_site('])
     # the fork's storage-buffer dynamic offsets and storage-image preparation, used by the set memo and dispatch
     fork = function(replay, 'static uint32_t storage_dynamic_offset(') + function(replay, 'static void stage_storage_prepare(')
@@ -145,6 +148,9 @@ static void compute_met_note(uint64_t key) { (void)key; }
         for dynamic in (0, 1):
             with self.subTest(dynamic=dynamic):
                 subprocess.run([str(self.exe), case, str(dynamic)], check=True, timeout=15)
+
+    def test_pool_slot_collisions_and_nested_ranges(self):
+        self.run_case('pool_slots')
 
     def test_gpu_counts_and_cache_isolation(self):
         self.run_case('counts')
