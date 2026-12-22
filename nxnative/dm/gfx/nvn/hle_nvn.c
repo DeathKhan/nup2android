@@ -1506,7 +1506,15 @@ NVN(nvnCommandBufferCopyCommands, void, NVNcommandBuffer *c, int n, const NVNcom
             for (const uint8_t *p = ctl_addr(v), *pe = p + ctl_chunk_bytes(v); p < pe; ) {
                 op_hdr r; memcpy(&r, p, sizeof r);
                 if (r.size < 8 || (r.size & 7) || r.size > (size_t)(pe - p)) { LOG("[RED] CopyCommands: a corrupt record at %p in the source", (const void *)p); break; }
-                uint8_t *d = cmd_alloc(o, r.size); memcpy(d, p, r.size); cs_op(r.op, r.size); p += r.size;
+                uint8_t *d = cmd_alloc(o, r.size); memcpy(d, p, r.size); cs_op(r.op, r.size);
+                if (ctl_kind(v) == CTL_CHUNK_SNAP || r.op == OP_SET_RT || r.op == OP_COPY_B2T || r.op == OP_COPY_T2B || r.op == OP_CLEAR_TEX || r.op == OP_COPY_T2T || r.op == OP_DLSS) {
+                    o->chunk_snap = 1;
+                    for (uint32_t k = 8; k + 8 <= r.size; k += 8) {
+                        uint64_t w; memcpy(&w, d + k, 8);
+                        if (w >= (uintptr_t)p && w < (uintptr_t)p + r.size) { w += (uintptr_t)d - (uintptr_t)p; memcpy(d + k, &w, 8); }
+                    }
+                }
+                p += r.size;
             }
     }
 }
@@ -2003,7 +2011,7 @@ NVN(nvnCommandBufferSetSamplerPool, void, NVNcommandBuffer *c, const NVNsamplerP
 // A buffer <-> texture copy: the record, its texture snapshot, and the command buffer's copy strides after them when one is set (p_copy_strides in nvn_obj.h)
 static p_copy_b2t *rec_copy(NVNcommandBuffer *c, uint32_t op) {
     const cmd_t *o = CB(c); int st = o->copy_row || o->copy_image;
-    p_copy_b2t *r = (p_copy_b2t *)rec(c, op, COPY_STRIDES_OFF + (st ? sizeof(p_copy_strides) : 0));
+    p_copy_b2t *r = (p_copy_b2t *)rec_snap(c, op, COPY_STRIDES_OFF + (st ? sizeof(p_copy_strides) : 0));
     if (st) { p_copy_strides cs = { o->copy_row, o->copy_image }; memcpy((uint8_t *)r + COPY_STRIDES_OFF, &cs, sizeof cs); }
     return r;
 }
