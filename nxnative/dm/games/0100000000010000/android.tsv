@@ -35,7 +35,5 @@ orientation	landscape
 driver	turnip-a830
 
 # Bundled Mesa Turnip A830 (OOT-fix24) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
-env	DM_VK_PCACHE_SAVE_RSS_MB=9000
 env	DM_VK_PRESENT_MODE=mailbox
-env	DM_NVN_ENQ_FAST=2
 env	TU_DEBUG=hiprio,nocb,sysmem

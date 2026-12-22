@@ -13,10 +13,7 @@ setting	overlay=1
 setting	fps=1
 # Async NVN replay and logical queues
 env	DM_NVN_ASYNC=1
-env	DM_NVN_LOGICAL_QUEUES=auto
 env	DM_NVN_NQ_COALESCE=64
-env	DM_NVN_NQ_GROW=1
-env	DM_NVN_ENQ_FAST=2
 env	DM_ADAPTIVE_FPS=0
 env	DM_PAD_LABELS=1
 env	DM_PIN_REPLAY=prime
@@ -25,18 +22,14 @@ env	DM_STICK_RESCALE=1
 # Direct Vulkan driver lanes, pool table ring, and presentation
 env	DM_VK_XUBO=1
 env	DM_VK_POOL_ONESET=0
-env	DM_VK_NATIVE_REC=0
 env	DM_VK_PRESENT_MODE=mailbox
 env	DM_VK_PACE=0
-env	DM_VK_UPSCALER_GFX=1
 env	DM_VK_CB_DRAWS=512
 env	DM_VK_IDLE_CUT=16
 env	DM_VK_IDLE_FEED=4
-env	DM_VK_LRZ_TOUCH=0
 env	DM_VK_POOL_SVM=1
 env	DM_VK_PAGEMAP=0
 env	DM_VK_SVM_LEAN=0
-env	DM_VK_PCACHE_SAVE_RSS_MB=9000
 # Wave-parallel mesh batching, barrier narrowing, and compute WG packing
 env	DM_VK_MESH_BAR_CS=2
 env	DM_VK_MESH_BATCH=2

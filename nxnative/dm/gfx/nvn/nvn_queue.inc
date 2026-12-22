@@ -141,7 +141,7 @@ static void nq_live_del(nq_job *j) {
 }
 static uint64_t nvn_jobs_oldest(void) { pthread_mutex_lock(&nq_live_mu); uint64_t s=nq_live_first?nq_live_first->id:UINT64_MAX; pthread_mutex_unlock(&nq_live_mu); return s; }
 static pthread_mutex_t nq_id_mu = PTHREAD_MUTEX_INITIALIZER;
-static int nq_enq_fast(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_ENQ_FAST"); on = e && atoi(e) > 0 ? atoi(e) : 0; } return on; }
+static int nq_enq_fast(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_ENQ_FAST"); on = e ? (atoi(e) > 0 ? atoi(e) : 0) : 2; } return on; }
 static void nq_id_assign(nq_job *j) {
     pthread_mutex_lock(&nq_id_mu);
     j->id = atomic_fetch_add(&g_nq_enqueued, 1) + 1;

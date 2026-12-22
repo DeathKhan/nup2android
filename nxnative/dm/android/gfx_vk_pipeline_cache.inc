@@ -302,7 +302,7 @@ int vk_prewarm_busy(void);
 // resident memory and the cache's size together are over it: the serialization makes the whole cache resident again (the staging file's pages, 170 MB for
 // Ocarina of Time), on top of a village that already stands at 6.2-6.5 GB. Put-off saves are tried again; the exit's and the warm-up's are not checked
 static int pcache_room(void) {
-    static long lim=-1; if (lim<0) { const char *e=getenv("DM_VK_PCACHE_SAVE_RSS_MB"); lim=e ? atol(e) : 6450; }
+    static long lim=-1; if (lim<0) { const char *e=getenv("DM_VK_PCACHE_SAVE_RSS_MB"); lim=e ? atol(e) : 9000; }
     if (lim<=0) return 1;
     FILE *f=fopen("/proc/self/statm","r"); long pages=0,res=0; if (f) { if (fscanf(f,"%ld %ld",&pages,&res)!=2) res=0; fclose(f); }
     uint64_t rss=(uint64_t)res*(uint64_t)sysconf(_SC_PAGESIZE), need=g_pcache_bytes ? g_pcache_bytes+(16u<<20) : (192u<<20);
