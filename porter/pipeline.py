@@ -9,7 +9,8 @@ from pathlib import Path
 
 from porter import config, datapack, fpslocker, install, paths, profiles, product_cache, toolchain
 from porter.adb import NO_ADB, Adb, AdbError
-from porter.paths import DM, NXNATIVE, bundled_driver
+from porter.paths import DM, NXNATIVE
+from porter.driver import LIBRARY, require_turnip
 from porter.upstream import BuildError, PROG, android_profile, game, nacp, nsp, profile_guess, say, trinity, uepak
 
 PY = sys.executable
@@ -57,13 +58,6 @@ class Options:
 # --vulkan-driver: libadrenotools and its hooks (dm/android/build.py --adrenotools, from dm/third_party/libadrenotools), which load the driver for the app
 # (gfx_vk_core.c vk_init); the APK carries them beside it
 ADRENOTOOLS_LIBS = ('libadrenotools.so', 'libhook_impl.so', 'libmain_hook.so', 'libfile_redirect_hook.so', 'libgsl_alloc_hook.so')
-
-
-def driver_lib_name(path):
-    """The name --vulkan-driver's library gets in the APK: the package manager extracts only lib*.so from lib/<abi>/, so a driver named otherwise (Mr Purple's
-    Turnip T30 is vulkan.purple.so, other Turnip builds vulkan.freedreno.so) never reached the app's library folder, and adrenotools fell back to the system's driver"""
-    name = Path(path).name
-    return name if name.startswith('lib') else f'lib{name}'
 
 
 def app_stem(g, name):   # the file name of the APK and the data pack: the profile's iOS IPA name without .ipa (NeoTheWorldEndsWithYou)
@@ -267,19 +261,7 @@ class Port:
         if not (o.folder.is_dir() or (o.folder.is_file() and o.folder.suffix.lower() == '.nup')): raise BuildError(f'not a folder or a NUP file: {o.folder}')
         self.nup = nsp.nup_file(o.folder)   # the game as a NUP container (scripts/pack_nup.py): read in place
         version_code('v0', o.vercode_offset); alias_headroom_gb(o.alias_headroom)   # an offset or headroom out of range fails now, not after the shaders
-        self.force_system_driver = False
-        if o.vulkan_driver:
-            raw_drv = str(o.vulkan_driver).strip()
-            if raw_drv.lower() in ('system', 'none'):
-                self.force_system_driver = True
-                o.vulkan_driver = None
-            elif raw_drv.lower() == 'bundled' or (not Path(raw_drv).expanduser().exists() and bundled_driver(raw_drv)):
-                bd = bundled_driver() if raw_drv.lower() == 'bundled' else bundled_driver(raw_drv)
-                if not bd: raise BuildError(f'--vulkan-driver: bundled driver {raw_drv!r} not found in drivers/')
-                o.vulkan_driver = bd.resolve()
-            else:
-                o.vulkan_driver = Path(raw_drv).expanduser().resolve()
-                if not o.vulkan_driver.is_file() or o.vulkan_driver.suffix != '.so': raise BuildError(f'--vulkan-driver: not a .so library: {o.vulkan_driver}')
+        o.vulkan_driver = require_turnip(o.vulkan_driver)
         if o.shared_font:
             o.shared_font = Path(o.shared_font).expanduser().resolve()
             if not o.shared_font.is_file() or o.shared_font.suffix.lower() != '.ttf': raise BuildError(f'--shared-font: not a .ttf font: {o.shared_font}')
@@ -338,11 +320,7 @@ class Port:
         self.package = o.package or ap.package
         if not re.fullmatch(r'[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+', self.package): raise BuildError(f'not a package name: {self.package}')
         say(f'game profile: {g.id} {g.get("name", "")} (Android: {ap.status}' + (f', tested on {ap.tested}' if ap.tested else '') + ')')
-        if not self.o.vulkan_driver and not self.force_system_driver and ap.driver:
-            bd = bundled_driver(ap.driver)
-            if bd:
-                self.o.vulkan_driver = bd.resolve()
-                say(f'Vulkan driver: bundled {ap.driver} ({bd.name}; pass --vulkan-driver system for the device\'s own)')
+        say(f'Custom Turnip: {o.vulkan_driver.name}')
         builds, need = g.builds(), g.words('shader_versions')
         have = nsp.nsp_versions(self.fam)
         self.derived, self.derived_mem, self.derived_shaders, self.lost = '', '', '', []
@@ -861,7 +839,7 @@ class Port:
         PROG.stage('host', step=f'NDK {self.tools["ndk"].name}')
         out = self.aw / ('host-debug' if self.o.debug else 'host')
         nsp.run([PY, DM / 'android/build.py', '--game', self.g.id, '--ndk', self.tools['ndk'], '--out', out, '--lib', '--jobs', str(self.o.jobs)] + ([] if self.o.debug else ['--release'])
-                + (['--adrenotools'] if self.o.vulkan_driver else []), self.logs / 'android_host.log', env=self.env)
+                + ['--adrenotools'], self.logs / 'android_host.log', env=self.env)
         self.so = out / 'libdmhost.so'
         if not self.so.is_file(): raise BuildError(f'build.py made no {self.so}')
         ph = out / 'gen' / self.g.id / 'game_profile.h'   # the profile the host was built from, for the data pack (porter host compares it with its checkout's)
@@ -878,13 +856,13 @@ class Port:
         if self.o.vercode_offset: say(f'versionCode {code} ({self.pkg_ver} + 1 + offset {self.o.vercode_offset})')
         external = self.external_activity() if self.o.external_display or self.o.native_keyboard else self.keep_alive_only()
         driver = self.o.vulkan_driver
-        if driver and driver.name != driver_lib_name(driver):   # packed under a lib*.so name (driver_lib_name), copied beside the host library
-            driver = self.so.parent / driver_lib_name(driver); shutil.copyfile(self.o.vulkan_driver, driver)
-            say(f'--vulkan-driver: {self.o.vulkan_driver.name} is packed as {driver.name} (Android extracts only lib*.so libraries)')
+        if driver.name != LIBRARY:
+            driver = self.so.parent / LIBRARY
+            shutil.copyfile(self.o.vulkan_driver, driver)
         nsp.run([PY, DM / 'android/apk/mkapk.py', self.so, self.apk_path, paths.signing_key(), '--package', self.package, '--label', self.app_name, '--lib', 'dmhost',
                  '--version-code', str(code), '--version-name', self.display]
                 + (['--landscape'] if self.ap.landscape else []) + icon + self.theme() + self.ui_font() + external + ([] if self.o.debug else ['--release'])
-                + [a for f in ([driver] + [self.so.parent / n for n in ADRENOTOOLS_LIBS] if driver else []) for a in ('--extra-so', str(f))],
+                + [a for f in ([driver] + [self.so.parent / n for n in ADRENOTOOLS_LIBS]) for a in ('--extra-so', str(f))],
                 self.logs / 'android_apk.log', env=self.env)
         self.result['apk'] = str(self.apk_path)
         PROG.end(f'{self.apk_path.name}, {self.apk_path.stat().st_size / 2**20:.1f} MB')
@@ -962,7 +940,7 @@ class Port:
         if self.o.shared_font:   # the host serves it for every shared-font type but the button icons (hle_sdk16.c font_get)
             font_env, font_files = font_env + [f'DM_SHARED_FONT={datapack.files_folder(self.package)}/standard.ttf'], {**font_files, 'standard.ttf': self.o.shared_font}
         dst = self.o.out / f'{app_stem(self.g, self.app_name)}-data'
-        env = self.fps_env + font_env + (['DM_VK_MT_REPLAY=1'] if self.o.mt_replay else []) + ([f'DM_VK_DRIVER={driver_lib_name(self.o.vulkan_driver)}'] if self.o.vulkan_driver else [])
+        env = self.fps_env + font_env + (['DM_VK_MT_REPLAY=1'] if self.o.mt_replay else []) + [f'DM_VK_DRIVER={LIBRARY}']
         files = {**self.fps_files, **font_files}
         # The starter pipeline list (gfx_vk_exec.c prewarm_start): a vk_pipelines.bin recorded in play, kept in the game's profile as vk_pipelines.seed.bin. On the
         # device its entries the player's own list lacks are added to it, so a new install (or an emptied list) prewarms the effects earlier play met

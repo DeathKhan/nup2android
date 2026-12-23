@@ -1,6 +1,7 @@
 # The games the tool knows: every game profile in nxnative/dm/games, and whether it has been ported to Android (its android.tsv, dm/android/tools/android_profile.py).
 from dataclasses import dataclass, asdict
 
+from porter.paths import DEFAULT_BUNDLED_DRIVER
 from porter.upstream import android_profile, game
 
 
@@ -18,7 +19,7 @@ class Entry:
 
 
 def entry(g, p):
-    if p: return Entry(g.id, g.get('name', g.id), True, p.status, p.tested, p.package, p.driver)
+    if p: return Entry(g.id, g.get('name', g.id), True, p.status, p.tested, p.package, DEFAULT_BUNDLED_DRIVER)
     return Entry(g.id, g.get('name', g.id), False, 'ios only', '', f'org.nx2a.t{g.id.lower()}')
 
 

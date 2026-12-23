@@ -197,7 +197,6 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL vk_validation_msg(VkDebugUtilsMessageSever
     return VK_FALSE;
 }
 
-// Whether a driver offers a Vulkan 1.3 GPU (DM_VK_DRIVER: a Turnip built for another Adreno generation loads and then has none)
 // ---------------- device memory accounting ----------------
 // Every allocation through the function table (all of gfx_vk_*.c and movie_zc_vk.c) is counted by a tag: the thread's vk_mem_tag where a site sets one
 // (pools, scratch, staging, images, gmem table), else by what the memory is bound to (image / buffer, seen at vkBind*Memory) and the caller's offset in the
@@ -515,73 +514,32 @@ static void fp_install(void) {   // outermost wrapper of the function table's co
     if (vkQueueSubmit) { fp_d_submit = vkQueueSubmit; vkQueueSubmit = fp_submit; }
 }
 #include "gfx_vk_memreport.inc"   // DM_VK_MEMREPORT: live memory by object kind, ours and (VK_EXT_device_memory_report) the driver's
-static int drv_has_gpu(PFN_vkGetInstanceProcAddr g) {
-    PFN_vkCreateInstance ci = (PFN_vkCreateInstance)g(NULL, "vkCreateInstance"); VkInstance in; int ok = 0;
-    VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "dmhost", 1, "nxnative", 1, VK_API_VERSION_1_3};
-    VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, 0, NULL};
-    if (!ci || ci(&ici, NULL, &in)) return 0;
-    PFN_vkEnumeratePhysicalDevices ep = (PFN_vkEnumeratePhysicalDevices)g(in, "vkEnumeratePhysicalDevices");
-    PFN_vkGetPhysicalDeviceProperties gp = (PFN_vkGetPhysicalDeviceProperties)g(in, "vkGetPhysicalDeviceProperties");
-    PFN_vkDestroyInstance di = (PFN_vkDestroyInstance)g(in, "vkDestroyInstance");
-    VkPhysicalDevice pd[8]; uint32_t n = 8;
-    if (ep && gp && ep(in, &n, pd) >= 0) for (uint32_t i = 0; i < n && !ok; i++) { VkPhysicalDeviceProperties p; gp(pd[i], &p); ok = p.apiVersion >= VK_API_VERSION_1_3;
-        VKLOG("DM_VK_DRIVER: %s, Vulkan %u.%u, driver version 0x%x", p.deviceName, VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion), p.driverVersion); }
-    if (di) di(in, NULL);
-    return ok;
-}
-
 static PFN_vkGetDeviceFaultInfoEXT g_fault_info;   // VK_EXT_device_fault on (vk_init): what the driver says of a lost device (vk_device_lost); NULL: not offered
 void vk_init(void) {
     static int done; if (done) return; done = 1;
     { const char *e = getenv("DM_VK_DYN_SSBO"); V.dyn_ssbo = e && atoi(e); }
-    // DM_VK_DRIVER=<library>: a Vulkan driver the APK carries (Mesa's Turnip for Adreno; porter --vulkan-driver), loaded through libadrenotools (BSD-2-Clause), which the
-    // APK carries beside it with its hook libraries: a second copy of the system's loader in a linker namespace of its own, whose driver is this library. The loader keeps
-    // making the surface and the swapchain, which Turnip on Android has none of (the platform loader makes them over VK_ANDROID_native_buffer). TOTKDroid, a port of Tears
-    // of the Kingdom 1.4.3 that also replays NVN on Vulkan, measured its Great Sky Island forest at GPU 16-17 ms a frame on Turnip on an Adreno 830 (docs/FPS-2026-10-31.md),
-    // against 22-27 ms here on Qualcomm's driver. A driver that does not load, or offers no Vulkan 1.3 GPU, leaves the system's
-    const char *drv = getenv("DM_VK_DRIVER"); void *lib = NULL;
-    // Turnip, as every driver libadrenotools loads, drives Qualcomm's kernel GPU driver (KGSL): without its node (a Mali or Xclipse phone) it has nothing to run on, and
-    // libadrenotools.so's constructor would patch the linker for nothing. Only a missing node counts; one SELinux hides from access() is still there (droidplay-core bc35bec8e)
-    if (drv && *drv && access("/dev/kgsl-3d0", F_OK) && errno == ENOENT) {
-        VKLOG("DM_VK_DRIVER %s: not used, this GPU is not an Adreno (no /dev/kgsl-3d0): the system's driver runs", drv); drv = NULL; }
-    if (drv && *drv) {
+    // Every Android game uses our Turnip ABI. A regenerated env.txt can omit
+    // the selector, so the APK library name is also the native default.
+    const char *drv = "libvulkan_freedreno.so";
+    const char *requested = getenv("DM_VK_DRIVER");
+    if (requested && *requested && strcmp(requested, drv))
+        die("[vk] custom Turnip required (%s), invalid DM_VK_DRIVER=%s", drv, requested);
+    if (access("/dev/kgsl-3d0", F_OK) && errno == ENOENT)
+        die("[vk] custom Turnip requires an Adreno GPU with KGSL");
+    {
         Dl_info di; char dir[512] = "", dirs[520] = "";   // the APK's extracted libraries (mkapk.py: extractNativeLibs), where adrenotools finds its hooks and the driver
         if (dladdr((void *)vk_init, &di) && di.dli_fname && strrchr(di.dli_fname, '/')) {
             snprintf(dir, sizeof dir, "%.*s", (int)(strrchr(di.dli_fname, '/') - di.dli_fname), di.dli_fname); snprintf(dirs, sizeof dirs, "%s/", dir); }
         void *at = dlopen("libadrenotools.so", RTLD_NOW | RTLD_LOCAL);
         void *(*open_vk)(int, int, const char *, const char *, const char *, const char *, const char *, void **) =
             at ? (void *(*)(int, int, const char *, const char *, const char *, const char *, const char *, void **))dlsym(at, "adrenotools_open_libvulkan") : NULL;
-        if (!open_vk || !*dir) VKLOG("[RED] DM_VK_DRIVER %s: no libadrenotools in the APK (%s); the system's driver instead", drv, at ? "no adrenotools_open_libvulkan" : dlerror());
-        else if (!(lib = open_vk(RTLD_NOW | RTLD_LOCAL, 1 /* ADRENOTOOLS_DRIVER_CUSTOM */, NULL, dir, dirs, drv, NULL, NULL)))
-            VKLOG("[RED] DM_VK_DRIVER %s: adrenotools could not load it from %s; the system's driver instead", drv, dir);
-        else if (!(p_vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr")) || !drv_has_gpu(p_vkGetInstanceProcAddr)) {
-            VKLOG("[RED] DM_VK_DRIVER %s: no Vulkan 1.3 GPU through it; the system's driver instead", drv); lib = NULL; }   // (left loaded: a driver does not always unload cleanly)
-        else { VKLOG("Vulkan driver %s through adrenotools, not the system's (%s)", drv, dir);
-            V.tu_fwmesh = (void (*)(VkCommandBuffer, const void *))dm_loaded_symbol(drv, "tu_x_fwmesh_draw");   // nx2android's Turnip: the Adreno 830's firmware mesh draw (in the driver adrenotools loaded)
-            if (V.tu_fwmesh) VKLOG("the driver draws mesh kernels through the GPU's firmware mesh path (tu_x_fwmesh_draw)");
-            unsigned (*slots)(void) = (unsigned (*)(void))dm_loaded_symbol(drv, "tu_x_dyn_slots");
-            V.tu_dyn_slot = slots ? slots() : 0;
-            { const char *xe = getenv("DM_VK_XUBO"); void *xf = xe && atoi(xe) && V.tu_dyn_slot ? dm_loaded_symbol(drv, "tu_x_dyn_ubos") : NULL;   /* opt-in again (DM_VK_XUBO=1): on by default it came with a black Odyssey level intro and broken Tomodachi terrain edges, cause not yet isolated */ V.tu_x_ubos = (void (*)(VkCommandBuffer, uint32_t, uint32_t, const void *))xf;
-              if (V.tu_x_ubos) VKLOG("dynamic uniform buffers go to the driver by GPU address (tu_x_dyn_ubos, DM_VK_XUBO): resolved once a binding, no descriptor written for them");
-              V.tu_x_draw = V.tu_x_ubos ? (void (*)(VkCommandBuffer, const void *))dm_loaded_symbol(drv, "tu_x_draw") : NULL;
-              V.tu_x_bind_offsets = V.tu_x_ubos ? (uint32_t (*)(VkCommandBuffer, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet *, uint32_t, const uint32_t *))dm_loaded_symbol(drv, "tu_x_bind_offsets") : NULL;
-              if (V.tu_x_bind_offsets) VKLOG("storage refresh can bind immutable stage-set offsets directly (tu_x_bind_offsets); unsupported driver state binds canonically");
-              { unsigned (*us)(void) = (unsigned (*)(void))dm_loaded_symbol(drv, "tu_x_ubo_state"); const char *ne = getenv("DM_VK_NATIVE_REC");
-                V.tu_x_enc = (uint32_t (*)(VkDevice, uint32_t *, uint32_t, uint64_t, const void *))dm_loaded_symbol(drv, "tu_x_enc_draw"); V.tu_x_words = (int (*)(VkCommandBuffer, const uint32_t *, uint32_t, uint32_t, uint32_t))dm_loaded_symbol(drv, "tu_x_words");
-                V.ubo_state_on = us && us(); const char *mte = getenv("DM_VK_MT_REPLAY"); int mt2 = mte && atoi(mte) >= 2; V.nat_on = V.tu_x_draw && V.tu_x_enc && V.tu_x_words && V.ubo_state_on && (ne ? *ne != '0' : !mt2);
-                if (V.nat_on) VKLOG("draws are written as the GPU's own packets when the game records them (tu_x_enc_draw, tu_x_words; the driver has TU_X_UBO_STATE; DM_VK_NATIVE_REC=0: at replay)"); }
-              if (V.tu_x_draw) VKLOG("the driver takes a draw whole (tu_x_draw): its uniform buffers, vertex and index buffers and range in one call"); }
-            V.tu_x_set_pwr_constraint = (int (*)(VkQueue, uint32_t))dm_loaded_symbol(drv, "tu_x_set_pwr_constraint");
-            if (V.tu_x_set_pwr_constraint) VKLOG("the driver supports non-root KGSL power constraints (tu_x_set_pwr_constraint)");
-            { unsigned (*once)(void) = (unsigned (*)(void))dm_loaded_symbol(drv, "tu_x_gs_once"); V.tu_gs_once = once && once();
-              if (V.tu_gs_once) VKLOG("the driver runs a geometry shader's memory writes once per primitive (tu_x_gs_once): no primitive claims"); }
-            if (V.tu_dyn_slot) VKLOG("the driver keeps dynamic descriptors in fixed slots of %u bytes per set (tu_x_dyn_slots): dynamic uniform buffers stay on with pipeline libraries", V.tu_dyn_slot); }
-    }
-    if (!lib) {
-        if (!(lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL))) die("[vk] libvulkan.so: %s", dlerror());
-        p_vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+        if (!*dir || !open_vk) die("[vk] custom Turnip requires the APK library directory and libadrenotools");
+        void *lib = open_vk(RTLD_NOW | RTLD_LOCAL, 1 /* ADRENOTOOLS_DRIVER_CUSTOM */, NULL, dir, dirs, drv, NULL, NULL);
+        if (!lib || !(p_vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr")))
+            die("[vk] cannot load required custom Turnip %s from %s", drv, dir);
     }
     vkCreateInstance = (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(NULL, "vkCreateInstance");
+    if (!vkCreateInstance) die("[vk] custom Turnip loader has no vkCreateInstance");
     const char *iext[] = {"VK_KHR_surface", "VK_KHR_android_surface", "VK_EXT_debug_utils"};
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "dmhost", 1, "nxnative", 1, VK_API_VERSION_1_3};
     // DM_VK_VALIDATE=1: Khronos's validation layer, which the APK carries only when built with it (mkapk.py --extra-so); its messages go to the log
@@ -590,7 +548,7 @@ void vk_init(void) {
     VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, validate ? 1u : 0u, layers, validate ? 3u : 2u, iext};
     VkResult ir = vkCreateInstance(&ici, NULL, &V.inst);
     if (ir && validate) { VKLOG("[RED] validation layer not available (%d): running without it", ir); validate = 0; ici.enabledLayerCount = 0; ici.enabledExtensionCount = 2; ir = vkCreateInstance(&ici, NULL, &V.inst); }
-    VKCHK(ir);
+    if (ir) die("[vk] custom Turnip instance creation failed (%d)", ir);
     if (validate) {
         PFN_vkCreateDebugUtilsMessengerEXT mk = (PFN_vkCreateDebugUtilsMessengerEXT)p_vkGetInstanceProcAddr(V.inst, "vkCreateDebugUtilsMessengerEXT");
         VkDebugUtilsMessengerCreateInfoEXT mi = {VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT, NULL, 0,
@@ -600,11 +558,39 @@ void vk_init(void) {
     }
 #define VK_LOADI(f) f = (PFN_##f)p_vkGetInstanceProcAddr(V.inst, #f);
     VK_FNS(VK_LOADI)
-    uint32_t n = 1; VKCHK(vkEnumeratePhysicalDevices(V.inst, &n, &V.pd)); if (!n) die("[vk] no GPU");
+    uint32_t n = 1;
+    if (vkEnumeratePhysicalDevices(V.inst, &n, &V.pd) != VK_SUCCESS || !n)
+        die("[vk] custom Turnip requires one compatible GPU");
     vkGetPhysicalDeviceProperties(V.pd, &V.props); vkGetPhysicalDeviceMemoryProperties(V.pd, &V.mem);
     { VkPhysicalDeviceDriverProperties dp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES}; VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &dp};
       if (V.props.apiVersion >= VK_API_VERSION_1_2) { vkGetPhysicalDeviceProperties2(V.pd, &p2); V.turnip = dp.driverID == VK_DRIVER_ID_MESA_TURNIP; }
-      if (V.turnip) VKLOG("driver: Mesa Turnip (%s): the work-arounds for Qualcomm's driver are off (DM_VK_LRZ_TOUCH, DM_VK_FDZ, DM_VK_SELF_MRT, DM_VK_PASS_BINDRESET turn each back on)", dp.driverInfo); }
+      if (!V.turnip || V.props.apiVersion < VK_API_VERSION_1_3)
+          die("[vk] custom Mesa Turnip with Vulkan 1.3 required (driver ID %u)", (unsigned)dp.driverID);
+      VKLOG("driver: Mesa Turnip (%s): the work-arounds for Qualcomm's driver are off (DM_VK_LRZ_TOUCH, DM_VK_FDZ, DM_VK_SELF_MRT, DM_VK_PASS_BINDRESET turn each back on)", dp.driverInfo); }
+    // Check the actual game instance before using any private driver entry points.
+    {
+        V.tu_fwmesh = (void (*)(VkCommandBuffer, const void *))dm_loaded_symbol(drv, "tu_x_fwmesh_draw");   // nx2android's Turnip: the Adreno 830's firmware mesh draw (in the driver adrenotools loaded)
+        if (V.tu_fwmesh) VKLOG("the driver draws mesh kernels through the GPU's firmware mesh path (tu_x_fwmesh_draw)");
+        unsigned (*slots)(void) = (unsigned (*)(void))dm_loaded_symbol(drv, "tu_x_dyn_slots");
+        if (!slots) die("[vk] custom Turnip required: %s lacks tu_x_dyn_slots", drv);
+        V.tu_dyn_slot = slots();
+        { const char *xe = getenv("DM_VK_XUBO"); void *xf = xe && atoi(xe) && V.tu_dyn_slot ? dm_loaded_symbol(drv, "tu_x_dyn_ubos") : NULL;   /* opt-in again (DM_VK_XUBO=1): on by default it came with a black Odyssey level intro and broken Tomodachi terrain edges, cause not yet isolated */ V.tu_x_ubos = (void (*)(VkCommandBuffer, uint32_t, uint32_t, const void *))xf;
+          if (V.tu_x_ubos) VKLOG("dynamic uniform buffers go to the driver by GPU address (tu_x_dyn_ubos, DM_VK_XUBO): resolved once a binding, no descriptor written for them");
+          V.tu_x_draw = V.tu_x_ubos ? (void (*)(VkCommandBuffer, const void *))dm_loaded_symbol(drv, "tu_x_draw") : NULL;
+          V.tu_x_bind_offsets = V.tu_x_ubos ? (uint32_t (*)(VkCommandBuffer, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet *, uint32_t, const uint32_t *))dm_loaded_symbol(drv, "tu_x_bind_offsets") : NULL;
+          if (V.tu_x_bind_offsets) VKLOG("storage refresh can bind immutable stage-set offsets directly (tu_x_bind_offsets); unsupported driver state binds canonically");
+          { unsigned (*us)(void) = (unsigned (*)(void))dm_loaded_symbol(drv, "tu_x_ubo_state"); const char *ne = getenv("DM_VK_NATIVE_REC");
+            V.tu_x_enc = (uint32_t (*)(VkDevice, uint32_t *, uint32_t, uint64_t, const void *))dm_loaded_symbol(drv, "tu_x_enc_draw"); V.tu_x_words = (int (*)(VkCommandBuffer, const uint32_t *, uint32_t, uint32_t, uint32_t))dm_loaded_symbol(drv, "tu_x_words");
+            V.ubo_state_on = us && us(); const char *mte = getenv("DM_VK_MT_REPLAY"); int mt2 = mte && atoi(mte) >= 2; V.nat_on = V.tu_x_draw && V.tu_x_enc && V.tu_x_words && V.ubo_state_on && (ne ? *ne != '0' : !mt2);
+            if (V.nat_on) VKLOG("draws are written as the GPU's own packets when the game records them (tu_x_enc_draw, tu_x_words; the driver has TU_X_UBO_STATE; DM_VK_NATIVE_REC=0: at replay)"); }
+          if (V.tu_x_draw) VKLOG("the driver takes a draw whole (tu_x_draw): its uniform buffers, vertex and index buffers and range in one call"); }
+        V.tu_x_set_pwr_constraint = (int (*)(VkQueue, uint32_t))dm_loaded_symbol(drv, "tu_x_set_pwr_constraint");
+        if (V.tu_x_set_pwr_constraint) VKLOG("the driver supports non-root KGSL power constraints (tu_x_set_pwr_constraint)");
+        { unsigned (*once)(void) = (unsigned (*)(void))dm_loaded_symbol(drv, "tu_x_gs_once"); V.tu_gs_once = once && once();
+          if (V.tu_gs_once) VKLOG("the driver runs a geometry shader's memory writes once per primitive (tu_x_gs_once): no primitive claims"); }
+        if (V.tu_dyn_slot) VKLOG("the driver keeps dynamic descriptors in fixed slots of %u bytes per set (tu_x_dyn_slots): dynamic uniform buffers stay on with pipeline libraries", V.tu_dyn_slot);
+        VKLOG("verified custom Turnip %s through adrenotools", drv);
+    }
     // the device names itself before any check below can stop: a Moto g 5G 2024's log (Adreno 619) ended at the timeline check with no GPU or driver named.
     // driver: as Qualcomm encodes it (VK_MAKE_VERSION: 512.530.0), with the raw value for other vendors
     { uint32_t d = V.props.driverVersion;

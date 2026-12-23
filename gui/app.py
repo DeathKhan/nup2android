@@ -84,10 +84,9 @@ class PortTab(QWidget):
                                 'An app of another package has its own saves.')
         self.fps60 = QCheckBox('60 fps (the profile\'s own frame-rate cap, else the community\'s FPSLocker-Warehouse config of the game\'s build, fetched from GitHub)')
         self.touch = QCheckBox('Touch game: start with the on-screen gamepad hidden, so every touch but the menu button\'s goes to the game (the pause menu shows it again)')   # porter port --touch
-        self.driver = QLineEdit(); self.driver.setPlaceholderText('the device\'s own')   # porter port --vulkan-driver
-        self.driver.setToolTip('A Vulkan driver library (.so) to pack in the APK and use instead of the device\'s own,\n'
-                               'such as Mesa\'s Turnip for Adreno GPUs. Empty: the device\'s driver.\n'
-                               'If the library does not load on the device, the app uses the device\'s driver.')
+        self.driver = QLineEdit()
+        self.driver.setPlaceholderText('Bundled Turnip A830')
+        self.driver.setToolTip('All games require custom Turnip. Leave blank to use the bundled version.')
         self.shared_font = QLineEdit(); self.shared_font.setPlaceholderText('the device\'s Roboto')   # porter port --shared-font
         self.shared_font.setToolTip('A TrueType font (.ttf) to pack as the system font the game asks for.\n'
                                     'One with CJK characters shows the Chinese and Korean text of a game that draws it with the system font.')
@@ -181,7 +180,6 @@ class PortTab(QWidget):
         self.card.setText('<br>'.join(rows))
         self.app_name.setPlaceholderText(info.get('name') or 'the game\'s name')
         self.package.setPlaceholderText(a.get('package') or 'the profile\'s package')
-        self.driver.setPlaceholderText(f"bundled {a['driver']} (default; type 'system' for device's own)" if a.get('driver') else 'the device\'s own')
         self.update_port_button()
 
     def update_port_button(self):   # a supported game, or any game with Experimental ticked

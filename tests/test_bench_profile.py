@@ -17,6 +17,14 @@ class BenchProfileTests(unittest.TestCase):
         with patch.dict(sys.modules, device=device), patch.object(sys, "path", sys.path.copy()):
             spec.loader.exec_module(self.runner)
 
+    def test_system_driver_override_refused_before_stash(self):
+        b = self.runner
+        with patch.object(b, "sh") as shell:
+            for value in ("", "libvulkan.so"):
+                with self.assertRaisesRegex(SystemExit, "custom Turnip"):
+                    b.cmd_run(SimpleNamespace(env=["DM_VK_DRIVER=" + value]))
+            shell.assert_not_called()
+
     def test_short_cache_delay_is_isolated_and_overridable(self):
         b = self.runner
         with patch.object(b, "app_lib_dir", return_value="/test/lib"), \
@@ -27,6 +35,7 @@ class BenchProfileTests(unittest.TestCase):
                 env = script.split("<< 'EOF_BENCH_ENV'")[1].split("EOF_BENCH_ENV")[0]
                 values = dict(line.split("=", 1) for line in env.splitlines() if "=" in line)
                 self.assertEqual(values["DM_VK_PCACHE_SAVE_DELAY_S"], expected)
+                self.assertEqual(values["DM_VK_DRIVER"], "libvulkan_freedreno.so")
                 self.assertIn("cat >> /test/files/env.txt", script)
 
     def test_history_prewarm_is_opt_in(self):

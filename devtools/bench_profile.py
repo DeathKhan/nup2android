@@ -163,6 +163,7 @@ def stash_daily(bench_tag, host_so, driver_so, extra_envs, gpu_freq_mhz, *, prew
     # NOPREWARM is a presence check. Assigning it "0" still disables both
     # workers. Leave it out when replaying a tag's recorded pipelines.
     env_lines = [
+        "DM_VK_DRIVER=libvulkan_freedreno.so",
         "DM_VK_GPL_WARM=0",
         "DM_VK_COMPUTE_FILL=0",
         # The host normally defers saves for 90 s. Short isolated passes are
@@ -297,6 +298,10 @@ def cmd_restore(_args):
 def cmd_run(args):
     # A refused run must never enter the restore handler. The binary backups
     # are shared across packages, so reserve their directory before uploading.
+    for override in getattr(args, "env", None) or []:
+        key, _, value = override.partition("=")
+        if key.strip() == "DM_VK_DRIVER" and value.strip() != "libvulkan_freedreno.so":
+            sys.exit("[bench] All games require custom Turnip. Use --driver to test a compatible build.")
     if stash_exists():
         sys.exit("[bench] Existing daily stash. Check for an active benchmark before using restore.")
     if not re.fullmatch(r"[a-zA-Z0-9_.-]+", args.tag) or args.tag in (".", ".."):

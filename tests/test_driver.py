@@ -2,6 +2,7 @@
 # (porter/driver.py). The device is made up: pull hands over an APK built by mkapk.py, install and push keep what they were given (python -m unittest discover tests).
 import json, os, shutil, subprocess, sys, tempfile, unittest, zipfile
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
@@ -12,6 +13,7 @@ from porter.upstream import BuildError         # noqa: E402
 
 APK = REPO / 'nxnative/dm/android/apk'
 PKG = 'org.nx2a.test'
+CUSTOM = b'\x7fELF\x02\x01' + bytes(12) + b'\xb7\x00tu_x_dyn_slots\x00'
 HOOKS = ('libadrenotools.so', 'libhook_impl.so', 'libmain_hook.so', 'libfile_redirect_hook.so', 'libgsl_alloc_hook.so')
 
 
@@ -48,10 +50,10 @@ class DriverTest(unittest.TestCase):
         self.t = Path(tempfile.mkdtemp(prefix='nx2a_driver_test_'))
         self.addCleanup(shutil.rmtree, self.t, ignore_errors=True)
 
-    def apk(self, with_driver=True):   # a port's APK as porter makes it: the host, the old driver (Mr Purple's T30) and adrenotools' libraries
+    def apk(self, with_driver=True, custom=False):   # a port's APK as porter makes it: the host, the old driver (Mr Purple's T30) and adrenotools' libraries
         extra = []
-        for n in (('libvulkan.purple.so',) + HOOKS if with_driver else ()):
-            (self.t / n).write_bytes(n.encode() * 50); extra += ['--extra-so', str(self.t / n)]
+        for n in ((driver.LIBRARY if custom else 'libvulkan.purple.so',) + HOOKS if with_driver else ()):
+            (self.t / n).write_bytes(CUSTOM if n == driver.LIBRARY else n.encode() * 50); extra += ['--extra-so', str(self.t / n)]
         so = self.t / 'libdmhost.so'; so.write_bytes(b'\x7fELF' + b'\0' * 60)
         subprocess.run([sys.executable, str(APK / 'mkapk.py'), str(so), str(self.t / 'a.apk'), str(paths.signing_key()), '--lib', 'dmhost', '--release'] + extra, check=True, capture_output=True)
         return self.t / 'a.apk'
@@ -60,19 +62,41 @@ class DriverTest(unittest.TestCase):
         return subprocess.run([sys.executable, str(APK / 'apkdriver.py'), *map(str, a)], capture_output=True, text=True)
 
     def test_env_row(self):
-        self.assertEqual(driver.env_with_driver('DM_LANG=en-US\nDM_VK_DRIVER=libvulkan.purple.so\nDM_CTL=x\n', 'libvulkan_freedreno.so'),
-                         'DM_LANG=en-US\nDM_VK_DRIVER=libvulkan_freedreno.so\nDM_CTL=x\n')   # in place
-        self.assertEqual(driver.env_with_driver('DM_LANG=en-US\n', 'libx.so'), 'DM_LANG=en-US\nDM_VK_DRIVER=libx.so\n')   # appended
-        self.assertEqual(driver.env_with_driver('A=1\nDM_VK_DRIVER=liba.so\nDM_VK_DRIVER=libb.so\n', ''), 'A=1\n')   # the device's driver: no row
+        row = 'DM_VK_DRIVER=libvulkan_freedreno.so\n'
+        self.assertEqual(driver.env_with_driver('DM_LANG=en-US\nDM_VK_DRIVER=libvulkan.purple.so\nDM_CTL=x\n'),
+                         'DM_LANG=en-US\n' + row + 'DM_CTL=x\n')
+        self.assertEqual(driver.env_with_driver('DM_LANG=en-US\n'), 'DM_LANG=en-US\n' + row)
+        self.assertEqual(driver.env_with_driver('A=1\nDM_VK_DRIVER=liba.so\nDM_VK_DRIVER=libb.so\n'), 'A=1\n' + row)
 
     def test_swap_and_system(self):
-        new = self.t / 'vulkan.freedreno.so'; new.write_bytes(b'turnip' * 100)
+        new = self.t / 'vulkan.freedreno.so'; new.write_bytes(CUSTOM)
         r = self.tool(self.apk(), self.t / 'b.apk', paths.signing_key(), '--driver', new)
-        self.assertEqual(r.returncode, 0, r.stderr); self.assertEqual(json.loads(r.stdout), {'driver': 'libvulkan.freedreno.so', 'dropped': ['libvulkan.purple.so']})
+        self.assertEqual(r.returncode, 0, r.stderr); self.assertEqual(json.loads(r.stdout), {'driver': 'libvulkan_freedreno.so', 'dropped': ['libvulkan.purple.so']})
         got = libs(self.t / 'b.apk')
-        self.assertEqual(set(got), {'libdmhost.so', 'libvulkan.freedreno.so', *HOOKS}); self.assertEqual(got['libvulkan.freedreno.so'], new.read_bytes())
+        self.assertEqual(set(got), {'libdmhost.so', 'libvulkan_freedreno.so', *HOOKS}); self.assertEqual(got['libvulkan_freedreno.so'], new.read_bytes())
         r = self.tool(self.t / 'b.apk', self.t / 'c.apk', paths.signing_key(), '--system')
-        self.assertEqual(json.loads(r.stdout), {'driver': '', 'dropped': ['libvulkan.freedreno.so']}); self.assertEqual(set(libs(self.t / 'c.apk')), {'libdmhost.so', *HOOKS})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse((self.t / 'c.apk').exists())
+
+    def test_all_android_profiles_use_custom_turnip(self):
+        from porter import profiles
+        games = profiles.all_entries(android_only=True)
+        self.assertTrue(games)
+        self.assertEqual({g.driver for g in games}, {paths.DEFAULT_BUNDLED_DRIVER})
+
+    def test_turnip_required(self):
+        self.assertEqual(driver.require_turnip(), paths.bundled_driver().resolve())
+        for name in ('system', 'none', 'SYSTEM'):
+            with self.assertRaisesRegex(BuildError, 'require custom Turnip'):
+                driver.require_turnip(name)
+        with mock.patch.object(paths, 'bundled_driver', return_value=None):
+            with self.assertRaisesRegex(BuildError, 'bundle is missing'):
+                driver.require_turnip()
+        new = self.t / driver.LIBRARY
+        for bad in (b'not a driver', CUSTOM[:20], CUSTOM.replace(b'\xb7', b'\x3e')):
+            new.write_bytes(bad)
+            with self.assertRaisesRegex(BuildError, 'arm64 custom Turnip'):
+                driver.swap(None, PKG, new)
 
     def test_needs_adrenotools(self):   # ported without --vulkan-driver: no libadrenotools to load a driver with
         new = self.t / 'libvulkan_freedreno.so'; new.write_bytes(b'x')
@@ -80,7 +104,7 @@ class DriverTest(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0); self.assertIn('--vulkan-driver', r.stderr); self.assertFalse((self.t / 'b.apk').exists())
 
     def test_porter_driver(self):   # porter driver on a made-up device: the APK reinstalled with the library, env.txt naming it
-        new = self.t / 'libvulkan_freedreno.so'; new.write_bytes(b'turnip')
+        new = self.t / 'libvulkan_freedreno.so'; new.write_bytes(CUSTOM)
         dev = Device(self.apk(), 'DM_LANG=en-US\nDM_VK_DRIVER=libvulkan.purple.so\n')
         out = driver.swap(dev, PKG, new)
         self.assertEqual(out, {'driver': 'libvulkan_freedreno.so', 'dropped': ['libvulkan.purple.so'], 'package': PKG})
@@ -91,15 +115,18 @@ class DriverTest(unittest.TestCase):
 
     def test_host_swap(self):   # apkdriver.py --host: libdmhost.so replaced, the driver library kept
         so = self.t / 'new_host.so'; so.write_bytes(b'\x7fELF new host' * 10)
-        r = self.tool(self.apk(), self.t / 'b.apk', paths.signing_key(), '--host', so)
-        self.assertEqual(r.returncode, 0, r.stderr); self.assertEqual(json.loads(r.stdout), {'driver': 'libvulkan.purple.so', 'dropped': []})
-        got = libs(self.t / 'b.apk'); self.assertEqual(got['libdmhost.so'], so.read_bytes()); self.assertEqual(got['libvulkan.purple.so'], b'libvulkan.purple.so' * 50)
-        self.assertNotEqual(self.tool(self.apk(), self.t / 'c.apk', paths.signing_key()).returncode, 0)   # nothing to change
+        bad = self.tool(self.apk(), self.t / 'bad.apk', paths.signing_key(), '--host', so)
+        self.assertIn('Install custom Turnip', bad.stderr)
+        self.assertFalse((self.t / 'bad.apk').exists())
+        r = self.tool(self.apk(custom=True), self.t / 'b.apk', paths.signing_key(), '--host', so)
+        self.assertEqual(r.returncode, 0, r.stderr); self.assertEqual(json.loads(r.stdout), {'driver': driver.LIBRARY, 'dropped': []})
+        got = libs(self.t / 'b.apk'); self.assertEqual(got['libdmhost.so'], so.read_bytes()); self.assertEqual(got[driver.LIBRARY], CUSTOM)
+        self.assertNotEqual(self.tool(self.apk(custom=True), self.t / 'c.apk', paths.signing_key()).returncode, 0)   # nothing to change
 
     def test_host_assets(self):   # apkdriver.py --asset: a new asset added, one the APK has replaced, the rest kept (porter host: the overlay font)
         so = self.t / 'new_host.so'; so.write_bytes(b'\x7fELF new host' * 10)
         font, lic = self.t / 'ui.bin', self.t / 'LICENSE.txt'; font.write_bytes(b'NXPF font' * 20); lic.write_bytes(b'OFL')
-        r = self.tool(self.apk(), self.t / 'b.apk', paths.signing_key(), '--host', so, '--asset', f'font/ui.bin={font}', '--asset', f'font/LICENSE.txt={lic}')
+        r = self.tool(self.apk(custom=True), self.t / 'b.apk', paths.signing_key(), '--host', so, '--asset', f'font/ui.bin={font}', '--asset', f'font/LICENSE.txt={lic}')
         self.assertEqual(r.returncode, 0, r.stderr); libs(self.t / 'b.apk')   # stored, page-aligned, signed
         with zipfile.ZipFile(self.t / 'b.apk') as z: self.assertEqual((z.read('assets/font/ui.bin'), z.read('assets/font/LICENSE.txt')), (font.read_bytes(), b'OFL'))
         font.write_bytes(b'NXPF newer font')
@@ -167,12 +194,15 @@ class HostTest(unittest.TestCase):   # porter host's update(): its refusals, the
     BDSP, SDK = '0100000011D90000', '1643a838814f9c10c696f930ed681e7f'   # Brilliant Diamond: a registered version, no patches.py of its own; an SDK build that sdk_patches.py cuts (its own 11.4.3 build's row gave way to the SDK-wide rules)
 
     def setUp(self):
-        from unittest import mock
         from porter import host
         self.host, self.t = host, Path(tempfile.mkdtemp(prefix='nx2a_host_test_'))
         self.addCleanup(shutil.rmtree, self.t, ignore_errors=True)
         so = self.t / 'libdmhost.so'; so.write_bytes(b'\x7fELF old host' * 8)
-        subprocess.run([sys.executable, str(APK / 'mkapk.py'), str(so), str(self.t / 'a.apk'), str(paths.signing_key()), '--lib', 'dmhost', '--release'], check=True, capture_output=True)
+        extra = []
+        for name in (driver.LIBRARY, *HOOKS):
+            (self.t / name).write_bytes(CUSTOM if name == driver.LIBRARY else name.encode())
+            extra.extend(['--extra-so', str(self.t / name)])
+        subprocess.run([sys.executable, str(APK / 'mkapk.py'), str(so), str(self.t / 'a.apk'), str(paths.signing_key()), '--lib', 'dmhost', '--release'] + extra, check=True, capture_output=True)
         self.builds, real = [], subprocess.run
         def run(argv, *a, **kw):   # build.py stood in for: a made-up libdmhost.so in --out; everything else (apkdriver.py, game.py header) runs
             argv = [str(x) for x in argv]
