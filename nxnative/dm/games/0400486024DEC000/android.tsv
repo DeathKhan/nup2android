@@ -47,10 +47,10 @@ env	DM_VK_MOVIE_FILL_CS=4f41ccf24f163e0d
 env	DM_VK_UPSCALER_CS=1fdc85178b60f6ce,a335c1db6270c355,9327ea56aafa15b9,8df148d58b7cbe8e,927ceaf3cf1be240,fa3033d05c0a41d6,48d00da84b3484df,aad7ea7e5c02f41d,6160882513197af3,b106afba1a18faa9,2f9bca45ef842a3b,d8fffc05afaaa981,04135bb812a0d66e,7c511cc23ff85d14,c8b20adc9d4978e0,bdb298c6aa71a298,d99fbeeb53d38847
 env	DM_VK_UPSCALER_SQUARE_CS=1fdc85178b60f6ce,a335c1db6270c355,9327ea56aafa15b9,8df148d58b7cbe8e,927ceaf3cf1be240,fa3033d05c0a41d6,48d00da84b3484df,aad7ea7e5c02f41d,6160882513197af3,b106afba1a18faa9,2f9bca45ef842a3b,d8fffc05afaaa981,04135bb812a0d66e,7c511cc23ff85d14,c8b20adc9d4978e0,bdb298c6aa71a298,d99fbeeb53d38847
 # Memory budget, texture prefetch, two-stage replay, occlusion bypass, and GPU clock floor
-env	DM_VK_IMAGE_BUDGET_MB=3072
+env	DM_VK_IMAGE_BUDGET_MB=2048
 env	DM_VK_MT_REPLAY=2
 env	DM_VK_OCCLUSION=0
-env	DM_GPU_FLOOR_AUTO=1
+env	DM_GPU_FLOOR_AUTO=0
 env	DM_GPU_FLOOR_HOLD=1
 # Bundled Mesa Turnip A830 (OOT-fix24) zero-cut compiler and driver optimizations (harmlessly ignored on non-Turnip drivers)
 env	TU_DEBUG=nolrz,hiprio,nocb,sysmem

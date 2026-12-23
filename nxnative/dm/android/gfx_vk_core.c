@@ -2121,15 +2121,42 @@ static void descriptor_pools_reset(vksub_t *s) {   // called only after the slot
     if (s->ndp > DP_KEEP) { static int nl; if (nl++ < 8) VKLOG("descriptor pools: %d of this slot's destroyed after its submission (%d kept; %.0f MB of GPU memory mapped now)", s->ndp - DP_KEEP, DP_KEEP, kgsl_mapped() / 1048576.0); s->ndp = DP_KEEP; }
     s->dp_cur = 0; s->dp_counted = -1;
 }
+enum { MESH_ARENA_POOL_MAX = 2 };
+static vk_mesh_arena_t g_mesh_pool[MESH_ARENA_POOL_MAX];
+static int g_mesh_pool_n;
+static void mesh_arena_put(vk_mesh_arena_t *a) {
+    if (!a->b) return;
+    a->used = 0; a->pp_half = 0; a->noted = 0;
+    if (g_mesh_pool_n < MESH_ARENA_POOL_MAX) {
+        g_mesh_pool[g_mesh_pool_n++] = *a;
+    } else {
+        vkDestroyBuffer(V.dev, a->b, NULL);
+        if (a->m) vkFreeMemory(V.dev, a->m, NULL);
+    }
+    memset(a, 0, sizeof *a);
+}
+int vk_mesh_arena_take(vk_mesh_arena_t *a, VkDeviceSize size) {
+    for (int i = g_mesh_pool_n - 1; i >= 0; i--) {
+        if (g_mesh_pool[i].size == size) {
+            *a = g_mesh_pool[i];
+            g_mesh_pool[i] = g_mesh_pool[--g_mesh_pool_n];
+            a->used = 0; a->pp_half = 0; a->noted = 0; a->bad = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
 static void slot_recycle(vksub_t *s) {   // the GPU has passed this slot's last submission: free what it held, rewind its allocators
     if (g_prereset < 0) { const char *e = getenv("DM_VK_X_NOPRERESET"); g_prereset = !(e && atoi(e)); }
     // Query results are consumed on the completion thread; a GPU fence alone must not allow their pools to be reset first.
     { extern int g_prof_on; extern uint64_t g_prof3_ns[5]; struct timespec a, b; if (g_prof_on) clock_gettime(CLOCK_MONOTONIC, &a);
       if (g_prereset || pass_times_on()) mtl_wait_prereset(s->fence); else if (s->nocc) mtl_wait(s->fence, ~0ull); else wait_fence(s->fence);
       if (g_prof_on) { clock_gettime(CLOCK_MONOTONIC, &b); __atomic_add_fetch(&g_prof3_ns[0], (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)), __ATOMIC_RELAXED); } }   // (DM_VK_PROF_SLOW: slot waits)
-    // No earlier GPU consumer can still read this slot's mesh outputs. Rewind
-    // only here, never on a logical-queue or descriptor-cache epoch change.
-    s->mesh_arena.used = 0; s->mesh_arena.pp_half = 0;
+    // No earlier GPU consumer can still read this slot's mesh outputs. Return
+    // the arena to a small 2-entry pool (freeing any excess) so idle slots do
+    // not permanently hoard hundreds of MB of device memory.
+    if (s->mesh_arena.b) mesh_arena_put(&s->mesh_arena);
+    else { s->mesh_arena.used = 0; s->mesh_arena.pp_half = 0; }
     pthread_mutex_lock(&g_df_mu); dfree_t *df = s->df; int ndf = s->ndf; s->df = NULL; s->ndf = s->capdf = 0; pthread_mutex_unlock(&g_df_mu);   // the list taken whole: a game thread may add to it meanwhile
     for (int i = 0; i < ndf; i++) {
         dfree_t *d = &df[i];

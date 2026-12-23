@@ -152,6 +152,7 @@ typedef struct {
     int bad, noted, pp_half;
 } vk_mesh_arena_t;
 vk_mesh_arena_t *vk_sub_mesh_arena(void);
+int vk_mesh_arena_take(vk_mesh_arena_t *a, VkDeviceSize size);
 VkCommandBuffer vk_upload_cmd(void);   // the current submission's upload command buffer (runs before the main one)
 void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize *off);   // host-visible memory that lives until this submission completes
 // Bounded staging for a texture's first upload once this submission's scratch is over DM_VK_SCRATCH_MAX_MB (gfx_vk_tex.c pkg_upload): one 128 MB buffer and a command

@@ -2597,6 +2597,7 @@ static void *prewarm_thread(void *arg) {
         pthread_mutex_unlock(&g_pipe_mu);
         size_t d = __atomic_add_fetch(&g_pw_done, 1, __ATOMIC_RELAXED);
         if (d == g_pw_lim || d % 500 == 0) VKLOG("prewarm: %zu of %zu pipelines", d, g_pw_lim);
+        usleep(5000);
     }
     return NULL;
 }
@@ -2646,11 +2647,10 @@ static void prewarm_start(void) {
     // rewrite the file with the records read (dropping a torn last record and the skipped), then append to it
     g_prec = fopen(path, "wb"); if (g_prec) { fwrite(hdr, sizeof hdr, 1, g_prec); if (g_pw_n) fwrite(g_pw, sizeof(pkey), g_pw_n, g_prec); fflush(g_prec); }
     if (!g_pw_n || getenv("DM_VK_NOPREWARM")) { VKLOG("prewarm: %zu pipelines recorded%s", g_pw_n, g_pw_n ? ", off (DM_VK_NOPREWARM)" : ""); return; }
-    long nc = sysconf(_SC_NPROCESSORS_ONLN); int nt = !vk_gpl_on() ? 1 : (nc >= 8 ? 3 : nc >= 4 ? 2 : 1);
-    // At most the list's first DM_VK_PREWARM_MAX entries are made (default 3000, 0 = all; droidplay-core prewarm_thread's PREWARM_MAX): the list only grows, and
-    // making all of a long one kept the cores busy into play. The rest stay in the file, and the driver's pipeline cache still holds what they built before
-    // With pipeline libraries (Turnip) and a deduplicated list the default is all of it: a pipeline whose parts the cache holds costs lookups and a link (~1 ms)
-    { const char *e = getenv("DM_VK_PREWARM_MAX"); size_t mx = e ? (size_t)strtoul(e, NULL, 10) : g_pw_dedup && vk_gpl_on() ? 0 : 3000; g_pw_lim = mx && g_pw_n > mx ? mx : g_pw_n; }
+    int nt = 1;   // single low-priority prewarm thread avoids thermal spikes (100C+) when warm-up / gameplay run concurrently
+    // Cap default prewarm at 1500 entries so large recorded lists (5000+ pipelines) do not hoard multi-GB RSS at startup;
+    // with GPL, any remaining pipeline links in <1 ms on first sight from the pipeline cache.
+    { const char *e = getenv("DM_VK_PREWARM_MAX"); size_t mx = e ? (size_t)strtoul(e, NULL, 10) : 1500; g_pw_lim = mx && g_pw_n > mx ? mx : g_pw_n; }
     VKLOG("prewarm: %zu recorded pipelines on %d threads%s", g_pw_lim, nt, g_pw_lim < g_pw_n ? " (the first of the list, DM_VK_PREWARM_MAX)" : "");
     pwm_open();
     for (int i = 0; i < nt; i++) { pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_create(&t, &a, prewarm_thread, (void *)(intptr_t)i); pthread_attr_destroy(&a); }
@@ -3049,6 +3049,7 @@ static void *warm_thread(void *arg) {
         atomic_store(&W.slot[me].item, j); atomic_store(&W.slot[me].since, a);
         int ok = warm_one(w);
         int64_t b = (int64_t)tick(); atomic_store(&W.slot[me].since, 0);
+        if (mode == 2) usleep(25000);   // keep background warm-up thermally cool during active play
         atomic_fetch_add(ok ? &W.made : &W.failed, 1);
         pthread_mutex_lock(&W.mu); W.st[j] = 2; while (W.water < W.n && W.st[W.water] == 2) W.water++;
         if (slow_s > 0 && b - a > (int64_t)slow_s * 1000000000ll && !w->late) {   // a slow one: late from the next warm-up on
@@ -3207,7 +3208,7 @@ static void gpl_warm_start(void) {
 
 // ---- async monolithic promotion (DM_VK_GPL_PROMOTE=1): GPL links draw immediately on first sight (zero hitch), then this single low-priority
 // worker compiles the cross-stage optimized monolithic pipeline in the background and swaps it into g_pipes (keeping the old GPL handle alive).
-enum { PROMO_Q = 2048 };
+enum { PROMO_Q = 256, PROMO_MAX = 64 };
 static pkey g_promo_q[PROMO_Q];
 static uint32_t g_promo_h, g_promo_t;
 static int g_promo_started;
@@ -3238,8 +3239,8 @@ static void *promo_thread(void *arg) {
             nvn_hm_put(&g_pipes, &k, mp);   // old GPL handle stays alive so in-flight CBs remain valid
             pthread_mutex_unlock(&g_pipe_mu);
             __atomic_add_fetch(&g_pipe_promo_gen, 1, __ATOMIC_RELEASE);
-            vk_pipeline_cache_changed();
             g_promo_done++; g_promo_ns += dt;
+            if (g_promo_done == 16 || g_promo_done == PROMO_MAX) vk_pipeline_cache_changed();
             if (g_promo_done == 1 || g_promo_done % 25 == 0)
                 VKLOG("monolithic promotion: %llu hot pipelines promoted (avg %.1f ms, last %.1f ms)", (unsigned long long)g_promo_done, g_promo_ns / 1e6 / g_promo_done, dt / 1e6);
         }
@@ -3249,7 +3250,7 @@ static void *promo_thread(void *arg) {
 }
 static void promo_push(const pkey *k) {
     pthread_mutex_lock(&g_promo_mu);
-    if (!nvn_hm_get(&g_promo_seen, k) && g_promo_h - g_promo_t < PROMO_Q) {
+    if (g_promo_h < PROMO_MAX && !nvn_hm_get(&g_promo_seen, k) && g_promo_h - g_promo_t < PROMO_Q) {
         nvn_hm_put(&g_promo_seen, k, (void *)1);
         g_promo_q[g_promo_h % PROMO_Q] = *k; g_promo_h++;
         if (!g_promo_started) {
@@ -6118,7 +6119,7 @@ static int prepare_draw(int prim, int indexed) {
             static struct { VkPipeline p; uint16_t n; } ph[1024];
             unsigned pi = (unsigned)(((uintptr_t)p * 0x9E3779B97F4A7C15ull) >> 54);
             if (ph[pi].p != p) { ph[pi].p = p; ph[pi].n = 1; }
-            else if (ph[pi].n < 17 && ++ph[pi].n == 16) promo_push(&k);
+            else if (ph[pi].n < 257 && ++ph[pi].n == 256) promo_push(&k);
         }
     }
     if (var == 1) { vkCmdSetDepthBias(cb, 0, 0, 0); memset(&g_bc.po, 0xff, sizeof g_bc.po); }
@@ -8090,6 +8091,7 @@ static mesh_buf mesh_alloc(VkDeviceSize n) {   // GPU-only memory for this draw:
     mesh_buf r; g_mesh_alloc_p = NULL; n = (n + 255) & ~255ull; if (!n) n = 256;
     if (!g_mesh_arena.b && !g_mesh_arena.bad) {
         const char *e = getenv("DM_VK_MESH_ARENA_MB"); VkDeviceSize mb = e && atoi(e) > 0 ? (VkDeviceSize)atoi(e) : 48;
+        if (vk_mesh_arena_take(&g_mesh_arena, mb << 20)) goto arena_ready;
         VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, mb << 20, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
                                  | (V.has_bda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0), VK_SHARING_MODE_EXCLUSIVE};   // (a device address: the firmware mesh draw's indirect counts, fwmesh_draw)
         VkMemoryRequirements rq; VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -8100,6 +8102,7 @@ static mesh_buf mesh_alloc(VkDeviceSize n) {   // GPU-only memory for this draw:
             else { g_mesh_arena.size = mb << 20; VKLOG("mesh emulation: %llu MB arena private to this submission slot", (unsigned long long)mb); } }
         if (g_mesh_arena.bad) VKLOG("[RED] mesh emulation: no arena (vkCreateBuffer / vkAllocateMemory failed); the outputs go to the submission's scratch memory");
     }
+arena_ready:;
     if (!g_mesh_dump_on && g_mesh_arena.b && g_mesh_arena.used + n <= g_mesh_arena.size) { r.b = g_mesh_arena.b; r.off = g_mesh_arena.used; r.len = n; g_mesh_arena.used += n; return r; }
     if (g_mesh_arena.b && !g_mesh_arena.noted++) VKLOG("mesh emulation: the arena (%llu MB) is full this submission; the rest of its mesh draws use scratch memory (DM_VK_MESH_ARENA_MB)", (unsigned long long)(g_mesh_arena.size >> 20));
     g_mesh_alloc_p = vk_scratch(n, 256, &r.b, &r.off); r.len = n; return r;
