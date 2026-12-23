@@ -734,6 +734,7 @@ static VkRenderingAttachmentInfo P_ca[8], P_da, P_sa; static VkRenderingInfo P_r
 // Keep writable aliases and route inactive duplicates to the first writer, or
 // the first slot when none writes. Distinct views/layers are never combined.
 static VkImageView P_alias_views[8]; static uint8_t P_alias[8];
+static uint32_t g_pruned_color;
 static void color_alias_map(uint32_t n, const VkImageView views[8], uint32_t mask, uint8_t map[8]) {
     for (uint32_t i=0;i<8;i++) map[i]=(uint8_t)i;
     for (uint32_t i=0;i<n && i<8;i++) if (views[i] && map[i]==i) {
@@ -743,6 +744,7 @@ static void color_alias_map(uint32_t n, const VkImageView views[8], uint32_t mas
     }
 }
 static void bind_chmask(uint32_t mask) {
+    if (g_pruned_color && mask) vk_end_pass();
     if (S.pass_open && mask!=S.chmask.mask) {
         uint8_t map[8];color_alias_map((uint32_t)S.ncol,P_alias_views,mask,map);
         if (memcmp(map,P_alias,sizeof map)) vk_end_pass();
@@ -862,6 +864,18 @@ static vkimg_t *g_lrz_prev;
 void vk_lrz_forget(vkimg_t *im) { if (g_lrz_prev == im) g_lrz_prev = NULL; }   // an image dropped (gfx_vk_tex.c img_drop)
 // 0: no pass could be begun (no render pass or framebuffer, and no dynamic rendering to fall back on): the caller records nothing that needs one
 static void pass_journal_pass(const char *event);
+// Omit LOAD-only colour targets from uncommitted single-sample depth passes when all colour channels are masked.
+static void prune_masked_color(void) {
+    if (S.pass_open != 2 || S.chmask.mask || S.samples != 1 || S.ms.a2c || g_mrt_active ||
+        !(S.daspect & VK_IMAGE_ASPECT_DEPTH_BIT)) return;
+    for (int i = 0; i < S.ncol; i++) if (P_ca[i].imageView &&
+        (P_ca[i].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD || P_ca[i].resolveImageView ||
+         !P_att[i].im)) return;
+    for (int i = 0; i < S.ncol; i++) if (P_ca[i].imageView) {
+        g_pruned_color |= 1u << i;
+        P_ca[i].imageView = VK_NULL_HANDLE; S.cfmt[i] = VK_FORMAT_UNDEFINED; P_att[i].im = NULL;
+    }
+}
 static int pass_commit(void) {
     if (S.pass_open != 2) return S.pass_open == 1;
     vkimg_t *dim = S.daspect ? P_att[8].im : NULL;
@@ -1469,7 +1483,7 @@ void vk_end_pass(void) {
     if (S.pass_open == 1) { pass_journal_pass("end"); vk_occ_end(); if (S.rp_pass) vkCmdEndRenderPass(vk_cmd()); else vkCmdEndRendering(vk_cmd()); if (P_sm.dst) self_mrt_copy(vk_cmd(), 1); { extern uint64_t g_vk_pass_key; g_vk_pass_key = S.sh[1] ? S.sh[1]->key : 0; } void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws); vk_pass_ts(1, S.pass_w, S.pass_h, (uint32_t)(S.cfmt[0] & 0xffff) | ((uint32_t)(S.cfmt[1] & 0xffff) << 16), (uint32_t)g_pass_draws | (g_pass_draws ? (uint32_t)((g_pass_bb[2] - g_pass_bb[0]) & 0xffff) << 16 : 0));  pass_dump(); if (g_x_tracepass >= 0 && g_sub_pass - 1 == g_x_tracepass) { setenv("DM_VK_TRACE_PASS", "-1", 1); g_x_tracepass = -1; } }
     if (S.pass_open == 1 && g_lin_back && g_pass_draws) lin_back();
     if (S.pass_open == 1) crumb_mark(0);
-    S.pass_open = 0; S.bound_pipe = VK_NULL_HANDLE; g_tf_in_pass = 0; P_sm.dst = NULL;
+    S.pass_open = 0; g_pruned_color = 0; S.bound_pipe = VK_NULL_HANDLE; g_tf_in_pass = 0; P_sm.dst = NULL;
 }
 // a pass end before something that reads or writes pool memory other than through a uniform binding (copies, fills, dispatches, buffer ↔ texture
 // copies, the submission's end): the deferred uniform updates land first (draws read them through their shadows, so ordinary pass ends keep them)
@@ -1622,6 +1636,7 @@ static void self_mrt_copy(VkCommandBuffer cb, int back) {   // the level's layer
 }
 static int begin_pass(void) {
     if (S.pass_open) return 1;
+    g_pruned_color = 0;
     int psplit = g_psplit_now; g_psplit_now = 0;   // a pass split (prepare_draw): taken before any early return, so the flag never forces a later pass's cut
     VkCommandBuffer cb = vk_cmd_peek();
     VkRenderingAttachmentInfo *ca = P_ca; memset(ca, 0, sizeof P_ca);
@@ -2085,6 +2100,7 @@ static int clear_masked(const p_clear_color *c, VkRect2D r) {   // 1 = done
     return 1;
 }
 static void clear_color(const p_clear_color *c) {
+    if (g_pruned_color) vk_end_pass();
     if (!begin_pass()) return;
     if (c->index < 0 || c->index >= S.ncol) return;
     p_clear_color mapped=*c;mapped.index=P_alias[c->index];c=&mapped;
@@ -5961,7 +5977,11 @@ static int prepare_draw(int prim, int indexed) {
     else if (g_psplit > 0 && S.pass_open == 1 && g_pass_draws == (uint64_t)g_psplit && S.daspect && !g_psplit_depth) { static int n; if (n++ < 3) VKLOG("pass split: pass %d (%ux%u) has depth (format %d): not split", g_sub_pass - 1, S.pass_w, S.pass_h, S.dfmt); }
     for (int st = 0; st < 3; st++) if (!(st == 1 && S.rast_discard)) stage_storage_prepare(st, S.sh[st]);
     if (g_order_pending) { g_order_pending = 0; g_order_check = S.pass_open == 1; }   // an order-only barrier kept the pass open: decided below, once the draw's images are known
-    if (!begin_pass() || !mrt_prepare(g_claim_draw.count, g_claim_draw.instances, prim, g_claim_draw.indirect, indexed) || !pass_commit()) { g_vkst.skip_rt++; return 0; }
+    if (g_pruned_color && S.ms.a2c) vk_end_pass();
+    if (!begin_pass() || !mrt_prepare(g_claim_draw.count, g_claim_draw.instances, prim, g_claim_draw.indirect, indexed)) { g_vkst.skip_rt++; return 0; }
+    prune_masked_color();
+    if (!pass_commit()) { g_vkst.skip_rt++; return 0; }
+    uint32_t pruned_for_draw = g_pruned_color;
     if (g_x_tracepass >= 0 && g_sub_pass - 1 == g_x_tracepass) g_tracing = 1;
     uint64_t t0 = tick();
     VkCommandBuffer cb = vk_cmd();
@@ -6031,7 +6051,9 @@ static int prepare_draw(int prim, int indexed) {
         g_order_check = 0; vkshader_t *fs = k.raster_discard ? NULL : S.sh[1];
         if (g_pass_wmem || shader_wmem(S.sh[0]) || shader_wmem(fs) || shader_wmem(S.sh[2]) || order_feedback(3)) {
             uint64_t tq4 = g_prof_on ? tick() : 0; g_order_ended++; vk_end_pass(); vk_img_barrier_all(vk_cmd()); if (g_prof_on) g_prof2_ns[3] += tick() - tq4;
-            if (!begin_pass() || !mrt_prepare(g_claim_draw.count, g_claim_draw.instances, prim, g_claim_draw.indirect, indexed) || !pass_commit()) { g_vkst.skip_rt++; return 0; }
+            if (!begin_pass() || !mrt_prepare(g_claim_draw.count, g_claim_draw.instances, prim, g_claim_draw.indirect, indexed)) { g_vkst.skip_rt++; return 0; }
+            if (pruned_for_draw) prune_masked_color();
+            if (!pass_commit()) { g_vkst.skip_rt++; return 0; }
             cb = vk_cmd();
         } else g_order_kept++;
     }

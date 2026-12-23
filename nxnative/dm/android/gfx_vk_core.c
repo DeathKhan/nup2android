@@ -2261,7 +2261,6 @@ static void sub_stats(const char *what, int part) {   // the submission so far: 
 static VkFence feed_fence_take(void); static VkFence g_feed_last; static const void *g_feed_sub;   // (DM_VK_IDLE_FEED, below)
 static int vk_cmd_split_(void) {
     vksub_t *s = cur(); if (s->nmain_used >= MAIN_CBS || s->nup_used >= MAIN_CBS) { static int said; if (!said++) sub_stats("a long submission: no parts left, the rest goes in the last", s->nmain_used); return 0; }
-    pools_readback_barrier(s->main);
     { extern int g_cs_chain; if (g_cs_chain) { g_cs_chain = 0; vk_img_barrier_all(s->main); } }   // (a run of dispatches left open: vk_cmd)
     if (vkEndCommandBuffer(s->main) < 0) { s->cb_err = 1; static int n; if (n++ < 3) VKLOG("[RED] a part of a long submission was refused at its end (part %d)", s->nmain_used); }
     // what is recorded so far goes to the GPU now, as a submission of its own (with its uploads first): Adreno refuses a single submission past about
