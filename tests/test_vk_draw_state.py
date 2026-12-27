@@ -11,8 +11,8 @@ DM = Path(__file__).resolve().parents[1] / 'nxnative/dm'
 @unittest.skipUnless(shutil.which('cc'), 'host compiler required')
 class DrawState(unittest.TestCase):
     def test_static_ranges(self):
-        src = (DM / 'android/gfx_vk_exec.c').read_text()
-        obj = (DM / 'gfx/nvn/nvn_obj.h').read_text()
+        src = (DM / 'android/gfx_vk_exec.c').read_text(encoding='utf-8')
+        obj = (DM / 'gfx/nvn/nvn_obj.h').read_text(encoding='utf-8')
         start = obj.index('enum {\n    OP_END,')
         ops = obj[start:obj.index('\n};', start) + 3]
         helpers = src[src.index('static int g_fd_static_clean;'):src.index('static int fd_same(')]

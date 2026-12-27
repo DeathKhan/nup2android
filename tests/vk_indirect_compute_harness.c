@@ -191,6 +191,8 @@ static void indirect_dispatch(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off) 
 uint64_t g_vk_pass_key;   /* gfx_vk_core.c: the dispatch being timed (droidplay-core b631fa11b) */
 /* CORE */
 /* REPLAY */
+// Compute-only submissions should never put a live mesh allocation.
+static void mesh_arena_put(vk_mesh_arena_t *a) { assert(!a->b); }
 /* LIFECYCLE */
 static VkDescriptorSet cached_stage(int st, vkshader_t *s, uint32_t *offsets) { return /* STAGE_CALL */; }
 

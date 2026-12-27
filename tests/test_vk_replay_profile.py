@@ -12,10 +12,10 @@ ANDROID = Path(__file__).resolve().parents[1] / 'nxnative/dm/android'
 class ReplayProfile(unittest.TestCase):
     @unittest.skipUnless(shutil.which('cc'), 'host compiler required')
     def test_complete_windows_and_nested_timers(self):
-        core = (ANDROID / 'gfx_vk_core.c').read_text()
+        core = (ANDROID / 'gfx_vk_core.c').read_text(encoding='utf-8')
         begin = core.index('void mtl_sub_begin(void) {')
         self.assertLess(core.index('vk_prof_begin();', begin), core.index('slot_recycle(s);', begin))
-        src = (ANDROID / 'gfx_vk_exec.c').read_text()
+        src = (ANDROID / 'gfx_vk_exec.c').read_text(encoding='utf-8')
         declarations = src[src.index('int g_prof_on;'):src.index('static int g_async_pipe =')]
         start = src[src.index('static uint64_t nested_tex,'):src.index('void vk_exec_reset(void)')]
         end = src[src.index('void vk_prof_end(void) {'):src.index('// Linear render targets (NVN')]

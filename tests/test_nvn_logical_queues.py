@@ -280,7 +280,10 @@ static void check_layout(void) {
  uint64_t next[]={ctl_e(CTL_CHUNK,base.bytes,base.n),ctl_e(CTL_CHUNK,draw.bytes,draw.n),
      ctl_e(CTL_CHUNK,changed.bytes,changed.n),ctl_e(CTL_CHUNK,base.bytes,base.n),
      ctl_e(CTL_CHUNK,tail.bytes,tail.n),ctl_e(CTL_CHUNK,base.bytes,base.n)|CTL_LAST};
- uint64_t first[]={ctl_e(CTL_CHUNK,base.bytes,base.n),ctl_e(CTL_CHUNK,draw.bytes,draw.n),ctl_e(CTL_LINK,next,0)};
+ // The link target must also fit the 47-bit address field on arm64.
+ commands link={0};
+ memcpy(cmd_bytes(&link),next,sizeof next);
+ uint64_t first[]={ctl_e(CTL_CHUNK,base.bytes,base.n),ctl_e(CTL_CHUNK,draw.bytes,draw.n),ctl_e(CTL_LINK,link.bytes,0)};
  int old=nq_layout; nq_layout=1;
  nq_job j={0}; nq_flatten(&j,(const void *)first); nq_end(&j);
  nq_layout=old;

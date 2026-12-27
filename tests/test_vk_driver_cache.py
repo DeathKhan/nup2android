@@ -39,6 +39,9 @@ def harness():
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef _WIN32
+#define setenv(name, value, overwrite) _putenv_s(name, value)
+#endif
 #include <string.h>
 #include "dmsh_abi.h"
 static struct { VkDevice dev; VkPhysicalDeviceProperties props; int has_bda; } V;

@@ -115,6 +115,7 @@ input() { echo "$*"; }
             b.cmd_run(args)
         restore.assert_called_once_with()
 
+    @unittest.skipIf(sys.platform == 'win32', 'Android shell fixture requires POSIX paths and process semantics')
     def test_roster_and_crash_markers_are_per_tag(self):
         import subprocess
         import tempfile
@@ -188,6 +189,7 @@ input() { echo "$*"; }
             self.assertEqual(adb.call_args.kwargs["retries"], 1)
             self.assertIn("nohup sh -c", adb.call_args.args[0][1])
 
+    @unittest.skipIf(sys.platform == 'win32', 'Android shell fixture requires POSIX paths and process semantics')
     def test_detached_passes_restore_without_host(self):
         import subprocess
         import tempfile

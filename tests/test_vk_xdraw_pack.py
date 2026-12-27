@@ -12,8 +12,8 @@ ROOT = Path(__file__).resolve().parents[1] / "nxnative/dm/android"
 @unittest.skipUnless(shutil.which("cc"), "host C compiler required")
 class PackedDraw(unittest.TestCase):
     def test_deferred_packets(self):
-        exe = (ROOT / "gfx_vk_exec.c").read_text()
-        dq = (ROOT / "gfx_vk_dq.c").read_text()
+        exe = (ROOT / "gfx_vk_exec.c").read_text(encoding='utf-8')
+        dq = (ROOT / "gfx_vk_dq.c").read_text(encoding='utf-8')
 
         def section(src, begin, end):
             i = src.index(begin)

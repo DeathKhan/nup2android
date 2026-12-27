@@ -22,7 +22,7 @@ class DescriptorPool(unittest.TestCase):
         start = source.index("static VkDescriptorSet descriptor_alloc_set(")
         allocate = source[start:source.index("static VkDescriptorSet native_arena_alloc_set(", start)]
         start = source.index("static int descriptor_large_reuse(")
-        reset = source[start:source.index("static void slot_recycle(", start)]
+        reset = source[start:source.index("enum { MESH_ARENA_POOL_MAX", start)]
         lease = source[source.index("uint64_t vk_descriptor_lease("):source.index("// ---------------- submissions: begin, CPU-visible effects, commit")]
         oversized = "\n".join(line for line in source.splitlines()
                               if line.startswith("enum { DPX_KEEP") or line.startswith("typedef struct { VkDescriptorPool pool;") or line.startswith("static uint64_t g_descriptor_lease"))

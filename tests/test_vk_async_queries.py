@@ -55,6 +55,7 @@ typedef struct { int xfb,nbind; dmsv_bind *b; } vkshader_t;
 typedef struct { uint64_t key[3]; uint32_t alt; int raster_discard; } pkey;
 typedef struct { uint64_t rt_frames; int w,h,nvn_format; } vkimg_t;
 typedef struct { VkPipeline values[32]; } nvn_hmap;
+static uint32_t g_pipe_promo_gen;
 static nvn_hmap g_pipes;
 static pthread_mutex_t g_pipe_mu=PTHREAD_MUTEX_INITIALIZER,g_apq_mu=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_pipe_ready=PTHREAD_COND_INITIALIZER,g_apq_cv=PTHREAD_COND_INITIALIZER;

@@ -58,7 +58,9 @@ enum { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO=1,VK_QUERY_TYPE_OCCLUSION=0,
 #define DM_GAME_RENDER_COND 0
 #define MAIN_CBS 32
 typedef struct { int kind; volatile uint32_t *val; uint32_t mode,v; uint64_t addr; uint32_t type; int q; } post_op;
-typedef struct { uint64_t used; int pp_half; } vk_mesh_arena_t;
+typedef struct { uint64_t used; int pp_half; uintptr_t b; } vk_mesh_arena_t;
+// These query-only submissions never acquire a mesh buffer.
+static void mesh_arena_put(vk_mesh_arena_t *a) { assert(!a->b); }
 typedef struct { VkQueryPool *oq; int noq,capoq,nocc,nmain_used,ncq; VkCommandBuffer main,mains[MAIN_CBS]; int nmain_sent,nup_used; TRACE_FIELD post_op *post; int npost,cappost; uint64_t fence; vk_mesh_arena_t mesh_arena; } vksub_t;
 static vksub_t g_slot[2];
 static int g_cur, g_prereset, in_pass, begin_calls, end_calls, reset_calls, get_calls, last_flags, creates;

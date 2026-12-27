@@ -87,12 +87,14 @@ int main(void) {
         split = function(source, "static int vk_cmd_split_(void) {")
         commit = function(source, "uint64_t mtl_sub_commit(void) {")
         completion = function(source, "static void *completion_main(void *a) {")
-        for body in (split, commit):
-            # Keep publication at native part boundaries, including parts sent early.
-            self.assertLess(body.index("pools_readback_barrier(s->main)"),
-                            body.index("vkEndCommandBuffer(s->main)"))
-            self.assertLess(body.index("pools_readback_barrier(s->main)"),
-                            body.index("vkQueueSubmit("))
+        # Early parts stay GPU-only. The last part publishes all prior writes
+        # on the queue before completion hands the data to the CPU.
+        self.assertNotIn("pools_copy_back(", split)
+        self.assertLess(split.index("vkEndCommandBuffer(s->main)"), split.index("vkQueueSubmit("))
+        self.assertLess(commit.index("pools_readback_barrier(s->main)"),
+                        commit.index("vkEndCommandBuffer(s->main)"))
+        self.assertLess(commit.index("pools_readback_barrier(s->main)"),
+                        commit.index("vkQueueSubmit("))
         self.assertLess(completion.index("wait_fence(c->fence)"),
                         completion.index("pools_copy_back("))
         self.assertLess(completion.index("pools_copy_back("),
