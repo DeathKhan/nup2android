@@ -12,6 +12,7 @@ NX2A_DEVICE, NX2A_PACKAGE, or NX2A_GAME) -- never hard-coded.
 import argparse
 import os
 import re
+import secrets
 import shlex
 import subprocess
 import sys
@@ -106,12 +107,12 @@ def stash_exists():
     )
 
 
-def restore_daily():
+def restore_script():
     fdir = shlex.quote(device.FILES)
     stash = shlex.quote(f"{device.FILES}/{STASH_REL}")
     libdir = shlex.quote(app_lib_dir())
     pkg = shlex.quote(device.PKG)
-    script = f"""
+    return f"""
 set -e
 am force-stop {pkg} >/dev/null 2>&1 || true
 if [ -d {stash} ]; then
@@ -134,6 +135,8 @@ if [ -d {stash} ]; then
   if [ -f {TMP_DIR}/daily_libvulkan_freedreno.so ]; then
     cp {TMP_DIR}/daily_libvulkan_freedreno.so {libdir}/libvulkan_freedreno.so
     chmod 755 {libdir}/libvulkan_freedreno.so
+  elif [ -f {TMP_DIR}/driver_was_absent ]; then
+    rm -f {libdir}/libvulkan_freedreno.so
   fi
   rmdir {stash} || exit 1
   echo RESTORED_DAILY
@@ -144,21 +147,26 @@ rm -rf {TMP_DIR}
 svc power stayon false >/dev/null 2>&1 || true
 if [ -e /sys/class/kgsl/kgsl-3d0/devfreq/min_freq ]; then echo 160000000 > /sys/class/kgsl/kgsl-3d0/devfreq/min_freq 2>/dev/null || su -c "echo 160000000 > /sys/class/kgsl/kgsl-3d0/devfreq/min_freq" </dev/null >/dev/null 2>&1 || true; fi
 """
-    out = sh(script).strip()
+
+
+def restore_daily():
+    # Do not race a detached worker. Its own EXIT trap runs the same restore.
+    guard = f"""
+if [ -f {TMP_DIR}/worker.pid ] && kill -0 "$(cat {TMP_DIR}/worker.pid)" 2>/dev/null; then
+    echo "On-device benchmark still running" >&2
+    exit 1
+fi
+"""
+    out = sh(guard + restore_script()).strip()
     print(f"[bench] restore: {out}")
 
 
-def stash_daily(bench_tag, host_so, driver_so, extra_envs, gpu_freq_mhz, *, prewarm_recorded=False):
+def stash_script(bench_tag, extra_envs, gpu_freq_mhz, *, prewarm_recorded=False):
     fdir = shlex.quote(device.FILES)
     stash = shlex.quote(f"{device.FILES}/{STASH_REL}")
     cdir = shlex.quote(f"{device.FILES}/{CACHE_REL}/{bench_tag}")
     libdir = shlex.quote(app_lib_dir())
     pkg = shlex.quote(device.PKG)
-
-    if host_so:
-        adb(["push", host_so, f"{TMP_DIR}/test_libdmhost.so"])
-    if driver_so:
-        adb(["push", driver_so, f"{TMP_DIR}/test_libvulkan_freedreno.so"])
 
     # NOPREWARM is a presence check. Assigning it "0" still disables both
     # workers. Leave it out when replaying a tag's recorded pipelines.
@@ -184,7 +192,7 @@ def stash_daily(bench_tag, host_so, driver_so, extra_envs, gpu_freq_mhz, *, prew
     env_lines.extend(extra_envs)
     env_append = "\n".join(env_lines)
 
-    script = f"""
+    return f"""
 set -e
 am force-stop {pkg} >/dev/null 2>&1 || true
 mkdir -p {cdir}
@@ -208,27 +216,48 @@ cat >> {fdir}/env.txt << 'EOF_BENCH_ENV'
 {env_append}
 EOF_BENCH_ENV
 if [ -f {TMP_DIR}/test_libdmhost.so ]; then
-  cp {libdir}/libdmhost.so {TMP_DIR}/daily_libdmhost.so
+  cp {libdir}/libdmhost.so {TMP_DIR}/daily_libdmhost.so.part
+  mv {TMP_DIR}/daily_libdmhost.so.part {TMP_DIR}/daily_libdmhost.so
   cp {TMP_DIR}/test_libdmhost.so {libdir}/libdmhost.so
   chmod 755 {libdir}/libdmhost.so
 fi
 if [ -f {TMP_DIR}/test_libvulkan_freedreno.so ]; then
-  cp {libdir}/libvulkan_freedreno.so {TMP_DIR}/daily_libvulkan_freedreno.so
+  if [ -f {libdir}/libvulkan_freedreno.so ]; then
+    cp {libdir}/libvulkan_freedreno.so {TMP_DIR}/daily_libvulkan_freedreno.so.part
+    mv {TMP_DIR}/daily_libvulkan_freedreno.so.part {TMP_DIR}/daily_libvulkan_freedreno.so
+  else
+    # A shared port has no private driver. Never change the provider.
+    touch {TMP_DIR}/driver_was_absent
+  fi
   cp {TMP_DIR}/test_libvulkan_freedreno.so {libdir}/libvulkan_freedreno.so
   chmod 755 {libdir}/libvulkan_freedreno.so
 fi
 """
-    sh(script)
+
+def upload_libraries(directory, host_so, driver_so):
+    if host_so:
+        adb(["push", host_so, f"{directory}/test_libdmhost.so"])
+    if driver_so:
+        adb(["push", driver_so, f"{directory}/test_libvulkan_freedreno.so"])
+
+
+def stash_daily(bench_tag, host_so, driver_so, extra_envs, gpu_freq_mhz, *, prewarm_recorded=False):
+    upload_libraries(TMP_DIR, host_so, driver_so)
+    sh(stash_script(bench_tag, extra_envs, gpu_freq_mhz, prewarm_recorded=prewarm_recorded))
     print(f"[bench] daily-driver stashed safely; active bench tag = {bench_tag}")
 
 
-def save_bench_cache(bench_tag):
+def cache_script(bench_tag):
     fdir = shlex.quote(device.FILES)
     cdir = shlex.quote(f"{device.FILES}/{CACHE_REL}/{bench_tag}")
-    sh(
+    return (
         f'for name in {BENCH_FILES}; do if [ -f {fdir}/"$name" ]; then '
-        f'mv -f {fdir}/"$name" {cdir}/"$name" || exit 1; else rm -f {cdir}/"$name" || exit 1; fi; done',
+        f'mv -f {fdir}/"$name" {cdir}/"$name" || exit 1; else rm -f {cdir}/"$name" || exit 1; fi; done'
     )
+
+
+def save_bench_cache(bench_tag):
+    sh(cache_script(bench_tag))
 
 
 def run_pass(label, boot_s, presses, press_interval_s, measure_s, screenshot_out=None):
@@ -276,6 +305,68 @@ done
     return summary
 
 
+def result_dir(run_id):
+    if not re.fullmatch("[0-9a-f]{16}", run_id):
+        sys.exit("[bench] Invalid on-device run ID")
+    return f"{TMP_DIR}-result-{run_id}"
+
+
+def worker_script(args, directory):
+    # Build the same stash, cache promotion and restore scripts as a wired run.
+    # No remote calls are needed once the worker owns the reservation.
+    variables = dict(pkg=device.PKG, files=device.FILES, tmp=TMP_DIR, out=directory,
+                     cool=round(args.cool_to * 1000), warm=args.warm_s, measure=args.measure_s,
+                     boot=args.boot_s, presses=args.presses, interval=args.press_interval)
+    commands = [f"{k}={shlex.quote(str(v))}" for k, v in variables.items()]
+    for name, body in [
+        ("stash_daily", stash_script(args.tag, args.env or [], args.gpu_freq,
+                                    prewarm_recorded=args.prewarm_recorded)),
+        ("save_cache", cache_script(args.tag)),
+        ("restore_daily", restore_script()),
+    ]:
+        commands.append(f"{name}() {{\n{body}\n}}")
+    commands.append((HERE / "bench_worker.sh").read_text())
+    return "\n".join(commands)
+
+
+def launch_on_device(args):
+    if args.screenshot or args.warm_s <= 0 or args.measure_s <= 0 or not 0 < args.cool_to <= 65:
+        sys.exit("[bench] On-device runs require warm and measured passes, cooldown <= 65 C "
+                 "and no --screenshot (collect retrieves it)")
+    if min(args.boot_s, args.presses, args.press_interval) < 0:
+        sys.exit("[bench] Invalid button schedule")
+    if any("\n" in e or "\r" in e for e in args.env or []):
+        sys.exit("[bench] Each override must fit on one line")
+    run_id = secrets.token_hex(8)
+    directory = result_dir(run_id)
+    worker = worker_script(args, directory)
+    # Stage before touching any live file. Never retry a launch with an uncertain
+    # result, even if the transport drops before returning its acknowledgement.
+    sh(f"command -v nohup >/dev/null && mkdir -m 700 {directory}")
+    upload_libraries(directory, args.host, args.driver)
+    print(f"[bench] Run {run_id}. After reconnecting use collect {run_id} --out {run_id}", flush=True)
+    launch = f"nohup sh -c {shlex.quote(worker)} </dev/null >{directory}/run.log 2>&1 &"
+    result = adb(["shell", launch], check=False, retries=1)
+    if result.returncode:
+        sys.exit("[bench] Launch not acknowledged. Check this run ID before starting another run.")
+
+
+def cmd_collect(args):
+    directory = result_dir(args.run_id)
+    status = sh(f"cat {directory}/status 2>/dev/null || echo PENDING").strip()
+    if status == "PENDING":
+        sys.exit("[bench] No completion marker. Check status and the worker log before retrying.")
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    for name in ("status", "run.log", "warm.log", "timings.log", "shot.png"):
+        required = status == "RESTORED_DAILY OK" or name in ("status", "run.log")
+        if required or sh(f"test -s {directory}/{name} && echo yes || :").strip():
+            adb(["pull", f"{directory}/{name}", str(out / name)])
+    if status != "RESTORED_DAILY OK":
+        sys.exit(f"[bench] {status}. See {out / 'run.log'}")
+    print(f"[bench] {status}. Inspect {out / 'shot.png'} before accepting results.")
+
+
 def cmd_status(_args):
     mode = "BENCH (stash present!)" if stash_exists() else "DAILY-DRIVER (clean)"
     fdir = shlex.quote(device.FILES)
@@ -309,6 +400,8 @@ def cmd_run(args):
     prewarm_recorded = getattr(args, "prewarm_recorded", False)
     if prewarm_recorded and any(e.partition("=")[0] == "DM_VK_NOPREWARM" for e in args.env or []):
         sys.exit("[bench] Remove DM_VK_NOPREWARM when using --prewarm-recorded. Even 0 disables it.")
+    if getattr(args, "on_device", False):
+        return launch_on_device(args)
     if sh(f"mkdir {TMP_DIR} 2>/dev/null && echo OK || echo BUSY").strip() != "OK":
         sys.exit("[bench] Cannot reserve the device benchmark directory. Check for an active run or interrupted restore.")
     try:
@@ -338,7 +431,13 @@ def main():
     sub.add_parser("status", help="Show whether device is in daily-driver or bench mode")
     sub.add_parser("restore", help="Restore daily-driver cache, env, and binaries from stash")
 
+    collect = sub.add_parser("collect", help="Fetch a completed on-device run after reconnecting")
+    collect.add_argument("run_id")
+    collect.add_argument("--out", required=True)
+
     rp = sub.add_parser("run", help="Run an isolated A/B benchmark and auto-restore daily-driver state")
+    rp.add_argument("--on-device", action="store_true",
+                    help="Run both passes and restore on Android. Fetch the screenshot and log with collect.")
     rp.add_argument("--tag", required=True, help="Bench cache tag (e.g. fix19-base, fix20-exp1)")
     rp.add_argument("--host", help="Path to candidate libdmhost.so")
     rp.add_argument("--driver", help="Path to candidate libvulkan_freedreno.so")
@@ -355,7 +454,7 @@ def main():
     rp.add_argument("--screenshot", help="Local path to save end-of-run PNG screenshot for visual verification")
 
     args = ap.parse_args()
-    {"status": cmd_status, "restore": cmd_restore, "run": cmd_run}[args.cmd](args)
+    {"collect": cmd_collect, "status": cmd_status, "restore": cmd_restore, "run": cmd_run}[args.cmd](args)
 
 
 if __name__ == "__main__":

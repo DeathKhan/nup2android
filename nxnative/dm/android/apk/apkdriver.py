@@ -22,7 +22,11 @@ def rebuild(src, driver=KEEP, host=None, assets=None):
     if 'libdmhost.so' not in libs: raise SystemExit(f'{src}: not an nup2android port (no {ABI}libdmhost.so)')
     if (host or driver is not KEEP) and not NEEDS <= libs:
         raise SystemExit(f'{src} has no libadrenotools (it was ported without --vulkan-driver): port the game again with --vulkan-driver once; later driver changes need no game files')
-    if host and driver is KEEP:
+    shared = ('org.nx2a.turnip'.encode('utf-16le') in z.read('AndroidManifest.xml')
+              and ABI + 'libvulkan_freedreno.so' not in z.namelist()) if 'AndroidManifest.xml' in z.namelist() else False
+    if shared and driver is not KEEP:
+        raise SystemExit('This port uses shared Turnip. Use porter driver --shared LIBRARY')
+    if host and driver is KEEP and not shared:
         name = ABI + 'libvulkan_freedreno.so'
         if name not in z.namelist() or b'tu_x_dyn_slots\x00' not in z.read(name):
             raise SystemExit('Install custom Turnip with porter driver bundled before updating the host')

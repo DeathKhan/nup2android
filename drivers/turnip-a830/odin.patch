@@ -1,0 +1,152 @@
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index 5647d01bca8..613b9de2dad 100644
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -319,6 +319,15 @@ ir3_lower_bit_size(const nir_instr *instr, UNUSED void *data)
+ static _Thread_local bool ir3_x_nocse;
+ void ir3_x_nocse_set(bool on) { ir3_x_nocse = on; }
+
++static _Thread_local bool library_budget;
++bool
++ir3_set_library_budget(bool enabled)
++{
++   bool prev = library_budget;
++   library_budget = enabled;
++   return prev;
++}
++
+ bool
+ ir3_optimize_loop(struct ir3_compiler *compiler,
+                   struct ir3_optimize_options *options, nir_shader *s)
+@@ -331,7 +340,9 @@ ir3_optimize_loop(struct ir3_compiler *compiler,
+                          (s->options->lower_flrp32 ? 32 : 0) |
+                          (s->options->lower_flrp64 ? 64 : 0);
+
++   unsigned rounds = 0;
+    do {
++      rounds++;
+       progress = false;
+
+       OPT(s, nir_lower_vars_to_ssa);
+@@ -427,7 +438,7 @@ ir3_optimize_loop(struct ir3_compiler *compiler,
+       progress |= OPT(s, nir_opt_remove_phis);
+       progress |= OPT(s, nir_opt_undef);
+       did_progress |= progress;
+-   } while (progress);
++   } while (progress && (!library_budget || rounds < 2));
+
+    OPT(s, nir_lower_var_copies);
+    return did_progress;
+diff --git a/src/freedreno/ir3/ir3_nir.h b/src/freedreno/ir3/ir3_nir.h
+index e91df1b6230..0dd0df05d8f 100644
+--- a/src/freedreno/ir3/ir3_nir.h
++++ b/src/freedreno/ir3/ir3_nir.h
+@@ -16,6 +16,7 @@
+ #include "ir3_shader.h"
+
+ BEGINC;
++bool ir3_set_library_budget(bool enabled);
+
+ bool ir3_nir_apply_trig_workarounds(nir_shader *shader);
+ bool ir3_nir_lower_imul(nir_shader *shader);
+diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
+index bcf53448cae..7df6b7200b4 100644
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -1998,6 +1998,9 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+       /* EPROTO - Device faulted since the last check. */
+       profiling_submitted = profiling_buffer && (ret == 0 || error == EPROTO);
+       if (ret) {
++         mesa_loge("KGSL submit failed: errno=%d (%s), context=%u, commands=%u, waits=%u, profiling=%d",
++                   error, strerror(error), req.context_id, req.numcmds, req.numsyncs,
++                   profiling_buffer != NULL);
+          kgsl_syncobj_destroy(&wait_sync);
+          result = vk_device_set_lost(&queue->device->vk, "submit failed: %s\n", strerror(error));
+          goto fail_submit;
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index 3530daab92c..a45efa0056d 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -1571,6 +1571,17 @@ tu_hash_stage(blake3_hasher *ctx,
+    _mesa_blake3_update(ctx, key, sizeof(*key));
+ }
+
++/* Inspired by Asterwake quickcap. Only the standalone graphics library stages.
++ * Keep the final linked and monolithic passes at full optimization. */
++static bool
++tu_budget_library(VkPipelineCreateFlags2KHR flags, VkGraphicsPipelineLibraryFlagsEXT state)
++{
++   return (flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) &&
++          !(flags & VK_PIPELINE_CREATE_2_LINK_TIME_OPTIMIZATION_BIT_EXT) &&
++          (state == VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT ||
++           state == VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT);
++}
++
+ static void
+ tu_hash_shaders(unsigned char *hash,
+                 VkPipelineCreateFlags2KHR pipeline_flags,
+@@ -1593,6 +1604,10 @@ tu_hash_shaders(unsigned char *hash,
+       }
+    }
+    _mesa_blake3_update(&ctx, &state, sizeof(state));
++   if (tu_budget_library(pipeline_flags, state)) {
++      const uint32_t budget = 2;
++      _mesa_blake3_update(&ctx, &budget, sizeof(budget));
++   }
+    enum ir3_shader_debug ir3_debug_key = ir3_shader_debug_hash_key();
+    _mesa_blake3_update(&ctx, &ir3_debug_key, sizeof(ir3_debug_key));
+    uint32_t ir3_x_key = ir3_x_options_hash_key();   /* nx2android IR3_X_* options: only when set */
+@@ -4719,7 +4734,9 @@ tu_pipeline_builder_build(struct tu_pipeline_builder *builder,
+    if ((*pipeline)->program.vs_state.size == 0) {
+       tu_pipeline_builder_parse_layout(builder, *pipeline);
+
++      bool previous = ir3_set_library_budget(tu_budget_library(builder->create_flags, builder->state));
+       result = tu_pipeline_builder_compile_shaders(builder, *pipeline);
++      ir3_set_library_budget(previous);
+       if (result != VK_SUCCESS) {
+          tu_pipeline_finish(*pipeline, builder->device, builder->alloc);
+          vk_object_free(&builder->device->vk, builder->alloc, *pipeline);
+diff --git a/src/util/u_gralloc/u_gralloc_aimapper.c b/src/util/u_gralloc/u_gralloc_aimapper.c
+index 2e32d8a5dc0..79a24b7876e 100644
+--- a/src/util/u_gralloc/u_gralloc_aimapper.c
++++ b/src/util/u_gralloc/u_gralloc_aimapper.c
+@@ -160,6 +160,14 @@ aimapper_get_buffer_basic_info(struct u_gralloc *gralloc,
+    if (!hnd->handle || hnd->handle->numFds < 1)
+       return -EINVAL;
+
++#ifdef HAS_FREEDRENO
++   /* The vendor's compressed Venus format has two logical NV12 planes,
++    * each prefixed by its own UBWC metadata. The RGB plane merger below
++    * cannot describe that layout. Use the existing Venus layout helper. */
++   if (hnd->hal_format == QTI_FMT_YCbCr_420_SP_VENUS_UBWC && gr->fallback)
++      return u_gralloc_get_buffer_basic_info(gr->fallback, hnd, out);
++#endif
++
+    buffer_handle_t b = NULL;
+    if (gr->mapper->v5.importBuffer(hnd->handle, &b) != 0 || !b)
+       return gr->fallback ? u_gralloc_get_buffer_basic_info(gr->fallback, hnd, out) : -EINVAL;
+diff --git a/src/util/u_gralloc/u_gralloc_fallback.c b/src/util/u_gralloc/u_gralloc_fallback.c
+index bf6579d2b77..1222bfbc6e3 100644
+--- a/src/util/u_gralloc/u_gralloc_fallback.c
++++ b/src/util/u_gralloc/u_gralloc_fallback.c
+@@ -110,7 +110,6 @@ fallback_gralloc_get_yuv_info(struct u_gralloc *gralloc,
+ #define QTI_GRALLOC_MAGIC 0x676d736d                  /* 'gmsm' */
+ #define QTI_PRIV_FLAGS_UBWC_ALIGNED 0x08000000
+ #define QTI_FMT_YCbCr_420_SP_VENUS 0x7FA30C04
+-#define QTI_FMT_YCbCr_420_SP_VENUS_UBWC 0x7FA30C06
+ #define QTI_FMT_NV12_ENCODEABLE 0x102
+
+ static int
+diff --git a/src/util/u_gralloc/u_gralloc_internal.h b/src/util/u_gralloc/u_gralloc_internal.h
+index 6467b548191..cda31731e72 100644
+--- a/src/util/u_gralloc/u_gralloc_internal.h
++++ b/src/util/u_gralloc/u_gralloc_internal.h
+@@ -14,6 +14,8 @@ extern "C" {
+
+ #include "u_gralloc.h"
+
++#define QTI_FMT_YCbCr_420_SP_VENUS_UBWC 0x7FA30C06
++
+ struct u_gralloc_ops {
+    int (*get_buffer_basic_info)(struct u_gralloc *gralloc,
+                                 struct u_gralloc_buffer_handle *hnd,

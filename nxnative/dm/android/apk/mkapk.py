@@ -7,6 +7,8 @@ import hashlib, json, os, struct, sys, time
 import argparse as _ap
 _p = _ap.ArgumentParser(); _p.add_argument('so'); _p.add_argument('out'); _p.add_argument('key', nargs='?'); _p.add_argument('--package', default='org.nx2a.probe')
 _p.add_argument('--label', default='NX2A Probe'); _p.add_argument('--lib', default='probe'); _p.add_argument('--landscape', action='store_true')
+_p.add_argument('--turnip-provider', action='store_true', help='build the signed, library-only NX2A Turnip package')
+_p.add_argument('--shared-turnip', action='store_true', help='load the signed NX2A Turnip package instead of embedding the driver')
 _p.add_argument('--extra-so', action='append', default=[], help='another arm64 library packed beside the main one (a Vulkan validation layer)')
 _p.add_argument('--icon', help='launcher icon (a PNG, used at its own size: nodpi)')
 _p.add_argument('--icon-fg', help='with --icon-bg: an adaptive icon\'s foreground layer (a PNG of the 108 dp layer, the launcher\'s mask shows the middle 72 dp); --icon stays for older launchers')
@@ -69,11 +71,38 @@ MANIFEST = ('manifest', [(False, 'package', PKG), (True, 'versionCode', ARGS.ver
         (True, 'enableOnBackInvokedCallback', False)], [
         ('activity', [(True, 'name', ARGS.activity), (True, 'exported', True), (True, 'launchMode', 2),   # singleTask: a start with another intent than the first (a front end's own, adb) brings the running game forward, not a second activity over it
                       (True, 'configChanges', ('hex', CONFIG_CHANGES))] + ([(True, 'screenOrientation', 6)] if ARGS.landscape else []), [
-            ('meta-data', [(True, 'name', 'android.app.lib_name'), (True, 'value', LIB)], []),
+            ('meta-data', [(True, 'name', 'android.app.lib_name'), (True, 'value', 'adrenotools' if ARGS.shared_turnip else LIB)], []),
             ('intent-filter', [], [
                 ('action', [(True, 'name', 'android.intent.action.MAIN')], []),
                 ('category', [(True, 'name', 'android.intent.category.LAUNCHER')], [])])])]
         + ([('service', [(True, 'name', 'org.nx2a.KeepAlive'), (True, 'exported', False), (True, 'foregroundServiceType', ('hex', 2))], [])] if ARGS.keep_alive else []))])   # mediaPlayback
+
+if ARGS.turnip_provider:
+    if ARGS.shared_turnip or ARGS.dex or ARGS.extra_so or ARGS.asset or ARGS.icon:
+        _p.error('the provider only carries the Turnip library')
+    if not ARGS.key or not os.path.isfile(ARGS.key):
+        _p.error('use the existing game signing key for the Turnip provider')
+    with open(ARGS.so, 'rb') as f:
+        driver = f.read()
+    if (not driver.startswith(b'\x7fELF\x02\x01') or driver[18:20] != b'\xb7\0'
+            or b'tu_x_dyn_slots\0' not in driver):
+        _p.error('the NX2A custom Turnip ABI is required')
+    PKG, LIB = 'org.nx2a.turnip', 'vulkan_freedreno'
+    MANIFEST = ('manifest', [(False, 'package', PKG), (True, 'versionCode', ARGS.version_code),
+                             (True, 'versionName', ARGS.version_name)], [
+        ('uses-sdk', [(True, 'minSdkVersion', MIN_SDK), (True, 'targetSdkVersion', TARGET_SDK)], []),
+        ('application', [(True, 'label', 'NX2A Turnip'), (True, 'hasCode', False),
+                         (True, 'extractNativeLibs', True)], [])])
+elif ARGS.shared_turnip:
+    if not ARGS.key or not os.path.isfile(ARGS.key):
+        _p.error('use the existing Turnip signing key for shared ports')
+    hooks = {'libadrenotools.so', 'libhook_impl.so', 'libmain_hook.so', 'libfile_redirect_hook.so', 'libgsl_alloc_hook.so'}
+    libs = {os.path.basename(x): x for x in ARGS.extra_so}
+    if LIB != 'dmhost' or 'libvulkan_freedreno.so' in libs or not hooks.issubset(libs):
+        _p.error('shared ports require dmhost, shared adrenotools and no private Turnip')
+    if b'org.nx2a.turnip\0' not in open(libs['libadrenotools.so'], 'rb').read():
+        _p.error('rebuild adrenotools with the shared Turnip entry point')
+    MANIFEST[2].insert(0, ('queries', [], [('package', [(True, 'name', 'org.nx2a.turnip')], [])]))
 
 def axml(root):
     # string pool: attribute names that carry resource IDs come first, in resource-map order

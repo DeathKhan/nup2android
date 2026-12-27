@@ -175,3 +175,152 @@ input() { echo "$*"; }
                 b.restore_daily()
                 self.assertEqual({f.name: (f.read_bytes(), f.stat().st_ino)
                                   for f in root.iterdir() if f.is_file()}, original)
+
+    def test_device_launch_is_not_retried_if_acknowledgement_is_lost(self):
+        b = self.runner
+        args = SimpleNamespace(screenshot=None, warm_s=1, measure_s=1, cool_to=55,
+                               boot_s=1, presses=1, press_interval=1, env=[], host=None, driver=None)
+        with patch.object(b, "sh"), patch.object(b, "worker_script", return_value="echo 'sample'"), \
+             patch.object(b, "adb", return_value=SimpleNamespace(returncode=255)) as adb:
+            with self.assertRaisesRegex(SystemExit, "not acknowledged"):
+                b.launch_on_device(args)
+            adb.assert_called_once()
+            self.assertEqual(adb.call_args.kwargs["retries"], 1)
+            self.assertIn("nohup sh -c", adb.call_args.args[0][1])
+
+    def test_detached_passes_restore_without_host(self):
+        import subprocess
+        import tempfile
+        import time
+        import shlex
+        b = self.runner
+        for mode in ("ok", "busy", "lost-focus", "hot", "failed-restore"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                files, lib, tmp, out = (root / n for n in ("files", "lib", "tmp", "out"))
+                for d in (files, lib, out):
+                    d.mkdir()
+                b.device.FILES, b.TMP_DIR = str(files), str(tmp)
+                for name in ("env.txt", "vk_pipeline_cache.bin", "vk_gpl_warm.done", "vk_pipelines.bin"):
+                    (files / name).write_text("daily")
+                before = {x.name: (x.stat().st_ino, x.read_bytes()) for x in files.iterdir()}
+                (lib / "libdmhost.so").write_text("original")
+                (out / "test_libdmhost.so").write_text("experiment")
+                # A port using the signed provider starts without a private library.
+                (out / "test_libvulkan_freedreno.so").write_text("trial driver")
+                if mode == "busy":
+                    tmp.mkdir()
+                    (tmp / "another").touch()
+                zone = root / "sys/class/thermal/thermal_zone0"
+                zone.mkdir(parents=True)
+                (zone / "type").write_text("cpu-test")
+                (zone / "temp").write_text("40000")
+                battery = root / "sys/class/power_supply/battery"
+                battery.mkdir(parents=True)
+                (battery / "capacity").write_text("95")
+                args = SimpleNamespace(tag="trial", env=[], gpu_freq=900, prewarm_recorded=True,
+                                       warm_s=1, measure_s=1, boot_s=0, presses=1,
+                                       press_interval=0, cool_to=55)
+                with patch.object(b, "app_lib_dir", return_value=str(lib)):
+                    worker = b.worker_script(args, str(out))
+                # Only replace the device APIs. Use the real stash, cache and restore shell.
+                worker = worker.replace("/sys/", str(root / "sys") + "/")
+                fake = """
+am() { :; }
+svc() { echo "$*" >> "$out/power"; }
+wm() { :; }
+input() { echo "$*" >> "$out/keys"; }
+screencap() { echo image > "$2"; }
+dumpsys() {
+    if [ "$1" = thermalservice ]; then echo 'Thermal Status: 0'; return; fi
+    if [ "$mode" = lost-focus ]; then echo 'mCurrentFocus=Window{other}'; return; fi
+    echo "mCurrentFocus=Window{abc u0 $pkg/android.app.NativeActivity}"
+}
+pidof() { echo 1234; }
+monkey() {
+    test "$(cat "$out/../lib/libvulkan_freedreno.so")" = "trial driver" || exit 1
+    if [ "$mode" = lost-focus ]; then echo '[hang] submission 10' > "$files/log.txt"; return; fi
+    echo 'verified custom Turnip' > "$files/log.txt"
+    echo 'timing up to frame 2400' >> "$files/log.txt"
+    echo trial > "$files/vk_pipeline_cache.bin"
+    if [ "$mode" = hot ]; then echo 106000 > "$zone/temp"; fi
+}
+cp() {
+    if [ "$mode" = failed-restore ] && [ "$1" = "$tmp/daily_libdmhost.so" ]; then return 1; fi
+    command cp "$@"
+}
+"""
+                code = f"mode={mode}\nzone={zone}\n" + fake + worker
+                # The parent immediately exits. No further commands until status appears.
+                subprocess.run(["sh", "-c", f"nohup sh -c {shlex.quote(code)} </dev/null >{out}/run.log 2>&1 &"],
+                               check=True, timeout=3)
+                for _ in range(160):
+                    if (out / "status").exists() and (out / "status").stat().st_size:
+                        break
+                    time.sleep(0.05)
+                log = (out / "run.log").read_text()
+                self.assertTrue((out / "status").exists(), log)
+                status = (out / "status").read_text().strip()
+                if mode == "lost-focus":
+                    self.assertIn("[hang] submission 10", log)
+                if mode == "busy":
+                    self.assertEqual(status, "BUSY")
+                    self.assertTrue((tmp / "another").exists())
+                    self.assertFalse((out / "power").exists())
+                    continue
+                if mode == "failed-restore":
+                    self.assertEqual(status, "RESTORE_FAILED", log)
+                    self.assertEqual((tmp / "daily_libdmhost.so").read_text(), "original")
+                    self.assertTrue((files / b.STASH_REL).is_dir())
+                    continue
+                self.assertEqual(status, "RESTORED_DAILY " + ("OK" if mode == "ok" else "FAILED"), log)
+                self.assertFalse(tmp.exists())
+                self.assertFalse((files / b.STASH_REL).exists())
+                self.assertEqual((lib / "libdmhost.so").read_text(), "original")
+                self.assertFalse((lib / "libvulkan_freedreno.so").exists())
+                self.assertEqual((out / "power").read_text().splitlines()[-1], "power stayon false")
+                for name, state in before.items():
+                    path = files / name
+                    self.assertEqual((path.stat().st_ino, path.read_bytes()), state)
+                if mode == "ok":
+                    self.assertTrue((out / "shot.png").exists())
+                    self.assertTrue((out / "timings.log").exists())
+                    self.assertEqual((out / "keys").read_text().count("keyevent 96"), 2)
+                    self.assertEqual((files / b.CACHE_REL / "trial/vk_pipeline_cache.bin").read_text(), "trial\n")
+                else:
+                    self.assertFalse((out / "shot.png").exists())
+                    self.assertFalse((files / b.CACHE_REL / "trial/vk_pipeline_cache.bin").exists())
+
+    def test_collect_requires_completion_and_valid_run_id(self):
+        import tempfile
+        b = self.runner
+        with tempfile.TemporaryDirectory() as out, patch.object(b, "adb") as adb, \
+             patch.object(b, "sh", return_value="PENDING") as shell:
+            args = SimpleNamespace(run_id="../bad", out=out)
+            with self.assertRaisesRegex(SystemExit, "Invalid"):
+                b.cmd_collect(args)
+            shell.assert_not_called()
+            args.run_id = "ab" * 8
+            with self.assertRaisesRegex(SystemExit, "completion marker"):
+                b.cmd_collect(args)
+            adb.assert_not_called()
+            shell.return_value = "RESTORED_DAILY OK"
+            b.cmd_collect(args)
+            self.assertEqual([Path(c.args[0][1]).name for c in adb.call_args_list],
+                             ["status", "run.log", "warm.log", "timings.log", "shot.png"])
+
+    def test_manual_restore_does_not_stop_a_live_worker(self):
+        import os
+        import subprocess
+        import tempfile
+        b = self.runner
+        with tempfile.TemporaryDirectory() as tmp:
+            b.TMP_DIR = b.device.FILES = tmp
+            (Path(tmp) / "worker.pid").write_text(str(os.getpid()))
+            with patch.object(b, "app_lib_dir", return_value=tmp), patch.object(b, "sh") as sh:
+                b.restore_daily()
+            result = subprocess.run(["sh", "-c", "am() { echo stopped; };\n" + sh.call_args.args[0]],
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("still running", result.stderr)
+            self.assertNotIn("stopped", result.stdout)

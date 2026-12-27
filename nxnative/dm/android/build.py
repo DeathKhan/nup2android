@@ -154,13 +154,13 @@ if a.adrenotools:
     ATF = [TARGET, '-O2'] + DBG + ['-fPIC', '-w', f'-I{AT / "include"}', f'-I{AT}', f'-I{LN}']
     ATL = ['-fuse-ld=lld', '-shared', '-Wl,-z,max-page-size=16384', '-static-libstdc++', '-landroid', '-llog', '-ldl']
     CXX = str(bin_ / ('clang++.exe' if os.name == 'nt' else 'clang++'))
-    libs = [('libadrenotools.so', [AT / 'src/driver.cpp', AT / 'src/bcenabler.cpp', LN / 'android_linker_ns.cpp', LN / 'elf_soname_patcher.cpp'], []),
+    libs = [('libadrenotools.so', [DM / 'android/shared_turnip.cpp', AT / 'src/bcenabler.cpp', LN / 'android_linker_ns.cpp', LN / 'elf_soname_patcher.cpp'], []),
             ('libhook_impl.so', [AT / 'src/hook/hook_impl.cpp', LN / 'android_linker_ns.cpp', LN / 'elf_soname_patcher.cpp'], ['-fvisibility=hidden'])]
     libs += [(f'lib{h}.so', [AT / f'src/hook/{h}.c'], ['-Wl,-z,global', f'-L{out}', '-lhook_impl']) for h in ('main_hook', 'file_redirect_hook', 'gsl_alloc_hook')]
     newest = max(p.stat().st_mtime for p in AT.rglob('*') if p.is_file())
     for name, files, extra in libs:
         o = out / name
-        if o.exists() and o.stat().st_mtime >= newest: continue
+        if o.exists() and o.stat().st_mtime >= max(newest, *(f.stat().st_mtime for f in files)): continue
         r = subprocess.run([CXX if any(f.suffix == '.cpp' for f in files) else CC] + ATF + [str(f) for f in files] + ['-o', str(o), f'-Wl,-soname,{name}'] + ATL + extra,
                            capture_output=True, text=True, errors='replace')
         print(r.stderr.strip() if r.returncode else f'linked {o}', file=sys.stderr if r.returncode else sys.stdout)

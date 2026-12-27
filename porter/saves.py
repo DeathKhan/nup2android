@@ -21,7 +21,7 @@ def saves_folder(package): return f'{datapack.files_folder(package)}/saves'
 def apps(adb):
     """The ported games installed on the device: [package]"""
     out = adb.shell(f'pm list packages {PREFIX}', check=False)
-    return sorted(ln[len('package:'):].strip() for ln in out.splitlines() if ln.startswith('package:' + PREFIX))
+    return sorted(ln[len('package:'):].strip() for ln in out.splitlines() if ln.startswith('package:' + PREFIX) and ln.strip() != 'package:org.nx2a.turnip')
 
 
 def pick_app(adb, package=''):

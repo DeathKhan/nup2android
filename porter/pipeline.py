@@ -261,7 +261,9 @@ class Port:
         if not (o.folder.is_dir() or (o.folder.is_file() and o.folder.suffix.lower() == '.nup')): raise BuildError(f'not a folder or a NUP file: {o.folder}')
         self.nup = nsp.nup_file(o.folder)   # the game as a NUP container (scripts/pack_nup.py): read in place
         version_code('v0', o.vercode_offset); alias_headroom_gb(o.alias_headroom)   # an offset or headroom out of range fails now, not after the shaders
-        o.vulkan_driver = require_turnip(o.vulkan_driver)
+        self.shared_turnip = (o.vulkan_driver or self.cfg.get('turnip_mode')) == 'shared'
+        if not self.shared_turnip:
+            o.vulkan_driver = require_turnip(o.vulkan_driver)
         if o.shared_font:
             o.shared_font = Path(o.shared_font).expanduser().resolve()
             if not o.shared_font.is_file() or o.shared_font.suffix.lower() != '.ttf': raise BuildError(f'--shared-font: not a .ttf font: {o.shared_font}')
@@ -320,7 +322,7 @@ class Port:
         self.package = o.package or ap.package
         if not re.fullmatch(r'[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+', self.package): raise BuildError(f'not a package name: {self.package}')
         say(f'game profile: {g.id} {g.get("name", "")} (Android: {ap.status}' + (f', tested on {ap.tested}' if ap.tested else '') + ')')
-        say(f'Custom Turnip: {o.vulkan_driver.name}')
+        say('Shared NX2A Turnip required' if self.shared_turnip else f'Custom Turnip: {o.vulkan_driver.name}')
         builds, need = g.builds(), g.words('shader_versions')
         have = nsp.nsp_versions(self.fam)
         self.derived, self.derived_mem, self.derived_shaders, self.lost = '', '', '', []
@@ -856,13 +858,14 @@ class Port:
         if self.o.vercode_offset: say(f'versionCode {code} ({self.pkg_ver} + 1 + offset {self.o.vercode_offset})')
         external = self.external_activity() if self.o.external_display or self.o.native_keyboard else self.keep_alive_only()
         driver = self.o.vulkan_driver
-        if driver.name != LIBRARY:
+        if not self.shared_turnip and driver.name != LIBRARY:
             driver = self.so.parent / LIBRARY
             shutil.copyfile(self.o.vulkan_driver, driver)
         nsp.run([PY, DM / 'android/apk/mkapk.py', self.so, self.apk_path, paths.signing_key(), '--package', self.package, '--label', self.app_name, '--lib', 'dmhost',
                  '--version-code', str(code), '--version-name', self.display]
                 + (['--landscape'] if self.ap.landscape else []) + icon + self.theme() + self.ui_font() + external + ([] if self.o.debug else ['--release'])
-                + [a for f in ([driver] + [self.so.parent / n for n in ADRENOTOOLS_LIBS]) for a in ('--extra-so', str(f))],
+                + (['--shared-turnip'] if self.shared_turnip else [])
+                + [a for f in (([] if self.shared_turnip else [driver]) + [self.so.parent / n for n in ADRENOTOOLS_LIBS]) for a in ('--extra-so', str(f))],
                 self.logs / 'android_apk.log', env=self.env)
         self.result['apk'] = str(self.apk_path)
         PROG.end(f'{self.apk_path.name}, {self.apk_path.stat().st_size / 2**20:.1f} MB')

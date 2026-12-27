@@ -5,6 +5,7 @@ import json
 from porter.paths import user_dir
 
 KEYS = {
+    'turnip_mode': 'shared for the signed NX2A Turnip package, empty for a bundled driver',
     'sysdata': "folder of the console's system data titles as plain files (<title ID>/ each), for games that read system data",
     'ndk': 'Android NDK folder (r27c)',
     'dotnet': 'dotnet executable (.NET SDK 10)',
@@ -28,9 +29,16 @@ def load():
 
 def save(c):
     p = path(); tmp = p.with_suffix('.tmp')
-    tmp.write_text(json.dumps({k: c.get(k, '') for k in KEYS}, indent=2), encoding='utf-8'); tmp.replace(p)
+    # Preserve fields owned by other porter builds sharing this file.
+    try: current = json.loads(p.read_text(encoding='utf-8'))
+    except FileNotFoundError: current = {}
+    current.update({k: c[k] for k in KEYS if k in c})
+    tmp.write_text(json.dumps(current, indent=2), encoding='utf-8')
+    tmp.replace(p)
 
 
 def set_value(key, value):
     if key not in KEYS: raise KeyError(f'unknown setting {key!r}: one of {", ".join(KEYS)}')
-    c = load(); c[key] = value; save(c)
+    if key == 'turnip_mode' and value not in ('', 'shared', 'bundled'):
+        raise KeyError('turnip_mode must be shared or bundled')
+    save({key: value})

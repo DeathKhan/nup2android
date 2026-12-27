@@ -70,3 +70,27 @@ def swap(adb, package, driver):
         adb.run('push', new, env)
     say(f'{package}: {ROW}={LIBRARY}')
     return dict(res, package=package)
+
+
+def install_shared(adb, value):
+    """Replace only the library package. Never uninstall on signature mismatch."""
+    package = 'org.nx2a.turnip'
+    driver = require_turnip(value)
+    key = paths.signing_key()
+    if not Path(key).is_file():
+        raise BuildError('Use the existing port signing key for NX2A Turnip')
+    version = (adb.version_code(package) or 0) + 1
+    with tempfile.TemporaryDirectory(prefix='nx2a_turnip_') as folder:
+        out = Path(folder) / 'NX2ATurnip.apk'
+        result = subprocess.run([sys.executable, str(DM / 'android/apk/mkapk.py'),
+                                 str(driver), str(out), str(key), '--turnip-provider', '--release',
+                                 '--version-code', str(version), '--version-name', str(version)],
+                                capture_output=True, text=True, errors='replace')
+        if result.returncode:
+            raise BuildError(result.stderr.strip() or 'Turnip packaging failed')
+        try:
+            adb.install(out, package)
+        except AdbError as e:
+            raise BuildError(str(e)) from e
+    say(f'Installed NX2A Turnip {version}. Restart shared ports to use it.')
+    return dict(package=package, version=version, driver=driver.name)

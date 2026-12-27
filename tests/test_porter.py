@@ -247,6 +247,18 @@ class Experimental(unittest.TestCase):
 
 
 class Misc(unittest.TestCase):
+    def test_shared_driver_preference(self):
+        import json
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder, patch.object(config, 'user_dir', return_value=Path(folder)):
+            config.path().write_text('{"unknown": "keep", "device": "other"}')
+            config.set_value('turnip_mode', 'shared')
+            self.assertEqual(config.load()['turnip_mode'], 'shared')
+            self.assertEqual(json.loads(config.path().read_text())['unknown'], 'keep')
+            self.assertEqual(config.load()['device'], 'other')
+            with self.assertRaises(KeyError):
+                config.set_value('turnip_mode', 'system')
+
     def test_config_roundtrip(self):
         config.set_value('device', 'abc:5555'); self.assertEqual(config.load()['device'], 'abc:5555')
         with self.assertRaises(KeyError): config.set_value('nope', 'x')

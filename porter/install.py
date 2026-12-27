@@ -91,6 +91,15 @@ def apk_asks_access(apk):   # whether the APK asks for All files access: one mad
     return ACCESS.encode('utf-16-le') in m or ACCESS.encode() in m
 
 
+def needs_shared_turnip(apk):
+    try:
+        with zipfile.ZipFile(apk) as z:
+            return ('org.nx2a.turnip'.encode('utf-16le') in z.read('AndroidManifest.xml')
+                    and 'lib/arm64-v8a/libvulkan_freedreno.so' not in z.namelist())
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return False
+
+
 def install(apk, data, adb_exe, serial=None, replace_signer=False, romfs_at=None, romfs_push=False):
     """romfs_at: a folder on the device that holds the game's RomFS (romfs_push: push the pack's RomFS into it first), 'app' for the app's files folder, None: as the
     device has it (an earlier --romfs-at install's folder, else the files folder)"""
@@ -107,6 +116,8 @@ def install(apk, data, adb_exe, serial=None, replace_signer=False, romfs_at=None
     pushing = False
     try:
         dev = adb.pick(); lock = adb.hold(paths.user_dir()); adb.keep_awake()   # (lock: released when this returns)
+        if needs_shared_turnip(apk) and not adb.shell('pm path org.nx2a.turnip', check=False).strip().startswith('package:'):
+            raise BuildError('Install NX2A Turnip first with porter driver --shared LIBRARY using the same signing key')
         model = adb.prop('ro.product.model'); labels = pad_labels_for(model)
         say(f'device: {model or dev} ({dev}), GPU {adb.gpu() or "unknown"}')
         if 'bcn' in man.get('requires', []):   # the profile's requires: BC-compressed textures

@@ -61,6 +61,49 @@ class DriverTest(unittest.TestCase):
     def tool(self, *a):
         return subprocess.run([sys.executable, str(APK / 'apkdriver.py'), *map(str, a)], capture_output=True, text=True)
 
+    def test_shared_driver_package_and_port(self):
+        self.apk(custom=True)  # fixtures and the existing port signing key
+        adb = Device(None, 'untouched')
+        with mock.patch.object(adb, 'version_code', return_value=6):
+            result = driver.install_shared(adb, self.t / driver.LIBRARY)
+        self.assertEqual(result['package'], 'org.nx2a.turnip')
+        self.assertEqual(result['version'], 7)
+        self.assertEqual(adb.ops, ['install'])
+        provider = self.t / 'provider.apk'
+        provider.write_bytes(adb.installed_apk)
+        self.assertEqual(libs(provider), {driver.LIBRARY: CUSTOM})
+        with zipfile.ZipFile(provider) as z:
+            mf = z.read('AndroidManifest.xml')
+            self.assertIn('org.nx2a.turnip'.encode('utf-16le'), mf)
+            self.assertNotIn('activity'.encode('utf-16le'), mf)
+        port = self.t / 'shared.apk'
+        args = [sys.executable, str(APK / 'mkapk.py'), self.t / 'libdmhost.so', port,
+                paths.signing_key(), '--lib', 'dmhost', '--release', '--shared-turnip']
+        for name in HOOKS:
+            args += ['--extra-so', self.t / name]
+        self.assertNotEqual(subprocess.run(args, capture_output=True).returncode, 0)
+        (self.t / 'libadrenotools.so').write_bytes(b'org.nx2a.turnip\0')
+        missing = self.t / 'missing-key.json'
+        for bad in [args[:4] + [missing] + args[5:], args[:-2]]:
+            self.assertNotEqual(subprocess.run(bad, capture_output=True).returncode, 0)
+        self.assertFalse(missing.exists())
+        subprocess.run(args, check=True, capture_output=True)
+        from porter.install import needs_shared_turnip
+        self.assertTrue(needs_shared_turnip(port))
+        self.assertFalse(needs_shared_turnip(provider))
+        self.assertEqual(set(libs(port)), {'libdmhost.so', *HOOKS})
+        with zipfile.ZipFile(port) as z:
+            mf = z.read('AndroidManifest.xml')
+            for value in ['org.nx2a.turnip', 'adrenotools']:
+                self.assertIn(value.encode('utf-16le'), mf)
+        out = self.t / 'updated.apk'
+        update = self.tool(port, out, paths.signing_key(), '--host', self.t / 'libdmhost.so')
+        self.assertEqual(update.returncode, 0, update.stderr)
+        self.assertNotIn(driver.LIBRARY, libs(out))
+        blocked = self.tool(port, out, paths.signing_key(), '--driver', self.t / driver.LIBRARY)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn('--shared', blocked.stderr)
+
     def test_env_row(self):
         row = 'DM_VK_DRIVER=libvulkan_freedreno.so\n'
         self.assertEqual(driver.env_with_driver('DM_LANG=en-US\nDM_VK_DRIVER=libvulkan.purple.so\nDM_CTL=x\n'),

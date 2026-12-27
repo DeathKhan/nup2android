@@ -33,7 +33,7 @@ def _parser():
                     help='multithread replay: the game\'s Vulkan commands are recorded on a thread of their own (DM_VK_MT_REPLAY=1 in env.txt), for a game whose replay '
                          'thread holds its frame rate back; it needs a port again (or env.txt edited) to turn off')
     po.add_argument('--vulkan-driver', default=None, metavar='FILE',
-                    help='custom Turnip arm64 .so (defaults to bundled Turnip A830). All games require the custom driver.')
+                    help='custom Turnip arm64 .so, bundled, or shared (requires NX2A Turnip installed)')
     po.add_argument('--shared-font', default=None, metavar='FILE',
                     help='a TrueType font (.ttf, one font, not a collection) to pack as the system font the game asks for, instead of the device\'s Roboto: one with CJK '
                          'characters shows the Chinese and Korean text of a game that draws it with the system font (DM_SHARED_FONT in env.txt); never shipped with the tool')
@@ -73,6 +73,7 @@ def _parser():
         if x is not sa: x.add_argument('--package', default='', help='the app (default: the only ported game installed)')
     dr = sub.add_parser('driver', help='update custom Turnip in an installed game')
     dr.add_argument('library', help='custom Turnip arm64 .so or "bundled"')
+    dr.add_argument('--shared', action='store_true', help='update the signed NX2A Turnip package for all shared ports')
     dr.add_argument('--package', default='', help='the app (default: the only ported game installed)')
     dr.add_argument('--device', default='', help='adb serial (default: the configured device, else the only one)'); dr.add_argument('--json', action='store_true')
     hs = sub.add_parser('host', help="a port on the device brought to this version's host, without the game files: its libdmhost.so is built again from the profile (the saves and the game's data stay)")
@@ -258,8 +259,14 @@ def cmd_driver(a):   # porter driver and porter host: the installed APK rebuilt 
     try:
         with contextlib.redirect_stdout(sys.stderr if a.json else sys.stdout):   # with --json, stdout is the one JSON document
             cfg = config.load(); adb = saves.connect(toolchain.find_adb(cfg), a.device or cfg.get('device'))
-            out = driver.swap(adb, saves.pick_app(adb, a.package), a.library) if a.cmd == 'driver' else \
-                  host.update(adb, saves.pick_app(adb, a.package), a.jobs)
+            if a.cmd == 'driver' and a.shared:
+                if a.package:
+                    raise BuildError('--shared applies to all shared ports and cannot take --package')
+                out = driver.install_shared(adb, a.library)
+            elif a.cmd == 'driver':
+                out = driver.swap(adb, saves.pick_app(adb, a.package), a.library)
+            else:
+                out = host.update(adb, saves.pick_app(adb, a.package), a.jobs)
     except BuildError as e:
         if a.json: _print_json({'error': str(e)})
         else: print(e, file=sys.stderr)
