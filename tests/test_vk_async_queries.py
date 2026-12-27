@@ -33,6 +33,9 @@ class AsyncQueries(unittest.TestCase):
         self.assertIn('graphics_miss_save(p, before, tick() - t0);', queued)
         code = r'''
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 #include <assert.h>
 #include <stdint.h>
 #include <stddef.h>

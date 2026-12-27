@@ -27,6 +27,14 @@ class PackedDraw(unittest.TestCase):
 #include <stdlib.h>
 #include <sched.h>
 #include <pthread.h>
+#ifdef __APPLE__
+// Darwin has no pthread spinlocks. Preserve mutual exclusion in this packet test.
+#define pthread_spinlock_t pthread_mutex_t
+#define pthread_spin_init(lock, shared) pthread_mutex_init(lock, NULL)
+#define pthread_spin_destroy pthread_mutex_destroy
+#define pthread_spin_lock pthread_mutex_lock
+#define pthread_spin_unlock pthread_mutex_unlock
+#endif
 #include <assert.h>
 #include <stdio.h>
 #define VKLOG(...) do { if (0) printf(__VA_ARGS__); } while (0)

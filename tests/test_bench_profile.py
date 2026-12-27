@@ -227,7 +227,16 @@ input() { echo "$*"; }
                     worker = b.worker_script(args, str(out))
                 # Only replace the device APIs. Use the real stash, cache and restore shell.
                 worker = worker.replace("/sys/", str(root / "sys") + "/")
+                # The Android worker reads Linux procfs. Supply a monotonic
+                # uptime file on hosts such as macOS that lack /proc.
+                worker = worker.replace("/proc/", str(root / "proc") + "/")
+                (root / "proc").mkdir()
+                (root / "proc/uptime").write_text("100.00 0.00")
+                (root / "proc/meminfo").write_text("MemAvailable: 2048000 kB")
                 fake = """
+sleep() {
+    echo "$(( $(cut -d. -f1 "$out/../proc/uptime") + $1 )).00 0.00" > "$out/../proc/uptime"
+}
 am() { :; }
 svc() { echo "$*" >> "$out/power"; }
 wm() { :; }
@@ -311,6 +320,7 @@ cp() {
             self.assertEqual([Path(c.args[0][1]).name for c in adb.call_args_list],
                              ["status", "run.log", "warm.log", "timings.log", "shot.png"])
 
+    @unittest.skipIf(sys.platform == 'win32', 'MSYS shell PIDs differ from native Windows process IDs')
     def test_manual_restore_does_not_stop_a_live_worker(self):
         import os
         import subprocess
